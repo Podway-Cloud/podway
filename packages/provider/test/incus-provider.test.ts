@@ -6,8 +6,10 @@ import {
   IncusProvider,
   refreshSpecPermissions,
   pickPrimaryIpv4,
+  incusSizeBytes,
   type IncusConfig,
 } from "../src/incus/provider.js";
+import { loadIncusConfig } from "../src/incus/config.js";
 import type { IncusApi, IncusInstance } from "../src/incus/http-client.js";
 
 const exampleDir = path.join(
@@ -302,6 +304,58 @@ describe("IncusProvider", () => {
     expect(f.instances.get("pod-a")!.config["user.podway.owner"]).toBe("u1");
   });
 
+  describe("root disk: explicit 20 GiB, kept across update, never shrunk", () => {
+    it("createPod gives the root device an explicit size (not the profile's 10 GiB)", async () => {
+      const f = fakeIncus();
+      await mkProvider(f).createPod(input("pod-a"));
+      expect(f.instances.get("pod-a")!.devices.root).toEqual({ type: "disk", path: "/", pool: "podbay", size: "20GiB" });
+    });
+
+    it("an update of a profile-root (10 GiB) pod recreates it at 20 GiB", async () => {
+      const f = fakeIncus();
+      const p = mkProvider(f);
+      await p.createPod(input("pod-a"));
+      delete f.instances.get("pod-a")!.devices.root; // a pre-change pod: root inherited from the profile
+      await p.updateImage("pod-a", "pod-base-v2");
+      expect(f.instances.get("pod-a")!.devices.root?.size).toBe("20GiB");
+    });
+
+    it("an update keeps a root that was already grown past the default", async () => {
+      const f = fakeIncus();
+      const p = mkProvider(f);
+      await p.createPod(input("pod-a"));
+      f.instances.get("pod-a")!.devices.root!.size = "40GiB"; // manual `device override … size=40GiB`
+      await p.updateImage("pod-a", "pod-base-v2");
+      expect(f.instances.get("pod-a")!.devices.root?.size).toBe("40GiB");
+    });
+
+    it("rootDiskGb from config wins over the default; a smaller current root is raised to it", async () => {
+      const f = fakeIncus();
+      const p = new IncusProvider(f.api, { ...CONFIG, rootDiskGb: 30 });
+      (p as unknown as { agentReady: () => Promise<boolean> }).agentReady = async () => true;
+      await p.createPod(input("pod-a"));
+      f.instances.get("pod-a")!.devices.root!.size = "21474836480"; // 20 GiB in bytes
+      await p.updateImage("pod-a", "pod-base-v2");
+      expect(f.instances.get("pod-a")!.devices.root?.size).toBe("30GiB");
+    });
+
+    it("incusSizeBytes reads Incus size strings", () => {
+      expect(incusSizeBytes("20GiB")).toBe(20 * 1024 ** 3);
+      expect(incusSizeBytes("10GB")).toBe(10e9);
+      expect(incusSizeBytes("21474836480")).toBe(20 * 1024 ** 3);
+      expect(incusSizeBytes(undefined)).toBe(0);
+      expect(incusSizeBytes("lots")).toBe(0);
+    });
+
+    it("loadIncusConfig: PODWAY_INCUS_POD_ROOT_GB, default 20, floor 10", () => {
+      const env = { PODWAY_INCUS_URL: "x" };
+      expect(loadIncusConfig(env).rootDiskGb).toBe(20);
+      expect(loadIncusConfig({ ...env, PODWAY_INCUS_POD_ROOT_GB: "32" }).rootDiskGb).toBe(32);
+      expect(loadIncusConfig({ ...env, PODWAY_INCUS_POD_ROOT_GB: "5" }).rootDiskGb).toBe(10);
+      expect(loadIncusConfig({ ...env, PODWAY_INCUS_POD_ROOT_GB: "junk" }).rootDiskGb).toBe(20);
+    });
+  });
+
   describe("an update can NEVER leave a pod gone (outage 2026-09-29)", () => {
     it("create fails on a broken image → the old VM comes back, running, with its home volume", async () => {
       const f = fakeIncus();
@@ -463,6 +517,18 @@ describe("IncusProvider", () => {
     expect(info.status).toBe("running");
   });
 
+  it("resize reports its stages in order and returns only once the agent is ready (honest-pod-progress)", async () => {
+    const f = fakeIncus();
+    const p = mkProvider(f);
+    await p.createPod(input("pod-a"));
+    let checks = 0;
+    (p as unknown as { agentReady: () => Promise<boolean> }).agentReady = async () => ++checks >= 2; // ready on the 2nd poll
+    const stages: string[] = [];
+    await p.resize("pod-a", { cpus: 8, memoryGb: 16, diskGb: 40 }, (s) => stages.push(s));
+    expect(stages).toEqual(["stopping", "resizing", "starting", "waiting for agent"]);
+    expect(checks).toBeGreaterThanOrEqual(2); // it waited for the agent instead of returning after `start`
+  });
+
   describe("guest memory: private + mergeable RAM for block homes, free-page reporting always", () => {
     const BALLOON = '[device "qemu_balloon"]\nfree-page-reporting = "on"\n';
     const PRIVATE =
@@ -519,6 +585,56 @@ describe("IncusProvider", () => {
     const p = mkProvider(f);
     await p.createPod(input("pod-a"));
     expect(await p.podAddress("pod-a", 3000)).toBe("http://10.200.0.5:3000");
+  });
+
+  it("podAddress caches the IP briefly instead of fetching Incus state per preview request", async () => {
+    const f = fakeIncus();
+    const p = mkProvider(f);
+    await p.createPod(input("pod-c"));
+    let fetches = 0;
+    const orig = f.api.instanceState.bind(f.api);
+    f.api.instanceState = async (...a: Parameters<typeof orig>) => (fetches++, orig(...a));
+    for (let i = 0; i < 5; i++) expect(await p.podAddress("pod-c", 3000)).toBe("http://10.200.0.5:3000");
+    expect(fetches).toBe(1);
+  });
+
+  it("podAddress keeps serving the last known IP while Incus hangs (2026-12-11 outage)", async () => {
+    // Every /state call hung for ~20 min; the preview awaited the refresh, so every preview went dark.
+    const f = fakeIncus();
+    const p = mkProvider(f);
+    await p.createPod(input("pod-h"));
+    expect(await p.podAddress("pod-h", 3000)).toBe("http://10.200.0.5:3000");
+    let fetches = 0;
+    f.api.instanceState = () => (fetches++, new Promise(() => {})); // never answers
+    const realNow = Date.now;
+    Date.now = () => realNow() + 60_000; // past the TTL
+    try {
+      const got = await Promise.race([
+        Promise.all([1, 2, 3].map(() => p.podAddress("pod-h", 3000))),
+        new Promise((r) => setTimeout(() => r("hung"), 500)),
+      ]);
+      expect(got).toEqual(["http://10.200.0.5:3000", "http://10.200.0.5:3000", "http://10.200.0.5:3000"]);
+      expect(fetches).toBe(1); // one refresh in flight per pod, not one per request
+    } finally {
+      Date.now = realNow;
+    }
+  });
+
+  it("podAddress drops the cached IP once Incus says the pod has no address", async () => {
+    const f = fakeIncus();
+    const p = mkProvider(f);
+    await p.createPod(input("pod-s"));
+    await p.podAddress("pod-s", 3000);
+    f.api.instanceState = async () => null; // stopped / gone
+    const realNow = Date.now;
+    Date.now = () => realNow() + 60_000;
+    try {
+      expect(await p.podAddress("pod-s", 3000)).toBe("http://10.200.0.5:3000"); // stale, refresh starts
+      await new Promise((r) => setTimeout(r, 0));
+      await expect(p.podAddress("pod-s", 3000)).rejects.toThrow(/no address/);
+    } finally {
+      Date.now = realNow;
+    }
   });
 
   it("updating a pod flushes and shuts the guest down CLEANLY, never power-cutting it", async () => {

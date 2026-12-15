@@ -1,0 +1,40 @@
+---
+title: If a payment fails
+description: A failed card never deletes anything. You get 7 days and a daily reminder, and only paid pods are ever suspended.
+---
+
+{/* Sources (checked 2026-11-24): openspec/specs/billing "Non-payment suspends only uncovered accounts" and
+    "A grace period with daily notice precedes suspension"; packages/control-plane/src/dunning.ts
+    (DUNNING_GRACE_DAYS = 7); packages/auth/src/notify.ts sendDunningEmail; components/delinquency-banner.tsx;
+    billing spec: resume once a card or enough credit is added (sweep runs hourly). */}
+
+Cards expire and payments fail. Podway is built so this never costs you data.
+
+## When it counts as unpaid
+
+Your account is behind only when both are true:
+
+- there is no working payment: no card on file, or the last invoice failed; and
+- your credit does not cover what you owe.
+
+A working card, or enough credit, means nothing happens. A free pod is never on the bill, so it
+never makes your account unpaid.
+
+## The 7-day grace period
+
+1. For 7 days, you get one email a day. It says how much is due and how many days are left.
+2. The dashboard shows the same warning at the top.
+3. Add a card or credit at any point, and the warnings stop.
+
+## After 7 days
+
+Only the pods you pay for are suspended. A suspended pod is stopped, but its files, database and
+settings are kept. Nothing is deleted. Your free pod keeps running. You get one more email saying
+the pods are suspended.
+
+## Getting your pods back
+
+Add a card on the dashboard's **Billing** page, under **Payment method**, or use the button in the
+email. Your suspended pods start again on their own, usually within the hour.
+
+Questions about a charge? Email [support@podway.io](mailto:support@podway.io).

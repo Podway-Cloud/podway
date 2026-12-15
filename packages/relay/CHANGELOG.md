@@ -3,6 +3,68 @@
 All notable changes to `relay` (the Podway relay CLI). This mirrors the package published to
 npm as [`@podway/relay`](https://www.npmjs.com/package/@podway/relay).
 
+## 0.2.9
+
+- **The relay fetches pages even where no browser can start.** On a host where Chromium is missing or
+  crashes on launch (a Synology NAS: "browser has been closed"), the relay now falls back to a plain
+  HTTP fetch, with the User-Agent `podway-relay/<version>`, no cookies, a 20 s timeout and a 10 MB
+  cap. Pages that need JavaScript come back as an empty shell, which the pod rejects as such. The
+  relay retries the browser after 10 minutes, not on every fetch. Private addresses stay blocked:
+  every redirect is checked before it is followed, and so is the address a site name resolves to.
+- **`relay install-service` starts the relay at boot, in one command.** It installs a systemd user
+  service (and turns on linger, or prints the `sudo` line), a macOS LaunchAgent, or, on Synology DSM and
+  hosts without a systemd user session, a crontab entry at boot and every 5 minutes. No sudo. It refuses
+  to run from the `npx` cache. `relay uninstall-service` removes exactly what it added, and `relay
+  status` shows whether the service is installed and running.
+- **`relay start` exits 0 when a relay already runs**, instead of failing, so a boot task or cron can
+  run it any time.
+- **The browser's launch error is shown in full** (up to 400 characters) instead of cut at 80.
+
+## 0.2.8
+
+- **The relay restarts itself.** `relay start` now runs a small supervisor that starts the relay again
+  whenever it stops on its own (waiting 1 s, then longer, up to a minute). The relay also stops itself
+  when it is stuck: no connection to Podway for 5 minutes, or more than 300 MB of memory. Change the
+  limits with `--link-timeout-min` and `--max-rss-mb` (or `RELAY_LINK_TIMEOUT_MIN` / `RELAY_MAX_RSS_MB`).
+  Works the same on a Mac, Linux and a NAS; no system service needed. `relay stop` stops both.
+- **`relay status` shows restarts:** how many, and why the last one happened.
+- **Your relay settings in Podway show its version and memory**, and say when it needs an update or
+  uses too much memory.
+- **Disconnect works.** When you disconnect the relay in Podway, it stops and `relay status` says to
+  pair again, instead of retrying forever.
+- **Exporting history no longer uses a lot of memory.** The export is written one day at a time.
+- **`relay status` counts are exact on a busy relay**, for every `--since` window. The dashboard says
+  when a time range has more events than it shows.
+
+## 0.2.7
+
+- **The relay no longer grows in memory until it hangs.** It kept every event in its history in
+  memory for the whole retention period (30 days by default). A busy relay on a small host (a NAS
+  with 512 MB) slowly ran into swap and stopped answering after a week or two. It now keeps only the
+  newest 10,000 events in memory; the full history stays on disk and `relay dashboard` export still
+  includes all of it.
+- **Starting is faster with a long history.** The relay reads only the newest days at startup
+  instead of all of them.
+- Paired relays that stay connected are no longer un-paired 30 days after pairing (gateway change,
+  shipped separately): each reconnect now renews the token.
+
+## 0.2.6
+
+- **`relay status` shows what the relay did, as tables** — for a NAS or server where the web dashboard
+  is out of reach. One line for the relay (state, uptime, link, requests, OK %, tunnel data), then
+  requests per pod and per site with OK % and the last error. `--since 1h|24h|7d` (default 24h),
+  `--all` for more than 10 rows, `--json` for scripts. It reads the saved history only, so it stays fast
+  and works while the relay is stopped.
+
+## 0.2.5
+
+- **`relay stop` is quick and never hangs.** It now waits until the relay has really exited — at most
+  5 s, then it force-stops it — so a boot script that runs `relay stop` then `relay start` never races
+  the old relay. The relay itself also exits within 4 s, even if its browser is slow to close.
+- **Short commands start faster.** `relay status`, `relay stop` and the other short commands no longer
+  load the dashboard and network code, which matters on a slow NAS CPU (about 4× less startup work).
+- `relay restart` uses the same safe stop.
+
 ## 0.2.4
 
 - **Republished under the Podway name.** The package source was renamed with everything else, but

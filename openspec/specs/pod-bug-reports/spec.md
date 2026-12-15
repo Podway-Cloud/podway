@@ -22,6 +22,11 @@ pod.
 - **THEN** a report with the bundle SHALL reach the control plane on its next poll, and the CLI SHALL
   print that it was queued
 
+#### Scenario: A long summary is not truncated away
+- **WHEN** an agent files a report whose summary is longer than 300 characters
+- **THEN** the stored summary SHALL be capped at 300 characters AND the report's detail SHALL carry the
+  full summary text (ahead of any detail the agent passed), so nothing the agent wrote is lost
+
 #### Scenario: A secret appears in a log line
 - **WHEN** a collected log line contains the value of a pod secret
 - **THEN** the stored report SHALL contain `[redacted]` in its place, never the value
@@ -29,8 +34,9 @@ pod.
 ### Requirement: The pod-agent reports known failures on its own
 
 The pod-agent SHALL file a report without any agent for failures it detects that are unambiguous
-platform faults: the Codex RC daemon failing to start 10 times in a row, and a startup entry the watchdog
-gave up on after its retries. Each automatic report SHALL fire at most once per failure per 6 hours, and
+platform faults: the Codex RC daemon failing to start 10 times in a row, and the dev server the watchdog
+gave up on after its retries. Any other startup entry is a job the agent added: its crash loop is the
+agent's bug, so it is NOT reported (the agent gets one pod message instead — pod-observability). Each automatic report SHALL fire at most once per failure per 6 hours, and
 automatic and manual reports together SHALL be rate-limited to 5 per pod per hour. (A relogin that never
 lands is NOT auto-reported: it is indistinguishable from an owner who walked away from the wizard. A
 watchdog session restart is NOT: the restart is the recovery, and the process exits before a bundle can

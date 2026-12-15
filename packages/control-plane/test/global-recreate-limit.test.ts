@@ -1,4 +1,4 @@
-import { describe, expect, it, beforeEach } from "vitest";
+import { vi, describe, expect, it, beforeEach } from "vitest";
 import path from "node:path";
 import os from "node:os";
 import { promises as fs } from "node:fs";
@@ -34,7 +34,7 @@ describe("recreates are bounded GLOBALLY, not just per caller", () => {
     provider = new MockProvider();
     store = new InMemoryPodStore();
     root = await envRoot("plain");
-    svc = new PodService(provider, store, { environmentsRoot: root });
+    svc = new PodService(provider, store, { environmentsRoot: root, autoGate: { gapMs: 0 } });
     provider.agentStatusResult = "idle";
   });
 
@@ -69,7 +69,10 @@ describe("recreates are bounded GLOBALLY, not just per caller", () => {
     const image = `pod-base@${PIN}`;
     await svc.updateIdlePods("u1", PIN, DWELL, image, 3);
     await svc.updateIdlePods("u2", PIN, DWELL, image, 3);
-    await new Promise((r) => setTimeout(r, 80)); // let the lanes start
+    // Wait for the lanes to start (a fixed 80 ms saw peak 0 on a loaded CI box, 2026-11-05), then a beat
+    // more so any lane the gate failed to hold would have started too.
+    await vi.waitFor(() => expect(peak).toBeGreaterThan(0), { timeout: 10_000 });
+    await new Promise((r) => setTimeout(r, 200));
 
     // Per-CALL the cap is 3 each, which is 6. The global gate is what stops that.
     expect(peak).toBeLessThanOrEqual(4);
@@ -88,8 +91,7 @@ describe("recreates are bounded GLOBALLY, not just per caller", () => {
     }) as typeof provider.updateImage;
 
     await svc.updateIdlePods("u1", PIN, DWELL, `pod-base@${PIN}`, 3);
-    await new Promise((r) => setTimeout(r, 300));
-    expect(seen).toHaveLength(6);
+    await vi.waitFor(() => expect(seen).toHaveLength(6), { timeout: 10_000 });
   });
 
   it("a FAILING recreate frees its slot, so the batch does not wedge", async () => {
@@ -102,7 +104,8 @@ describe("recreates are bounded GLOBALLY, not just per caller", () => {
     }) as typeof provider.updateImage;
 
     await svc.updateIdlePods("u1", PIN, DWELL, `pod-base@${PIN}`, 2);
-    await new Promise((r) => setTimeout(r, 300));
-    expect(n).toBe(4); // the other three still ran; a leaked slot would have stalled them
+    // Wait for the condition, not a fixed 300 ms: on a loaded CI box no lane had even started by then
+    // (n was 0, 2026-11-17). A leaked slot still fails this — the batch stalls at 1-2 and the wait times out.
+    await vi.waitFor(() => expect(n).toBe(4), { timeout: 10_000 });
   });
 });

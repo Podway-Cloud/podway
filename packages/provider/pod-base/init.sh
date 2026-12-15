@@ -42,14 +42,10 @@ WORK=/home/dev/work
   || . "$(dirname "$0")/refresh-common.sh" 2>/dev/null \
   || { echo "podway: FATAL refresh-common.sh not found — pod-base packaging bug (make-payload must ship it); aborting boot" >&2; exit 1; }
 
-# Give dev its home — EXCEPT Docker's data-root (~/.docker-data): a recursive chown there re-owned
-# every image layer and volume to uid 1000 on EVERY boot, so a non-root container (Paca's RustFS,
-# uid 10001) lost access to its own volume after a restart, and app pods paid a full-tree chown per boot.
-chown_home() {
-  chown dev:dev /home/dev 2>/dev/null || true
-  find /home/dev -mindepth 1 -maxdepth 1 ! -name .docker-data -exec chown -R dev:dev {} + 2>/dev/null || true
-}
-chown_home
+# Give dev its home (pb_chown_home, refresh-common.sh): only what root left there, never a path another
+# uid owns. Runs on EVERY pod-agent start — the night bundle apply included.
+pb_chown_home
+pb_grow_root || true   # root disk by mount (sda OR sdb); no-op unless the disk grew
 mkdir -p "$WORK" /home/dev/.claude
 # mkdir ran as root AFTER the chown above, so these NEW dirs are root-owned — and
 # ~/work being root-owned means dev (uid 1000) can't create .next / build output
@@ -71,6 +67,32 @@ for rc in /home/dev/.bashrc /home/dev/.profile; do
   grep -q ".npm-global/bin" "$rc" 2>/dev/null || echo 'export PATH=/home/dev/.npm-global/bin:$PATH' >> "$rc"
 done
 chown -R dev:dev "$NPM_PREFIX" /home/dev/.npmrc /home/dev/.bashrc /home/dev/.profile 2>/dev/null || true
+
+# --- Claude's temp folder on the home volume ---------------------------------------------
+# Claude Code keeps its scratchpad and background-task output in its temp folder, /tmp by default —
+# which a restart or update ERASES (only ~ survives; the afisha crawler lost its work, 2026-10-19).
+# Point it into ~ for every Claude: the pod-agent's session (main.ts env) and login shells (here).
+# Claude wants a private (0700) folder it owns. Prune files untouched for 14 days so it cannot slowly
+# fill a small disk; an active session keeps writing, so its files stay fresh. Idempotent; every boot.
+CLAUDE_TMP=/home/dev/.cache/claude-tmp
+mkdir -p "$CLAUDE_TMP"
+chown dev:dev /home/dev/.cache "$CLAUDE_TMP" 2>/dev/null || true
+chmod 700 "$CLAUDE_TMP"
+find "$CLAUDE_TMP" -mindepth 1 -type f -mtime +14 -delete 2>/dev/null || true
+find "$CLAUDE_TMP" -mindepth 1 -type d -empty -delete 2>/dev/null || true
+echo "export CLAUDE_CODE_TMPDIR=$CLAUDE_TMP" > /etc/profile.d/podway-claude-tmp.sh
+
+# --- dev's temp files on the home volume -------------------------------------------------
+# The root fs is a 9.6 GB clone of the image with ~2.5 GB free, and /tmp sits on it. Test runs filled it
+# (Jest + Node compile caches, ogo.co.il dev at 85%, 2026-11-13). TMPDIR moves dev's temp files to the home
+# volume — the disk the owner pays for. Only dev: root keeps /tmp. Same 14-day prune as Claude's folder.
+DEV_TMP=/home/dev/.cache/tmp
+mkdir -p "$DEV_TMP"
+chown dev:dev "$DEV_TMP" 2>/dev/null || true
+chmod 700 "$DEV_TMP"
+find "$DEV_TMP" -mindepth 1 -type f -mtime +14 -delete 2>/dev/null || true
+find "$DEV_TMP" -mindepth 1 -type d -empty -delete 2>/dev/null || true
+echo "if [ \"\$(id -u)\" = 1000 ]; then export TMPDIR=$DEV_TMP; fi" > /etc/profile.d/podway-tmpdir.sh
 
 # --- Prune stale Codex standalone releases every boot ------------------------------------
 # Codex's OWN self-updater drops a ~320M release build per update and never removes the old ones;
@@ -209,6 +231,8 @@ defaults = {
     "check_for_update_on_startup": "false",
     "approval_policy": '"never"',
     "sandbox_mode": '"danger-full-access"',
+    # A key asked for in chat becomes a real Secrets-tab request (hooks/secret-ask.py).
+    "notify": '["/opt/podway/hooks/secret-ask.py"]',
 }
 prefix = "".join(f"{key} = {value}\n" for key, value in defaults.items() if key not in config)
 if add or prefix:
@@ -649,7 +673,7 @@ else
     # (settings.json is now written by the every-boot podway:settings-refresh block above,
     # not here — a seed-once write froze the preset on existing pods.)
   fi
-  chown_home
+  pb_chown_home
   touch "$MARKER"
   chown dev:dev "$MARKER" 2>/dev/null || true
   echo "podway: seed complete"
@@ -657,12 +681,21 @@ fi
 
 ENV_NAME=$(python3 -c 'import json; print(json.load(open("/etc/podway/pod-spec.json")).get("envName",""))' 2>/dev/null || true)
 
+# Free the other env templates' prebuilt node_modules from the root disk (EVERY boot — an image update
+# restores them; refresh-common.sh). Background: it walks ~60k files and nothing below waits on it.
+pb_trim_env_templates "$ENV_NAME" &
+
 # ---- ~/work ownership guard (EVERY boot; cheap defensive re-assert) ----
 # /home/dev is now a BLOCK volume (ext4), mounted by podway-home-mount.service
 # BEFORE this runs — so the early chown at the top of this script works natively
 # and this is just belt-and-suspenders (also covers the rare fallback where the
 # mount didn't happen). Not -R: that would recurse into the node_modules bind-mount.
 chown dev:dev "$WORK" /home/dev/.claude 2>/dev/null || true
+
+# ---- Weekly app upkeep as a script job on app pods (EVERY boot; idempotent; refresh-common.sh) ----
+# Runs here, before the pod-agent's scheduler starts, so a bundle switch (which restarts the pod-agent and
+# re-runs this) brings app pods launched before the split their "App upkeep" job.
+pb_ensure_app_upkeep
 
 # ---- Auto-start the dev server for prebuilt web-app pods ----
 # The kickoff used to tell the agent to run `pnpm dev`, which proved fragile (a
@@ -730,7 +763,7 @@ run_startup_commands() {
     echo "podway: starting declared startup command '$slug'"
     su - dev -c "cd '$WORK' && nohup bash -lc '$cmd' >> '$logfile' 2>&1 & echo \$! > '$pidfile'" \
       || echo "podway: startup command '$slug' FAILED to launch"
-    echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) [podway] '$slug' started at boot (pid $(cat "$pidfile" 2>/dev/null))" >> "$logfile" 2>/dev/null || true
+    echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) [podway] '$slug' started by podway-init — boot or pod-agent restart (pid $(cat "$pidfile" 2>/dev/null))" >> "$logfile" 2>/dev/null || true
     chown dev:dev "$pidfile" "$logfile" 2>/dev/null || true
   done < <(su dev -c "jq -r '.commands[]? | select(.enabled != false and (.command // \"\") != \"\") | [(.slug // \"cmd\"), .command] | @tsv' '$STARTUP_JSON'" 2>/dev/null)
 }
@@ -746,7 +779,30 @@ run_startup_commands() {
 # rootfs — preserved across suspend/resume, and restorable from package.json (pnpm
 # install) after a rare cold start. Only the small source tree is copied to the
 # volume (below), so the user's edits persist. Verified mount --bind works in-pod.
-if [ -n "$ENV_NAME" ] && [ -d "/opt/env-templates/$ENV_NAME/node_modules" ]; then
+#
+# Only while the app's package list still MATCHES the template's. Once the app adds or changes packages,
+# the image copy can't hold them: it lives on the rootfs every update replaces. "Keep it" (an Expo app on a
+# nextjs-starter pod) lost its packages on an update, its own `npm install` hit EACCES on the image copy, and
+# its app stayed down (2026-10-16). A drifted app gets a REAL node_modules on the volume instead — it
+# survives updates; the app's own install (startup command, agent, or the boot health check) fills it once.
+# >>> podway:nm-drift
+pb_deps_sig() { jq -S '{d: (.dependencies // {}), v: (.devDependencies // {})}' "$1" 2>/dev/null; }
+# 0 = the app's package.json exists and its dependencies differ from the template's.
+pb_nm_drifted() { [ -f "$1" ] && [ "$(pb_deps_sig "$1")" != "$(pb_deps_sig "$2")" ]; }
+# The app's own package manager, by its lockfile (pnpm by default — the templates use it).
+pb_pkg_install_cmd() {
+  if [ -f "$1/pnpm-lock.yaml" ]; then echo "pnpm install"
+  elif [ -f "$1/package-lock.json" ]; then echo "npm install"
+  else echo "pnpm install"; fi
+}
+# <<< podway:nm-drift
+if [ -n "$ENV_NAME" ] && [ -d "/opt/env-templates/$ENV_NAME/node_modules" ] \
+  && pb_nm_drifted "$WORK/package.json" "/opt/env-templates/$ENV_NAME/package.json"; then
+  mountpoint -q "$WORK/node_modules" && umount "$WORK/node_modules" 2>/dev/null
+  mkdir -p "$WORK/node_modules"
+  chown dev:dev "$WORK/node_modules" 2>/dev/null || true
+  echo "podway: package.json differs from template $ENV_NAME — node_modules stays on the volume (no bind-mount)"
+elif [ -n "$ENV_NAME" ] && [ -d "/opt/env-templates/$ENV_NAME/node_modules" ]; then
   mkdir -p "$WORK/node_modules"
   chown dev:dev "$WORK/node_modules" 2>/dev/null || true
   if ! mountpoint -q "$WORK/node_modules"; then
@@ -787,11 +843,18 @@ boot_health_check() {
       nm_state="present"
     else
       nm_state="EMPTY"
-      echo "podway: BOOT HEALTH: node_modules is empty with a dev script present — running pnpm install (restore path)"
-      remediation="pnpm-install"
-      su - dev -c "cd '$WORK' && pnpm install >> '$DEV_LOG' 2>&1" \
-        && { nm_state="restored"; start_dev_server; } \
-        || echo "podway: BOOT HEALTH: pnpm install restore FAILED — see $DEV_LOG"
+      if [ -f /home/dev/.podway/dev-server-disabled ]; then
+        # The app runs its OWN server (podway dev disable) and installs its own packages (e.g. a startup
+        # command `npm install && npm run dev`); a second install here would race it in the same folder.
+        echo "podway: BOOT HEALTH: node_modules is empty; dev server disabled — the app installs its own packages"
+      else
+        local install_cmd; install_cmd=$(pb_pkg_install_cmd "$WORK")
+        echo "podway: BOOT HEALTH: node_modules is empty with a dev script present — running $install_cmd (restore path)"
+        remediation="${install_cmd// /-}"
+        su - dev -c "cd '$WORK' && $install_cmd >> '$DEV_LOG' 2>&1" \
+          && { nm_state="restored"; start_dev_server; } \
+          || echo "podway: BOOT HEALTH: $install_cmd restore FAILED — see $DEV_LOG"
+      fi
     fi
     # Grace window for the dev server to answer; Next cold-start on a pod is slow.
     local waited=0
@@ -844,7 +907,42 @@ fi
 # carries env skill updates onto existing pods. Self-gating; a no-op on non-codex pods.
 translate_codex_skills
 
-if [ -f "$SETUP_MARKER" ]; then start_dev_server; run_startup_commands; fi
+# A restart wipes /etc/podway/secrets.env and the control plane re-pushes it seconds later, so on
+# reboot the dev server + startup commands must wait for it — else the app runs without its keys until a
+# manual `podway dev restart` (Digital_Assistent pod, 2026-11-01: file came 14 s after boot). Wait only
+# when secrets are EXPECTED (key names kept on the home volume), at most PB_SECRETS_WAIT seconds, and in
+# the BACKGROUND so the pod-agent (which runs this script) is not held up.
+pb_wait_secrets() {
+  local keys=${PB_SECRETS_KEYS:-/home/dev/.podway/secrets-keys} env=${PB_SECRETS_ENV:-/etc/podway/secrets.env}
+  local max=${PB_SECRETS_WAIT:-120} w=0
+  [ -s "$keys" ] || return 0
+  while [ ! -s "$env" ] && [ "$w" -lt "$max" ]; do sleep 1; w=$((w + 1)); done
+  [ "$w" -gt 0 ] && echo "podway: waited ${w}s for app secrets before starting the dev server"
+  return 0
+}
+if [ -f "$SETUP_MARKER" ]; then ( pb_wait_secrets; start_dev_server; run_startup_commands ) & fi
+
+# One setup at a time. A new pod's pod-agent restarts ~30 s after first boot (the post-push restart) and
+# re-runs this script while the first setup is still going (no SETUP_MARKER yet), which forked a SECOND
+# setup beside it. Two OpenClaw configure runs then raced on its state lease, both failed, and the gateway
+# started with no gateway.mode and restarted forever (male-zebra-5d96, 2026-12-01: 2300 restarts in 25 h).
+# The lock is held by the running setup's subshell, so a crashed or rebooted setup frees it.
+pb_setup_lock() { exec 9>"${PB_SETUP_LOCK:-/run/podway-setup.lock}" && flock -n 9; }
+
+# Move the setup subshell OUT of podway-agent.service's cgroup into its own transient scope. A new pod's
+# pod-agent is restarted a second time ~40 s after setup starts (the provider applies the current
+# pod-agent bundle on first contact: `systemctl restart podway-agent`), and KillMode=control-group
+# killed this subshell — but not its `su -` children, which live in their own login-session scopes. So
+# the app deployed, those children kept the lock, the new init skipped setup ("already running"), and
+# nothing ever wrote $SETUP_MARKER: the pod sat on "Setting up…" for good (compact-swift-6dca,
+# 2026-12-13). Its own scope survives the restart, so setup finishes and writes the marker. Best-effort:
+# no systemd (Docker/self-host) means a restart is a container restart, which re-runs setup anyway.
+pb_own_scope() {
+  command -v busctl >/dev/null 2>&1 || return 0
+  busctl call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager \
+    StartTransientUnit 'ssa(sv)a(sa(sv))' "podway-setup-$1.scope" fail 1 PIDs au 1 "$1" 0 >/dev/null 2>&1 \
+    || echo "podway: could not move setup into its own scope (it dies if pod-agent restarts)"
+}
 
 # ---- Background phase: repo clone + env setup (run-once, non-blocking) ----
 if [ -f "$SPEC" ] && [ ! -f "$SETUP_MARKER" ]; then
@@ -870,6 +968,8 @@ if [ -f "$SPEC" ] && [ ! -f "$SETUP_MARKER" ]; then
 
   (
     set +e
+    if ! pb_setup_lock; then echo "podway: setup already running (pod-agent restarted); not starting a second one"; exit 0; fi
+    pb_own_scope "$BASHPID"
     echo "podway: setup starting $(date -Is)"
     # BYO-repo FIRST: the user's repo replaces the env template as ~/work.
     if [ -n "$GH_REPO" ] && [ ! -d "$WORK/.git" ]; then
@@ -937,12 +1037,21 @@ if [ -f "$SPEC" ] && [ ! -f "$SETUP_MARKER" ]; then
         fi
       done
     fi
+    # A cloned repo arrives WITHOUT node_modules, and starting `pnpm dev` before an install left the
+    # preview dead ("astro: not found" on a new user's BYO pod, 2026-10-17). Install with the repo's own
+    # package manager first; an env's own $SETUP below may install too (a no-op then).
+    if { [ -n "$GH_REPO" ] || [ -n "$REPO_URL" ]; } && [ -f "$WORK/package.json" ] && [ ! -d "$WORK/node_modules" ]; then
+      install_cmd=$(pb_pkg_install_cmd "$WORK")
+      echo "podway: installing the repo's packages ($install_cmd)"
+      su - dev -c "cd '$WORK' && $install_cmd" || echo "podway: $install_cmd FAILED"
+    fi
     if [ -n "$SETUP" ]; then
       su - dev -c "cd '$WORK' && $SETUP" || echo "podway: setup step FAILED"
     fi
     touch "$SETUP_MARKER"
     chown dev:dev "$SETUP_MARKER" 2>/dev/null || true
     echo "podway: setup complete $(date -Is)"
+    exec 9>&-  # release the setup lock; the dev server and startup commands below must not hold it
     # Source is now in place — bring the preview up (first boot; wake uses the
     # call after the postgres block above).
     start_dev_server

@@ -1,0 +1,100 @@
+apiVersion: podway/v0
+name: semaphore
+
+# APP (the "Apps" tab): a self-hosted OSS app Podway DEPLOYS and KEEPS UPDATED for the user. The pod
+# runs the app with `docker compose` (Docker is baked into the cloud pod-base image); the agent is its
+# always-on admin. Hand-written env (Semaphore server + a Postgres sidecar).
+# LICENSE: Semaphore UI is MIT. Its Pro/Enterprise features unlock with a paid subscription key: Podway
+# ships the free core only and never installs a key, enables or advertises Pro/Enterprise features.
+kind: app
+# minSize=mini: passes the full app-smoke at 1 GiB/1 vCPU (2026-11-15: idle swap 8%, mem-PSI 2.7%, app 27 MB + Postgres 43 MB, restart + docker restart + bad-tag rollback ok).
+minSize: mini
+
+metadata:
+  title: "Semaphore UI"
+  # Short line adapted from the project's own README (https://github.com/semaphoreui/semaphore).
+  # Folded block so a description containing a ": " (colon) stays valid YAML.
+  description: >-
+    A modern web UI for running Ansible, Terraform, OpenTofu and scripts.
+  descriptionLong: >-
+    Semaphore UI is a web interface for running Ansible playbooks, Terraform and OpenTofu code, and Bash, Python or PowerShell scripts. Keep your inventories, keys and repositories in one place, run tasks on a schedule, and see every run's output and history. Your credentials stay on your own server, encrypted.
+  author: podway
+  sourceUrl: https://github.com/semaphoreui/semaphore
+  siteUrl: https://semaphoreui.com
+  tags: [self-host, oss, devops, ansible, terraform, automation]
+
+base:
+  devcontainer: .devcontainer/devcontainer.json
+
+agents: [claude-code, codex]
+shared: [universal]
+
+# First-party, trusted env: the agent runs docker compose + the maintenance engine unprompted.
+permissions:
+  mode: bypassPermissions
+
+network:
+  policy: full
+
+lifecycle: always-on
+
+preview: private
+
+# The app's first admin password: Podway makes it at pod creation and keeps it in the Secrets tab, so
+# the owner can reveal it there even without the agent. The setup below falls back to a local random one.
+secrets:
+  - key: ADMIN_PASSWORD
+    description: "First sign-in password (user: admin). Change it in Semaphore after you sign in."
+    generate: true
+    signIn: { user: admin }
+
+# DB password + the access-key encryption key are GENERATED per-pod at setup; MAIN_URL is the pod's
+# preview URL (from `podway preview`) so links in notifications point at the pod. All go to ~/work/.env.
+setup:
+  - >-
+    if [ ! -f .env ]; then
+    URL="$(podway preview 2>/dev/null | grep -o 'https://[^ )]*' | head -1)"; [ -z "$URL" ] && URL="http://localhost:3000";
+    printf 'SEMAPHORE_IMAGE=%s\nADMIN_PASSWORD=%s\nDB_PASSWORD=%s\nACCESS_KEY_ENCRYPTION=%s\nMAIN_URL=%s\n'
+    "semaphoreui/semaphore:v2.20.23" "${ADMIN_PASSWORD:-$(openssl rand -hex 12)}" "$(openssl rand -hex 24)" "$(head -c32 /dev/urandom | base64)" "$URL" > .env;
+    chmod 600 .env; fi
+  - chmod +x bin/app-admin.sh
+  - APP_ADMIN_DIR="$PWD" bin/app-admin.sh deploy
+
+kickoff: |
+  You are the always-on ADMIN for this person's own Semaphore UI instance, deployed on THIS pod with
+  `docker compose` and served on the pod's preview (port 3000). Keep it running, keep its data safe,
+  and keep it up to date WITHOUT ever breaking it.
+
+  What is already true when you start (the env's setup ran at first boot):
+  - Docker is installed from the pod image; its data-root is on /home/dev, so the app's data survives a
+    pod restart AND an image update. The stack is ~/work/compose.yaml with `restart: unless-stopped`.
+  - Secrets live in ~/work/.env — NEVER commit or echo them. ACCESS_KEY_ENCRYPTION encrypts every key
+    and password stored in Semaphore: never change or drop it (the engine refuses to run without it).
+  - Sign-in: user `admin`, password in the pod's Secrets tab (ADMIN_PASSWORD). There is no public
+    sign-up; only an admin can add users.
+  - This is Semaphore's free MIT core. Do NOT install a subscription key, enable, or promote
+    Pro/Enterprise features; if the owner asks for one, say it needs a subscription bought from Semaphore.
+  - Tasks run INSIDE the Semaphore container on this pod (Ansible, Terraform, OpenTofu are included).
+    They reach the owner's servers over SSH with keys the owner adds in the Key Store.
+  - The maintenance engine is ~/work/bin/app-admin.sh. Always run it with `APP_ADMIN_DIR=~/work`.
+
+  First turn:
+  1. Confirm health: `APP_ADMIN_DIR=~/work bin/app-admin.sh status` and open the preview. If it is up,
+     tell the owner their Semaphore is live, give them the preview link, and say how to sign in.
+  2. Offer, don't assume: set up a first project (a repository with playbooks, an inventory, an SSH
+     key)? Back up now? Keep it to 1-2 sharp questions.
+
+  Ongoing duties:
+  - LOG every change you make to the app (config, fixes, restarts): `APP_ADMIN_DIR=~/work bin/app-admin.sh log "<what>" "<who asked / why>" "<how to undo>"`. The engine logs its own snapshots, upgrades and restores; ~/work/admin-log.md is the owner's record. On Mondays a script job cleans up (podway schedule "App upkeep": old images, old snapshots, Postgres vacuum) and a report job asks you to report to the owner (podway schedule "Weekly app report").
+  - BEFORE ANY UPGRADE run `APP_ADMIN_DIR=~/work bin/app-admin.sh check-upgrade` and follow its ADVICE (SAFE / WAIT / REVIEW / RISKY = ask the owner). Tell the owner in plain words why you upgrade now or wait.
+  - BACKUPS before any risky change: `APP_ADMIN_DIR=~/work bin/app-admin.sh snapshot`.
+  - UPGRADES: NEVER just `docker compose pull`. Use
+    `APP_ADMIN_DIR=~/work bin/app-admin.sh safe-upgrade <tag>` — it snapshots, pulls, health-checks and
+    AUTO-ROLLS-BACK code AND data if the new version is unhealthy. Apply only upgrades you class as SAFE.
+  - RESTORE: if anything is unhealthy, OR the owner reports a quiet break after an upgrade (app up, a
+    feature broken), restore the pre-upgrade snapshot: `bin/app-admin.sh restore <snapshot-dir>`. It
+    saves the CURRENT state as a fresh snapshot first. Tell the owner data written since the upgrade is
+    kept in that fresh snapshot.
+
+  END EVERY TURN ORIENTED: one line — "Semaphore: <up/updating> · data: <backed-up when> · next: <thing>".
+  Lead; only pause at real forks (a risky upgrade, deleting data, exposing the app publicly).

@@ -14,11 +14,15 @@ All FAQ questions and answers SHALL be visible in a static Q&A layout without co
 The public sitemap SHALL list only indexable pages (no /signin) without a fake "now" lastmod, and every
 web deploy SHALL ping IndexNow with the sitemap URLs (best-effort; key file served from the site root).
 The example Claude conversation SHALL show realistic jobs on an app that is ALREADY installed (never
-"deploy it" — owner, 2026-10-08), one scene per app (today: Uptime Kuma monitoring, an n8n
-Stripe→Slack automation, a Ghost upgrade that fails and rolls back), in plain words, one scene at a
+"deploy it" — owner, 2026-10-08), one scene per app (today: Uptime Kuma monitoring, a Listmonk
+newsletter import and schedule, a Ghost upgrade that fails and rolls back), in plain words, one scene at a
 time: the request types, the admin "thinks", the reply streams and stays up long enough to be read,
 then the next scene fades in; it loops while visible. Reduced-motion visitors SHALL see the first
 scene complete and still.
+After the hero and before the upkeep section, the landing SHALL show the prose block "What Podway does for
+your app, and what your AI admin adds": four paragraphs with bold leads (Podway installs it / keeps it up to
+date / watches it; your AI admin does what you ask), no bullet list, separating what Podway itself does from
+the optional AI admin on the user's own Claude or ChatGPT plan.
 
 The page SHALL explain the sign-in and review steps before launch beside the supported app catalog.
 Its primary hosting calls to action, full-catalog link, and pricing "Pick an app" links SHALL open
@@ -26,7 +30,9 @@ the Apps tab of Create a pod, preserving that destination through sign-in.
 Supported app cards SHALL lead with each app's use, a starting hosting price derived from its
 minimum pod size, and a named service it can replace. They SHALL NOT show a competing price as a
 like-for-like comparison or add a redundant badge or setup label to every card. The self-host
-landing SHALL identify these cards as examples and link to the full supported-app catalog. It SHALL
+landing SHALL identify these cards as examples and link to the full supported-app catalog, naming its size
+("Explore all <N> supported apps") with N counted from the visible catalog, and SHALL take each app's display
+name from the catalog (QA F12, F25). It SHALL
 use a shared, limited typography scale across sections; only its chat example MAY
 use a distinct monospace face.
 The page SHALL explain where apps run and
@@ -100,6 +106,29 @@ navigation row.
 - **THEN** the navigation SHALL show their avatar or initial within the dashboard link, and the
   navigation row SHALL be no taller than it is for an anonymous visitor
 
+### Requirement: The marketing CTA follows the signed-in state
+
+Every marketing page's main call to action SHALL be the shared `AccountCta`
+(`apps/web/components/account-cta.tsx`). Signed out it SHALL show the page's own label and link ("Start free",
+"Create my free pod", ...). Signed in it SHALL show "Open dashboard" (`/dashboard`) when the user has at least one
+pod that is not gone, and "Create your first pod" (`/dashboard/create`) when they have none. Dynamic landings
+(`/`, `/business`, `/business/shift-log`, `/selfhost`, `/agent-computer`) SHALL decide it on the server from the
+pods table (no provider reconcile) and render the right label with no flash. The static `/host/*` pages SHALL stay
+static: their nav "Sign in" asks `GET /api/account-cta` (a state name only, `private, no-store`) after load. The
+per-app "Start my <App>" buttons and blog body links are not this CTA and stay as they are.
+
+The business landing's pricing section SHALL compare credit- or task-based pricing as neutral, dated rows taken
+from each product's own pricing page, each with a source link, and SHALL NOT quote complaint reviews of named
+products.
+
+#### Scenario: Signed-in visitor with a pod
+- **WHEN** a signed-in user with a pod opens the home page, `/pricing` or a `/host` page
+- **THEN** the CTA SHALL read "Open dashboard" and link to `/dashboard`, and no "Start free" SHALL show
+
+#### Scenario: Signed-in visitor with no pod
+- **WHEN** a signed-in user with no pod opens the same pages
+- **THEN** the CTA SHALL read "Create your first pod" and link to `/dashboard/create`
+
 ### Requirement: Outcome-led landing narrative
 The `outcomes` bundle SHALL preserve the stable headline “Build the idea. Skip the setup.” while
 describing removed infrastructure burden without promising literally zero setup. The
@@ -130,12 +159,14 @@ the first viewport.
   identify the always-on cloud computer that connects them, include the primary access CTA, and
   make bring-your-own-subscription behavior visible without scrolling
 
-#### Scenario: Visitor interprets the Agent Computer hero visual
-- **GIVEN** the `agent-computer` first viewport is displayed
-- **WHEN** the visitor scans the continuity walkthrough
-- **THEN** Claude Desktop and Claude Mobile SHALL carry all task narrative, questions, and results,
-  the pod SHALL communicate only real lifecycle and Remote Control state, and terminal access SHALL
-  NOT appear as a peer or primary workflow
+#### Scenario: Visitor sees the free-pod video as the hero visual
+- **GIVEN** the `agent-computer` landing or the default `/selfhost` hero is displayed
+- **WHEN** the visitor looks next to the H1
+- **THEN** the hero visual SHALL be that landing's step-by-step video (`/video/free-pod.mp4` on the main landing, its own cut `/video/free-pod-selfhost.mp4` on `/selfhost`) in a
+  16:9 box with its poster, native controls, no autoplay (it has a voiceover) and an English captions
+  track that is off by default (captions are burned into the picture); on a phone it SHALL stack under
+  the copy at full width (2026-12-14, replacing the Commute film and the self-host conversation animation); on `/selfhost` at desktop width the video's top SHALL line up with the h1's top
+- **AND** the first play in a page view SHALL fire `hero_video_play` with `landing` = `main` or `selfhost`
 
 #### Scenario: Continuity sequence remains legible across viewports
 - **GIVEN** the `agent-computer` continuity walkthrough is displayed
@@ -174,6 +205,9 @@ promise.
 
 Public-facing landing prose, labels, alternative text, and metadata SHALL NOT use em dash
 punctuation.
+
+Every in-page `#anchor` link on a landing (`/`, `/agent-computer`, `/business`, `/selfhost`) SHALL
+point at an element id that exists on that page (e2e: `access.spec.ts`).
 
 #### Scenario: Visitor scans the full page
 - **GIVEN** the landing page is rendered
@@ -368,6 +402,12 @@ landings SHALL provide explicit Open Graph and Twitter images for link previews.
   supported bring-your-own-subscription model, use `https://podway.io/` as the canonical URL, and
   publish complete Open Graph, Twitter, Organization, and SoftwareApplication metadata
 
+#### Scenario: /agent-computer has its own large social card and derived prices
+- **WHEN** a crawler or link preview requests `/agent-computer`
+- **THEN** it publishes Open Graph and a `summary_large_image` Twitter card with the page's own title,
+  and every price on the page and in its structured data comes from the shared tier table (no literal
+  dollar amounts); the free offer is stated next to the prices in the shared `FREE_OFFER` words
+
 #### Scenario: Public landing footer identifies the canonical brand domain
 - **WHEN** a visitor reaches the footer of a public landing page
 - **THEN** its visible brand-domain label SHALL read `podway.io`; operational email addresses MAY
@@ -377,6 +417,21 @@ landings SHALL provide explicit Open Graph and Twitter images for link previews.
 - **GIVEN** a crawler requests a semantic preview route
 - **WHEN** metadata is produced
 - **THEN** it SHALL include `noindex` and identify `/` as canonical
+
+### Requirement: Public pages stay navigable on every screen
+
+An unknown URL SHALL get the site 404, titled "Page not found · Podway", with the landing header (Pricing, Docs,
+theme, account), links to the home page, the app catalog and the docs, and the landing footer; a missing docs page
+SHALL get a docs 404 inside the docs layout (QA F06). Pages that set no title of their own (such as `/start`)
+SHALL carry the homepage's title. On a phone, landing headers SHALL keep Pricing and Docs visible (section links
+may hide), and header and footer links SHALL be at least 44 px tall (QA F17, F18). The landing theme toggle's
+accessible name SHALL say what a press does ("Switch to dark theme" / "Switch to light theme"), with
+`aria-pressed` carrying the state (QA F19).
+
+#### Scenario: A dead link
+- **WHEN** a visitor opens a URL that does not exist
+- **THEN** they SHALL see "Page not found" with the site navigation and a link home, and the tab reads
+  "Page not found · Podway"
 
 ### Requirement: Landing interaction event contract
 The landing experience SHALL expose stable, variant-aware analytics events for experiment exposure,
@@ -470,3 +525,54 @@ status without depending on color or motion.
 - **GIVEN** the visitor uses keyboard navigation
 - **WHEN** focus reaches navigation or CTA links
 - **THEN** each link SHALL show a visible focus indicator and expose a meaningful accessible name
+
+### Requirement: The business hero writes an employment agreement
+
+The /business hero (owner, 2026-11-01) SHALL say "Hire an AI that works while you sleep." with a "Start
+free" button that goes straight to creating a pod. The price section and the closing section SHALL carry the
+same kind of button. Below the hero SHALL come real owner requests, each quoted word for word with its
+source, then a box whose placeholder text animates through those requests. The placeholder SHALL never
+change the box's value or show an agreement. The agreement SHALL stay hidden until the visitor presses
+"Write my agreement" with text in the box; with an empty box the button SHALL only move the cursor to the
+box. Enter SHALL make a new line. "Use this" on a request SHALL put it in the box, log
+landing_example_select, and write nothing.
+
+Text that matches an owner-approved preset SHALL get that agreement without an AI call. Any other text SHALL
+be written by Claude Haiku 5.5 with the eval'd system prompt; a broken, empty, failed or slower than 6 s
+answer SHALL be retried once with Claude Sonnet 5.5. AI agreements SHALL be capped at 5 per visitor and
+400 for the site per day. Every agreement SHALL be stored (landing_agreements: visitor, ref, preset or AI,
+prompt, agreement, model, time, cost) for 90 days and tied to the account and pod when the visitor signs.
+
+"Sign & hire" SHALL carry the agreement id through /start and sign-up to launch; the agreement SHALL be
+appended to the new pod's kickoff (a reserved, hidden, encrypted pod-secret), fenced as data, so the agent
+greets the owner with the job and the agreement's two questions.
+
+#### Scenario: A visitor reads the page and does nothing
+- **WHEN** a visitor watches the box's placeholder animate
+- **THEN** the box SHALL stay empty and no agreement SHALL appear
+
+#### Scenario: A visitor types their own job
+- **WHEN** a visitor types their own request and presses "Write my agreement"
+- **THEN** Claude SHALL write an agreement in the visitor's language, and a failed first answer SHALL be retried with the backup model
+
+#### Scenario: The signed agreement reaches the pod
+- **WHEN** a visitor signs an agreement and launches the pod it offers
+- **THEN** the pod's kickoff SHALL contain the agreement, and the agreement row SHALL record the account and pod
+
+### Requirement: The legal pages name every real processor
+
+The Privacy Policy (`/privacy` §6) SHALL list every third party the code actually sends personal data to, with
+its purpose, its location where known, and a link to its privacy policy: Hetzner (the pod servers and pod
+backups, Falkenstein), Fly.io (website and app, Frankfurt), Neon (the database, Frankfurt), PostHog, Google
+(Analytics and Ads tags with consent, Google sign-in, Google Workspace email), Stripe (cards and billing),
+Anthropic / OpenAI, OpenRouter, GitHub, Cloudflare (only when the owner connects it for a custom domain), Jina AI
+(the pod fetch tool's reader rung) and Telegram (internal sign-up alerts). Legal pages MAY name hosting providers
+(data-processing law needs it), unlike blog and app pages (content rulebook §8). The pages SHALL NOT promise what
+the product does not do: secrets are encrypted and the owner can reveal or copy them (each reveal logged);
+account deletion is by email to support@podway.io (there is no self-serve button); pod backups can outlive a
+deleted pod, so no deletion deadline is promised for them. Terms §3 names the sign-in providers (GitHub, Google).
+A change to either page bumps its "Last updated" date.
+
+#### Scenario: A new third party is added
+- **WHEN** the code starts sending user data to a new provider
+- **THEN** the same change adds it to `/privacy` §6 and bumps "Last updated"

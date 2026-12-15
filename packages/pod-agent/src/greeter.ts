@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { existsSync, writeFileSync, appendFileSync } from "node:fs";
 import { createLogger, type Logger } from "@podway/shared/log";
-import { sessionStateFromDisk } from "./signals.js";
+import { bridgeUrlForPane, sessionStateFromDisk } from "./signals.js";
 import { resolveRcRename, DEFAULT_RC_SESSION_HASH_PATH } from "./rc-session-identity.js";
 import type { AgentAuth } from "./boot.js";
 
@@ -128,7 +128,7 @@ const THEME_PROMPT_RE = /choose the text style|to change this later, run \/theme
 // live pane too (pre-interrupt handoff), and two implementations of "is this pane
 // ready" would drift — which is exactly the class of bug that caused the 2026-07-24
 // outage. Re-exported here so existing importers and tests are unaffected.
-import { agentGone, atBlockingGate, atBypassGate, paneAcceptsInput } from "@podway/shared/pane";
+import { agentGone, atBlockingGate, atBypassGate, classifyGate, paneAcceptsInput } from "@podway/shared/pane";
 export { agentGone, atBlockingGate, atBypassGate, paneAcceptsInput };
 
 
@@ -539,10 +539,8 @@ export async function runGreeter(opts: GreeterOptions): Promise<GreeterResult> {
   // means "Never mind", which declines RC *and* sets remoteDialogSeen, so the
   // dialog never returns and RC can never enable itself again.
   //
-  // We still send /remote-control on every wake (it's what re-establishes the
-  // bridge when a suspend killed it), and we do NOT skip on a live bridge id —
-  // that id persists across a suspend whether or not the connection survived,
-  // so it can't tell us RC is healthy. Leaving the modal unanswered is what
+  // We skip only when THIS pane's Claude reports a link (below); a dead link whose id
+  // persists is re-linked by the heartbeat restore (rcDisconnectFirst). Leaving the modal unanswered is what
   // stuck the session: it swallows keystrokes while the Claude app still shows
   // "connected" (live 2026-07-17), and it PRINTS the session URL, so
   // RC_ACTIVE_RE matched the menu text and we declared success and walked away.
@@ -563,6 +561,18 @@ export async function runGreeter(opts: GreeterOptions): Promise<GreeterResult> {
       await tmux(["send-keys", "-t", opts.sessionName, "Enter"]); // another modal: its default, as below
     }
   }
+  // NEVER type `/remote-control` into a Claude whose link is already up: on a linked session it does
+  // nothing but open the "Disconnect this session / ❯ Continue" menu, and that menu can render AFTER we
+  // judged success, so we walk away and it eats every app message (emailprices.com, 2026-12-01: the
+  // resume watch re-ran the greeter on a linked Claude after an incusd hang). A DEAD link with the id
+  // still on disk is the heartbeat restore's job (rcDisconnectFirst, after claude's own reconnect grace).
+  if (!opts.rcDisconnectFirst) {
+    const ref = (await tmux(["display-message", "-p", "-t", opts.sessionName, "#{session_name}:#{window_id}.#{pane_id}"])).trim();
+    if (ref && bridgeUrlForPane(ref)) {
+      log.info("greeter_rc_already_linked", {});
+      result.rcActive = true;
+    }
+  }
   let rcSubmitted = false;
   for (let rcAttempt = 0; rcAttempt < 3 && !result.rcActive; rcAttempt++) {
     if (rcAttempt > 0) await trace("rc_retry", { attempt: rcAttempt });
@@ -570,10 +580,18 @@ export async function runGreeter(opts: GreeterOptions): Promise<GreeterResult> {
     if (!rcSubmitted) continue;
     const deadline = Date.now() + rcConfirmMs;
     while (Date.now() < deadline) {
-      // Answer the modal the command just opened, taking its default.
-      if (isDialogOpen(sessionStateFromDisk().waitingFor)) {
+      // Answer the modal the command just opened, taking its default. Read the PANE too: the session
+      // file lags the screen, and a bridge id already on disk (an RC link that survived) used to
+      // count as success before the file said "dialog open" — the menu stayed up for 5 days and ate
+      // every app message (The Observatory, resume 2026-11-25 10:42).
+      const atRcMenu = classifyGate(await pane()) === "rc-menu";
+      if (atRcMenu || isDialogOpen(sessionStateFromDisk().waitingFor)) {
         await trace("rc_dialog_enter", { attempt: rcAttempt });
         await tmux(["send-keys", "-t", opts.sessionName, "Enter"]);
+      }
+      if (atRcMenu) {
+        await sleep(pollMs); // judge success only once the menu is gone
+        continue;
       }
       if (sessionStateFromDisk().url || RC_ACTIVE_RE.test(await pane())) {
         result.rcActive = true;

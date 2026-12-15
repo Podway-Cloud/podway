@@ -1,4 +1,5 @@
 import LegalDoc from "@/components/legal-doc";
+import { FREE_OFFER, FREE_SIZE_LABEL } from "@/lib/free-offer";
 
 export const metadata = { title: "Terms of Service" };
 
@@ -6,7 +7,7 @@ export default function TermsPage() {
   return (
     <LegalDoc
       title="Terms of Service"
-      updated="August 5, 2026"
+      updated="November 29, 2026"
       intro="The agreement between you and Podway for using the service. Plain language where we can; the bolded clauses are the ones that matter most."
     >
       <h2>1. Agreement to these terms</h2>
@@ -28,7 +29,7 @@ export default function TermsPage() {
 
       <h2>3. Your account</h2>
       <p>
-        You sign in with GitHub. You&rsquo;re responsible for activity under your account and for
+        You sign in with GitHub or Google. You&rsquo;re responsible for activity under your account and for
         keeping your credentials secure. Tell us promptly of any unauthorised use. Don&rsquo;t share
         your account.
       </p>
@@ -58,6 +59,11 @@ export default function TermsPage() {
         <li>reverse-engineer, resell, or benchmark the service to build a competing product;</li>
         <li>process others&rsquo; personal data unlawfully, or upload content you have no right to.</li>
       </ul>
+      <p>
+        A private-network app is for your own access to your own devices and pods. Do not share access
+        with others, run exit nodes or proxies for others, resell access, or use it to get around network
+        blocks.
+      </p>
       <p>
         We may suspend or terminate accounts that break these rules, and we may act to protect the
         service, other users, and third parties.
@@ -93,9 +99,11 @@ export default function TermsPage() {
 
       <h2>8. Fees</h2>
       <p>
-        During early access, your first app on a Mini pod is free and needs no card. Other pods are billed
-        monthly at the prices shown when you create them, against any credit on your account and then the
-        card you add. We&rsquo;ll give notice before changing prices or ending the free offer.
+        {FREE_OFFER} A new account adds a card to start it; the free pod is not charged. Other pods are billed monthly at the prices shown when you create
+        them, against any credit on your account and then the card you add. If you resize your free pod
+        above {FREE_SIZE_LABEL}, it is billed at the full price of its new size; if you also run another
+        pod of {FREE_SIZE_LABEL} or smaller, that pod becomes your free one. We&rsquo;ll give notice before
+        changing prices or ending the free offer.
       </p>
 
       <h2>9. Availability</h2>
@@ -122,9 +130,11 @@ export default function TermsPage() {
 
       <h2>12. Termination</h2>
       <p>
-        You can stop using Podway and delete your account at any time. We may suspend or terminate your
-        access for breach, for legal reasons, or if we discontinue the service. On termination we
-        delete your data within a reasonable period, except where we must retain it. Clauses that by
+        You can stop using Podway at any time. To delete your account, email{" "}
+        <a href="mailto:support@podway.io">support@podway.io</a> and we delete it. We may suspend or
+        terminate your access for breach, for legal reasons, or if we discontinue the service. On
+        termination we delete your data, except where we must retain it; backups of your pods&rsquo;
+        files can remain after deletion (see our <a href="/privacy">Privacy Policy</a>). Clauses that by
         their nature should survive (IP, liability, indemnity) survive termination.
       </p>
 

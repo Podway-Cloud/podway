@@ -46,7 +46,7 @@ export function notesToPersist(
 /** Fields a re-record may touch. `recordedAt`/`status`/`env`/`fromSha` are managed by recordImage. */
 type ReRecordable = Pick<
   ImageRow,
-  "alias" | "toSha" | "notes" | "summary" | "version" | "sizeBytes" | "builtAt" | "builtBy"
+  "alias" | "toSha" | "notes" | "summary" | "version" | "sizeBytes" | "builtAt" | "builtBy" | "bundleId"
 >;
 
 /**
@@ -81,6 +81,7 @@ export function mergeReRecord(
     sizeBytes: pick("sizeBytes", input.sizeBytes != null),
     builtAt: pick("builtAt", input.builtAt != null),
     builtBy: pick("builtBy", input.builtBy != null),
+    bundleId: pick("bundleId", input.bundleId != null),
     notes: notesToPersist(input.notes != null ? incoming.notes : prev.notes, prev.notes),
   };
 }
@@ -103,6 +104,7 @@ export interface ImageRow {
   builtAt: Date | null;
   builtBy: string | null;
   recordedAt: Date;
+  bundleId?: string | null;
 }
 
 export interface RecordImageInput {
@@ -116,6 +118,8 @@ export interface RecordImageInput {
   sizeBytes?: number | null;
   builtBy?: string | null;
   builtAt?: Date | null;
+  /** The app bundle this image carries (fast-ship-loop D4). */
+  bundleId?: string | null;
   /** false = record as historical (superseded) WITHOUT promoting — for backfilling
    * pre-manifest images. Default true (a fresh build becomes current). */
   promote?: boolean;
@@ -191,6 +195,7 @@ export async function recordImage(input: RecordImageInput): Promise<ImageRow> {
     builtAt: input.builtAt ?? null,
     builtBy: input.builtBy ?? null,
     recordedAt: new Date(),
+    bundleId: input.bundleId ?? null,
   };
   // Explicit upsert (exists → update, else insert) — robust across drivers, no
   // ON CONFLICT clause quirks. The update never touches the PK (digest).

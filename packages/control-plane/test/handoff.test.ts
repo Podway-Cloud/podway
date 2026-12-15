@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
-import { requestHandoff, HANDOFF_IDLE_SKIP_MS, HANDOFF_DIR } from "../src/handoff.js";
+import { requestHandoff, HANDOFF_DIR } from "../src/handoff.js";
 import type { SandboxProvider } from "@podway/provider";
 
 const log = {
@@ -41,8 +41,8 @@ describe("requestHandoff", () => {
       }
       return "";
     });
-    const written = await requestHandoff({ provider, podId: "p1", log, sleep: noSleep });
-    expect(written).toEqual(["0"]);
+    const r = await requestHandoff({ provider, podId: "p1", log, sleep: noSleep });
+    expect(r).toEqual({ written: ["0"], outcome: "written", reason: "Handoff written" });
     const sent = calls.find((c) => c.includes("send-keys"))!;
     // Plain text, not a slash command (Codex rejects unknown ones), naming this window's file
     // (the skill's own lookup can return the ACTIVE window, so two agents shared 0.md).
@@ -50,23 +50,12 @@ describe("requestHandoff", () => {
     expect(sent).toContain(`${HANDOFF_DIR}/0.md`);
   });
 
-  it("an IDLE agent gets no handoff: nothing typed, no wait (owner, 2026-10-13)", async () => {
-    const mk = (idleMs: number) => {
-      const r = providerWith((s) => (s.includes("list-windows") ? "0\n" : s.includes("capture-pane") ? READY_PANE : ""));
-      (r.provider as unknown as { agentIdleMs: () => Promise<number> }).agentIdleMs = async () => idleMs;
-      return r;
-    };
-    const idle = mk(HANDOFF_IDLE_SKIP_MS + 1);
-    expect(await requestHandoff({ provider: idle.provider, podId: "p1", log, sleep: noSleep, timeoutMs: 10 })).toEqual([]);
-    expect(idle.calls.some((c) => c.includes("send-keys"))).toBe(false);
-    // A working agent still gets asked…
-    const busy = mk(10_000);
-    await requestHandoff({ provider: busy.provider, podId: "p1", log, sleep: noSleep, timeoutMs: 10 });
-    expect(busy.calls.some((c) => c.includes("send-keys"))).toBe(true);
-    // …and the T3 yield asks even an idle one (a fresh session takes over there).
-    const t3 = mk(HANDOFF_IDLE_SKIP_MS + 1);
-    await requestHandoff({ provider: t3.provider, podId: "p1", log, sleep: noSleep, timeoutMs: 10, skipWhenIdle: false });
-    expect(t3.calls.some((c) => c.includes("send-keys"))).toBe(true);
+  it("an IDLE agent is ALWAYS asked (owner, 2026-11-04: idle at the prompt is not nothing in flight)", async () => {
+    const r = providerWith((s) => (s.includes("list-windows") ? "0\n" : s.includes("capture-pane") ? READY_PANE : ""));
+    (r.provider as unknown as { agentIdleMs: () => Promise<number> }).agentIdleMs = async () => 60 * 60_000; // idle 1 h
+    const res = await requestHandoff({ provider: r.provider, podId: "p1", log, sleep: noSleep, timeoutMs: 10 });
+    expect(r.calls.some((c) => c.includes("send-keys"))).toBe(true);
+    expect(res.outcome).toBe("timeout");
   });
 
   it("does NOT type into a pane showing a blocking gate (the 2026-07-24 failure mode)", async () => {
@@ -75,8 +64,9 @@ describe("requestHandoff", () => {
       if (s.includes("capture-pane")) return "❯ 1. No, exit\nBypass Permissions mode";
       return "";
     });
-    const written = await requestHandoff({ provider, podId: "p1", log, sleep: noSleep });
-    expect(written).toEqual([]);
+    const r = await requestHandoff({ provider, podId: "p1", log, sleep: noSleep });
+    expect(r.written).toEqual([]);
+    expect(r).toMatchObject({ outcome: "skipped", reason: expect.stringMatching(/^Handoff skipped: .*not accepting input/) });
     expect(calls.some((c) => c.includes("send-keys"))).toBe(false);
   });
 
@@ -86,7 +76,7 @@ describe("requestHandoff", () => {
       if (s.includes("capture-pane")) return "PODWAY-AGENT-EXITED - the agent is NOT running.";
       return "";
     });
-    expect(await requestHandoff({ provider, podId: "p1", log, sleep: noSleep })).toEqual([]);
+    expect((await requestHandoff({ provider, podId: "p1", log, sleep: noSleep })).outcome).toBe("skipped");
     expect(calls.some((c) => c.includes("send-keys"))).toBe(false);
   });
 
@@ -106,7 +96,7 @@ describe("requestHandoff", () => {
       now: () => (t += 1_000),
       sleep: noSleep,
     });
-    expect(written).toEqual([]);
+    expect(written).toEqual({ written: [], outcome: "timeout", reason: "Handoff timed out after 5 s" });
   });
 
   it("never throws when exec fails outright", async () => {
@@ -115,14 +105,19 @@ describe("requestHandoff", () => {
         throw new Error("pod unreachable");
       },
     } as unknown as SandboxProvider;
-    await expect(requestHandoff({ provider, podId: "p1", log, sleep: noSleep })).resolves.toEqual(
-      [],
-    );
+    await expect(requestHandoff({ provider, podId: "p1", log, sleep: noSleep })).resolves.toMatchObject({
+      written: [],
+      outcome: "skipped",
+    });
   });
 
   it("skips a pod with no tmux windows", async () => {
     const { provider, calls } = providerWith((s) => (s.includes("list-windows") ? "" : ""));
-    expect(await requestHandoff({ provider, podId: "p1", log, sleep: noSleep })).toEqual([]);
+    expect(await requestHandoff({ provider, podId: "p1", log, sleep: noSleep })).toMatchObject({
+      written: [],
+      outcome: "skipped",
+      reason: "Handoff skipped: no agent window was open",
+    });
     expect(calls.some((c) => c.includes("send-keys"))).toBe(false);
   });
 
@@ -140,7 +135,7 @@ describe("requestHandoff", () => {
       if (send && s.includes("/handoff")) mtimes[send[1]] = "9";
       return "";
     });
-    const written = await requestHandoff({ provider, podId: "p1", log, sleep: noSleep });
+    const { written } = await requestHandoff({ provider, podId: "p1", log, sleep: noSleep });
     expect(written.sort()).toEqual(["0", "1"]);
     // each window's note path is its own — no shared file to clobber
     expect(calls.some((c) => c.includes(`${HANDOFF_DIR}/0.md`))).toBe(true);
@@ -168,6 +163,6 @@ describe("requestHandoff", () => {
       now: () => (t += 1_000),
       sleep: noSleep,
     });
-    expect(written).toEqual([]);
+    expect(written.written).toEqual([]);
   });
 });

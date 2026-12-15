@@ -1,0 +1,24 @@
+# AnythingLLM for an app-pod: one container (server + document collector, LanceDB built in). Docker is
+# provided by the pod image; the state below is a bind mount under ~/work, so it survives a pod restart
+# AND an image update. `restart: unless-stopped` brings it back on every boot.
+services:
+  anythingllm:
+    image: ${ANYTHINGLLM_IMAGE}
+    restart: unless-stopped
+    # The cockpit preview forwards ONLY port 3000 → map the app's internal 3001 onto 3000.
+    ports: [ "3000:3001" ]
+    volumes:
+      # storage = SQLite, vectors, uploaded documents. Without it a restart wipes everything.
+      - ./anythingllm/storage:/app/server/storage
+      # AnythingLLM saves settings changed in its UI (LLM provider, keys, the password) into the server's
+      # .env file. Setup writes the first one (password, JWT secret, OpenRouter); keeping the file here
+      # makes those settings survive a restart. Never set those keys in `environment:` below: compose's
+      # values would win over the UI on every restart.
+      - ./anythingllm/server.env:/app/server/.env
+    environment:
+      STORAGE_DIR: "/app/server/storage"
+      SERVER_PORT: "3001"
+      DISABLE_TELEMETRY: "true"
+      # Upstream gives the container SYS_ADMIN for Chromium's sandbox (link scraping). We don't: Chromium
+      # runs without its own sandbox, inside the container.
+      ANYTHINGLLM_CHROMIUM_ARGS: "--no-sandbox,--disable-setuid-sandbox"

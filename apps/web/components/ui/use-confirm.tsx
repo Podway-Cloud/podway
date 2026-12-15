@@ -20,12 +20,17 @@ interface ConfirmOptions {
    * `<p>`, so it can't legally nest one). The canonical session-interrupt copy lives in
    * `lib/pod-copy.ts`. */
   warning?: ReactNode;
+  /** Block content (a list, a table) under the title — a `<div>`, since the description is a `<p>`. */
+  body?: ReactNode;
   confirmLabel?: string;
   cancelLabel?: string;
   /** Style the confirm button as destructive (red). `danger` is an accepted alias (the cockpit's
    * older `setConfirm` used that name) so both spellings work while callsites converge. */
   destructive?: boolean;
   danger?: boolean;
+  /** Give the safe button a second job: it shows `label` and runs `run` (the promise still resolves
+   * `false`, so `if (!(await confirm(…)))` callers stay correct). Escape/backdrop never run it. */
+  alt?: { label: string; run: () => void };
 }
 
 type State = ConfirmOptions & { resolve: (ok: boolean) => void };
@@ -59,6 +64,7 @@ export function useConfirm(): { confirm: (opts: ConfirmOptions) => Promise<boole
           <AlertDialogTitle>{state?.title}</AlertDialogTitle>
           {state?.message != null && <AlertDialogDescription>{state.message}</AlertDialogDescription>}
         </AlertDialogHeader>
+        {state?.body != null && <div className="min-w-0">{state.body}</div>}
         {state?.warning != null && (
           <p
             role="note"
@@ -68,14 +74,20 @@ export function useConfirm(): { confirm: (opts: ConfirmOptions) => Promise<boole
           </p>
         )}
         <AlertDialogFooter>
-          <AlertDialogCancel onClick={() => settle(false)}>{state?.cancelLabel ?? "Cancel"}</AlertDialogCancel>
+          <AlertDialogCancel
+            onClick={() => {
+              const alt = state?.alt;
+              settle(false);
+              alt?.run();
+            }}
+          >
+            {state?.alt?.label ?? state?.cancelLabel ?? "Cancel"}
+          </AlertDialogCancel>
           <AlertDialogAction
             onClick={() => settle(true)}
-            className={
-              state?.destructive || state?.danger
-                ? "bg-destructive text-white hover:bg-destructive/90 focus-visible:ring-destructive/40"
-                : undefined
-            }
+            // The variant, not a className: Button's asChild merge kept bg-primary over a child's
+            // bg-destructive, so every "destructive" confirm rendered blue.
+            variant={state?.destructive || state?.danger ? "destructive" : "default"}
           >
             {state?.confirmLabel ?? "Confirm"}
           </AlertDialogAction>

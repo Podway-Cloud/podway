@@ -5,8 +5,8 @@ test.describe("notifications + bug reports", () => {
   // Settings toggles are switches (owner, 2026-10-14), not Turn on/off buttons.
   test("Settings → turn login reminder emails off; it persists across a reload", async ({ page }) => {
     await login(page, "approved");
-    await page.goto("/dashboard/settings");
-    const sw = page.getByRole("switch", { name: "Login reminder emails" });
+    await page.goto("/dashboard/settings/notifications");
+    const sw = page.getByRole("switch", { name: "Sign-in reminder emails" });
     await expect(sw).toHaveAttribute("aria-checked", "true", { timeout: 30_000 });
     await sw.click();
     await expect(sw).toHaveAttribute("aria-checked", "false");
@@ -19,16 +19,18 @@ test.describe("notifications + bug reports", () => {
   // Night auto-update: ON by default (owner, 2026-10-15); switching it stores the browser's timezone.
   test("Settings → night updates are on by default; switching keeps the timezone", async ({ page }) => {
     await login(page, "approved");
-    await page.goto("/dashboard/settings");
-    const card = page.locator("section", { hasText: "Update idle pods automatically at night" });
-    const sw = page.getByRole("switch", { name: "Update idle pods automatically at night" });
+    await page.goto("/dashboard/settings/updates");
+    const sw = page.getByRole("switch", { name: "Update idle pods overnight" });
     await expect(sw).toHaveAttribute("aria-checked", "true", { timeout: 30_000 });
     await sw.click();
     await expect(sw).toHaveAttribute("aria-checked", "false");
     const tz = await page.evaluate(() => Intl.DateTimeFormat().resolvedOptions().timeZone);
     await page.reload();
     await expect(sw).toHaveAttribute("aria-checked", "false", { timeout: 30_000 });
-    await expect(card.getByText(`(${tz})`)).toBeVisible();
+    // The zone now lives in the timezone picker (QA F23), shown as the stored IANA name.
+    await expect(page.getByRole("combobox", { name: "Night update timezone" })).toContainText(
+      new RegExp(tz.replace(/[/+]/g, "\\$&").replace(/_/g, "[ _]")),
+    );
     await sw.click(); // leave the shared user as found
     await expect(sw).toHaveAttribute("aria-checked", "true");
   });

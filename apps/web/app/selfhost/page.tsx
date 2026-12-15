@@ -8,7 +8,9 @@ import {
 
 export const dynamic = "force-dynamic";
 
-export const metadata = selfhostLandingMetadata("https://podway.io/selfhost");
+// The same page as / (podway.io IS the self-host landing since 2026-10-07): canonical to / so search
+// engines index one URL (SEO audit, 2026-10-25). Not redirected: old campaign links still point here.
+export const metadata = selfhostLandingMetadata("https://podway.io");
 
 export default async function SelfhostPage() {
   if (editionOss()) redirect("/dashboard");

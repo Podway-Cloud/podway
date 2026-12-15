@@ -1,6 +1,6 @@
 import "server-only";
 import { usageByPod, type PodUsage, type PodRecord, type PodEvent } from "@podway/control-plane";
-import { POD_TIERS, isPodSize } from "@podway/shared";
+import { POD_TIERS, isPodSize, isIncusProvider } from "@podway/shared";
 import { getPodService, isProvisioningEnabled } from "./pod-service";
 import { requireAdmin } from "./access";
 import { sameDigest } from "./pod-image";
@@ -45,6 +45,8 @@ export interface FleetPod {
   slots: number;
   /** Monthly $ = the pod's slot-share of the box's cost (self-hosted basis). */
   estUsd: number;
+  /** Out-of-memory kills recorded today (UTC day of `now`), from the event log. */
+  oomToday: number;
 }
 
 /** One image digest and how many pods run it (version-distribution rollup). */
@@ -132,7 +134,7 @@ export function pinnedDigest(): string | null {
  * own provider's pin (same logic as the pod detail page). Comparing every pod to
  * the Fly digest made Incus pods read "update ready" forever, even post-update. */
 export function pinnedDigestFor(provider: string | null | undefined): string | null {
-  if (provider === "incus") return process.env.PODWAY_INCUS_IMAGE_DIGEST ?? null;
+  if (isIncusProvider(provider)) return process.env.PODWAY_INCUS_IMAGE_DIGEST ?? null;
   return pinnedDigest();
 }
 
@@ -147,6 +149,10 @@ export async function getFleet(now = Date.now()): Promise<Fleet> {
   const statusByPod = new Map(pods.map((p) => [p.id, p.status]));
   const usage = new Map(usageByPod(events, now, statusByPod).map((u) => [u.podId, u]));
   const currentDigest = pinnedDigest();
+  const today = new Date(now).toISOString().slice(0, 10);
+  const oomToday = new Map<string, number>();
+  for (const e of events)
+    if (e.type === "oom_killed" && e.at.slice(0, 10) === today) oomToday.set(e.podId, (oomToday.get(e.podId) ?? 0) + 1);
 
   // Machine truth from the provider: how many machines exist per pod id. listPods
   // maps one PodInfo per MACHINE, so a duplicated pod appears more than once —
@@ -179,6 +185,7 @@ export async function getFleet(now = Date.now()): Promise<Fleet> {
       })(),
       slots,
       estUsd: slots * USD_PER_SLOT,
+      oomToday: oomToday.get(pod.id) ?? 0,
     };
   });
 

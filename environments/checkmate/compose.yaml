@@ -1,0 +1,44 @@
+# Checkmate stack for an app-pod, from upstream's docker/docker-compose.yaml (v4: the app + MongoDB, no
+# Redis). Docker is provided by the pod image with its data-root on the persistent /home/dev volume, so
+# the MongoDB volume survives a pod restart AND an image update. `restart: unless-stopped` makes docker
+# bring both services back on every boot.
+services:
+  checkmate:
+    image: ${CHECKMATE_IMAGE}
+    restart: unless-stopped
+    # The cockpit preview forwards ONLY port 3000 → map Checkmate's 52345 (API + web client) onto 3000.
+    ports: [ "3000:52345" ]
+    environment:
+      DB_CONNECTION_STRING: mongodb://mongodb:27017/uptime_db
+      # The pod's address, for links in notifications and invites (setup writes it from `podway preview`).
+      CLIENT_HOST: ${CLIENT_HOST:-http://localhost:3000}
+      # Signs sessions; ENCRYPTION_KEY encrypts stored Docker TLS keys. Generated per pod into .env.
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET missing from .env}
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:?ENCRYPTION_KEY missing from .env}
+      # Upstream sends a daily anonymous usage report by default; off on Podway (owner, 2026-11-19).
+      TELEMETRY_ENABLED: "false"
+    stop_grace_period: 60s
+    healthcheck:
+      test: [ "CMD", "node", "-e", "require('http').get('http://localhost:52346/livez',r=>process.exit(r.statusCode===200?0:1)).on('error',()=>process.exit(1))" ]
+      interval: 15s
+      timeout: 3s
+      start_period: 60s
+      start_interval: 2s
+      retries: 3
+    depends_on:
+      mongodb:
+        condition: service_healthy
+  mongodb:
+    image: mongo:8.0.20
+    restart: unless-stopped
+    command: [ "mongod", "--quiet", "--bind_ip_all" ]
+    volumes: [ "mongo-data:/data/db" ]
+    healthcheck:
+      test: [ "CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/27017" ]
+      interval: 5s
+      timeout: 30s
+      start_period: 0s
+      start_interval: 1s
+      retries: 30
+volumes:
+  mongo-data: {}

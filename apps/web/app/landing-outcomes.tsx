@@ -6,11 +6,12 @@ import { listEnvironments } from "@/lib/environments";
 import { getCurrentUser } from "@/lib/session";
 import styles from "./landing.module.css";
 import LandingAccountLink from "@/components/landing-account-link";
+import AccountCta from "@/components/account-cta";
+import { accountCtaState } from "@/lib/account-cta";
 import LandingFooter from "@/components/landing-footer";
 import {
   PRICING_TIERS,
   INCLUDED_FEATURES,
-  SIGNUP_CREDIT_USD,
   SUSPENDED_USD,
 } from "@/lib/pricing-catalog";
 import {
@@ -38,8 +39,9 @@ export default async function OutcomesLanding({
     ...LANDING_PLAYBOOKS[id],
     available: available.has(id),
   }));
-  const primaryHref = user ? "/dashboard" : "/signin";
-  const primaryLabel = user ? "Open dashboard" : "Get started";
+  const primaryHref = "/signin";
+  const primaryLabel = "Get started";
+  const cta = await accountCtaState(user);
 
   return (
     <main className={styles.landing}>
@@ -67,14 +69,7 @@ export default async function OutcomesLanding({
             live URL, with the infrastructure setup handled.
           </p>
           <div className={styles.heroActions}>
-            <TrackedLink
-              className={styles.primaryCta}
-              href={primaryHref}
-              eventName="landing_primary_cta"
-              item="hero"
-            >
-              {primaryLabel}
-            </TrackedLink>
+            <AccountCta initial={cta} className={styles.primaryCta} signedOut={{ label: primaryLabel, href: primaryHref }} item="hero" />
             <a className={styles.textLink} href="#starters">Explore starting points <span aria-hidden>↓</span></a>
           </div>
           {!user && <p className={styles.accessNote}>GitHub or Google sign-in</p>}
@@ -208,20 +203,10 @@ export default async function OutcomesLanding({
               </ul>
             </div>
             <div className={styles.pricingAside}>
-              <p className={styles.pricingCredit}>
-                <strong>${SIGNUP_CREDIT_USD} in free credit</strong> when you add a card.
-              </p>
               <p className={styles.pricingPause}>
                 Suspend a pod anytime and it drops to ${SUSPENDED_USD}/mo while we keep your disk safe.
               </p>
-              <TrackedLink
-                className={styles.primaryCta}
-                href={primaryHref}
-                eventName="landing_primary_cta"
-                item="pricing"
-              >
-                {primaryLabel}
-              </TrackedLink>
+              <AccountCta initial={cta} className={styles.primaryCta} signedOut={{ label: primaryLabel, href: primaryHref }} item="pricing" />
             </div>
           </div>
         </div>
@@ -229,14 +214,7 @@ export default async function OutcomesLanding({
 
       <section className={`${styles.shell} ${styles.finalCta}`} id="alpha-access">
         <h2>Your next project starts here.</h2>
-        <TrackedLink
-          className={styles.primaryCta}
-          href={primaryHref}
-          eventName="landing_primary_cta"
-          item="footer"
-        >
-          {primaryLabel}
-        </TrackedLink>
+        <AccountCta initial={cta} className={styles.primaryCta} signedOut={{ label: primaryLabel, href: primaryHref }} item="footer" />
       </section>
 
       <LandingFooter

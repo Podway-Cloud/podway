@@ -38,6 +38,10 @@ export class FakeRelayAuthority implements RelayAuthority {
     this.connected.set(ownerId, loginDomains);
   }
   async heartbeat(): Promise<void> {}
+  readonly health = new Map<string, unknown>();
+  async recordHealth(ownerId: string, raw: unknown): Promise<void> {
+    this.health.set(ownerId, raw);
+  }
   async markDisconnected(ownerId: string): Promise<void> {
     this.connected.delete(ownerId);
   }

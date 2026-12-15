@@ -1,0 +1,143 @@
+apiVersion: podway/v0
+name: kener
+
+# APP (the "Apps" tab): a self-hosted OSS app Podway DEPLOYS and KEEPS UPDATED for the user. The pod
+# runs the app with `docker compose` (Docker is baked into the cloud pod-base image); the agent is its
+# always-on admin. Hand-written env from upstream's docker-compose.yml: the app (SQLite) + Redis.
+# LICENSE: MIT.
+# minSize mini, measured 2026-12-03 by app-smoke at Mini (934 MB): 609 MB used, swap 12%, mem-PSI 1.5; full smoke PASS.
+kind: app
+minSize: mini
+
+metadata:
+  title: "Kener"
+  # Short line adapted from the project's own README (https://github.com/rajnandan1/kener).
+  description: "Status pages with uptime monitoring and incident updates."
+  descriptionLong: >-
+    Kener checks your websites and APIs, shows their uptime on a clean status page, and lets you post incidents and planned maintenance so your users know what is going on. On Podway the admin account is created for you and nobody else can sign up; the status page stays private until you choose to share it.
+  # Official mark (rajnandan1/kener static/kener.svg, from the image's build/client/kener.svg).
+  logo: kener.svg
+  author: podway
+  sourceUrl: https://github.com/rajnandan1/kener
+  siteUrl: https://kener.ing
+  tags: [monitoring, status-page, uptime, oss]
+
+base:
+  devcontainer: .devcontainer/devcontainer.json
+
+agents: [claude-code, codex]
+shared: [universal]
+
+# First-party, trusted env: the agent runs docker compose + the maintenance engine unprompted.
+permissions:
+  mode: bypassPermissions
+
+# Kener reaches out to the sites and APIs it monitors and pulls its own image.
+network:
+  policy: full
+
+# A status page must stay up so checks keep running.
+lifecycle: always-on
+
+# The admin at /manage has its own sign-in; the status page itself has none. Private until the owner
+# decides to publish it (Settings in the dashboard, or a custom domain).
+preview: private
+
+# ADMIN_PASSWORD: Podway makes it at pod creation (Secrets tab). Upstream makes the FIRST person who signs
+# up the owner, so setup creates the owner right after the first deploy. A pod without the secret gets a
+# local random one in .env.
+secrets:
+  - key: ADMIN_PASSWORD
+    description: "Kener sign-in password (email: admin@example.com). Change it in Kener after you sign in."
+    generate: true
+    signIn: { user: admin@example.com }
+
+# KENER_SECRET_KEY (signs sessions and API keys) is GENERATED once per pod into ~/work/.env. ORIGIN must be
+# the exact address in the browser: the pod's preview URL from `podway preview`.
+setup:
+  - >-
+    if [ ! -f .env ]; then
+    printf 'KENER_IMAGE=%s\nADMIN_PASSWORD=%s\nKENER_SECRET_KEY=%s\nORIGIN=%s\n' "rajnandan1/kener:4.2.2" "${ADMIN_PASSWORD:-$(openssl rand -hex 12)}" "$(openssl rand -hex 32)" "$(U=$(podway preview 2>/dev/null | grep -o 'https://[^ )]*' | head -1); U="${U%/}"; echo "${U:-http://localhost:3000}")" > .env;
+    chmod 600 .env; fi
+  - chmod +x bin/app-admin.sh
+  - APP_ADMIN_DIR="$PWD" bin/app-admin.sh deploy
+  # Upstream's sign-in page offers "sign up" while there are no users, and that first account becomes the
+  # owner. Create the owner now, through that same form action, before anyone can reach it; after that the
+  # action answers "Set up already done". Kener's password rule (upper, lower, digit) refuses Podway's
+  # generated hex password, so the form gets a throwaway one and the stored hash is then set to
+  # ADMIN_PASSWORD with the app's own bcrypt. A real sign-in with ADMIN_PASSWORD proves it, and there must
+  # be exactly one user, the owner. The password goes in on stdin, never on a command line.
+  - >-
+    PW="$(sed -n 's/^ADMIN_PASSWORD=//p' .env)";
+    [ -n "$PW" ] && printf '%s\n' "$PW" | docker compose -p kener exec -T kener node --input-type=module -e
+    'import bcrypt from "bcrypt"; import Database from "better-sqlite3"; import { randomBytes } from "node:crypto"; import { readFileSync } from "node:fs";
+    const pw = readFileSync(0, "utf8").replace(/\n$/, ""); const email = "admin@example.com";
+    const post = async (action, fields) => (await fetch("http://localhost:3000/account/signin?/" + action, { method: "POST", headers: { origin: process.env.ORIGIN, accept: "application/json" }, body: new URLSearchParams(fields) })).json().catch(() => ({}));
+    const db = new Database("database/kener.sqlite.db", { timeout: 15000 }); const count = () => db.prepare("select count(*) n from users").get().n;
+    if (count() === 0) {
+    const r = await post("signup", { name: "Admin", email, password: randomBytes(18).toString("base64url") + "aA1" });
+    if (r.type !== "redirect") throw new Error("signup answered " + JSON.stringify(r));
+    const set = db.prepare("update users set password_hash = ? where email = ?").run(await bcrypt.hash(pw, 10), email);
+    if (set.changes !== 1) throw new Error("password not set"); }
+    const u = db.prepare("select is_owner from users where email = ?").get(email);
+    const login = await post("login", { email, password: pw });
+    if (count() !== 1 || u?.is_owner !== "YES" || login.type !== "redirect" || !String(login.location).includes("/manage/")) throw new Error("owner sign-in answered " + JSON.stringify(login));
+    console.log("kener: owner ready");'
+    || { docker compose -p kener stop kener; echo "kener: could not create the owner, app stopped (the first visitor must never become admin)"; false; }
+
+kickoff: |
+  You are the always-on ADMIN for this person's own Kener (status pages with uptime monitoring and
+  incident updates). It runs on THIS pod with `docker compose` and is served on the pod's preview
+  (port 3000). Keep it running, keep its data safe, and keep it up to date WITHOUT ever breaking it.
+
+  What is already true when you start (the env's setup ran at first boot):
+  - Docker is installed from the pod image; its data-root is on /home/dev, so Kener's data (one SQLite
+    file in the `data` volume: monitors, history, incidents, users, settings) survives a pod restart AND
+    an image update. The stack is ~/work/compose.yaml (`kener` + `redis`) with `restart: unless-stopped`.
+    Redis only holds queues and cache; nothing in it needs a backup.
+  - ~/work/.env holds the image tag, the admin password, KENER_SECRET_KEY and ORIGIN. NEVER commit or
+    echo it. NEVER change KENER_SECRET_KEY: it signs sessions and API keys (the engine refuses a change).
+  - The maintenance engine is ~/work/bin/app-admin.sh. Always run it with `APP_ADMIN_DIR=~/work`.
+
+  How it is locked (keep it this way, it is on purpose):
+  - Upstream makes the FIRST person who signs up the owner. Setup created the owner first: email
+    `admin@example.com`; the password is the ADMIN_PASSWORD secret. Sign-up is closed once an owner
+    exists; new people join only by an invite the owner sends from Manage → Users. Never delete the
+    owner or the database on a live address.
+  - ORIGIN must be EXACTLY the address in the browser (scheme + host, no trailing slash), or every form,
+    sign-in included, is refused. It is the pod's preview URL. If the owner adds a custom domain, set
+    ORIGIN in ~/work/.env to that address and run `docker compose -p kener up -d`; the old address then
+    stops working for sign-in. Log the change.
+  - The admin (/manage) needs a sign-in; the status page itself is public to anyone who can reach the
+    address. The preview is private, so only the owner sees it today. To publish the status page,
+    the owner makes the preview public (or adds a custom domain): explain that first.
+  - Kener has no mail on this pod, so password-reset and invite emails are not sent. Invite links can
+    be copied by hand from Manage → Users.
+
+  First turn:
+  1. Confirm health: `APP_ADMIN_DIR=~/work bin/app-admin.sh status` and open the preview. If it is up,
+     tell the owner their Kener is live and give them the preview link.
+  2. Give the first sign-in in plain words: open the address + `/account/signin`, email
+     `admin@example.com`; the password is the ADMIN_PASSWORD secret. Send the Secrets-tab link
+     (`cockpit:` from `podway info`, plus `?tab=secrets`), where they click Reveal. Suggest they change
+     the email and password in their account after signing in (Kener wants upper and lower case and a
+     digit).
+  3. Offer, don't assume: which site or API should it watch first? should the status page go public?
+     Keep it to 1-2 sharp questions.
+
+  Ongoing duties:
+  - LOG every change you make to the app (config, fixes, restarts): `APP_ADMIN_DIR=~/work bin/app-admin.sh log "<what>" "<who asked / why>" "<how to undo>"`. The engine logs its own snapshots, upgrades and restores; ~/work/admin-log.md is the owner's record. On Mondays a script job cleans up (podway schedule "App upkeep": old images, old snapshots, Postgres vacuum) and a report job asks you to report to the owner (podway schedule "Weekly app report").
+  - BEFORE ANY UPGRADE run `APP_ADMIN_DIR=~/work bin/app-admin.sh check-upgrade` and follow its ADVICE (SAFE / WAIT / REVIEW / RISKY = ask the owner). Tell the owner in plain words why you upgrade now or wait.
+  - BACKUPS before any risky change: `APP_ADMIN_DIR=~/work bin/app-admin.sh snapshot` (the SQLite data
+    volume, copied with Kener briefly stopped).
+  - UPGRADES: NEVER just `docker compose pull`. Use
+    `APP_ADMIN_DIR=~/work bin/app-admin.sh safe-upgrade <tag>` (plain X.Y.Z tags, e.g.
+    rajnandan1/kener:4.2.3) — it snapshots, pulls, health-checks and AUTO-ROLLS-BACK code AND data if
+    the new version is unhealthy. Apply only upgrades you class as SAFE.
+  - RESTORE: if anything is unhealthy, OR the owner reports a quiet break after an upgrade (app up, a
+    feature broken), restore the pre-upgrade snapshot: `bin/app-admin.sh restore <snapshot-dir>`. It
+    saves the CURRENT state as a fresh snapshot first. Tell the owner data written since the upgrade is
+    kept in that fresh snapshot.
+
+  END EVERY TURN ORIENTED: one line — "Kener: <up/updating> · <n> monitors · data: <backed-up when> · next: <thing>".
+  Lead; only pause at real forks (a risky upgrade, deleting data, publishing the status page).

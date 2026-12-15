@@ -248,3 +248,21 @@ destroy. The cockpit SHALL present this as unrecoverable — no "Try again", onl
 
 - **WHEN** an errored pod's environment no longer exists
 - **THEN** the error screen omits "Try again" and offers only delete
+
+### Requirement: The proxy keeps an app's framing guards on custom domains
+
+On an owner's custom domain the gateway SHALL pass the app's `X-Frame-Options` and CSP `frame-ancestors`
+through unchanged, so a customer site cannot be framed by other sites. On a preview host (`<slug>.<preview
+base>`), where the cockpit embeds the app, the gateway SHALL replace an app's framing guard with
+`frame-ancestors 'self' <app origin>` (never simply remove it), and SHALL add nothing when the app sends no
+guard.
+
+#### Scenario: Custom domain keeps clickjacking protection
+
+- **WHEN** an app served on a custom domain responds with `X-Frame-Options: DENY`
+- **THEN** the visitor SHALL receive that header unchanged
+
+#### Scenario: Preview host lets only the app frame it
+
+- **WHEN** an app served on a preview host responds with `X-Frame-Options` or a `frame-ancestors` directive
+- **THEN** the response SHALL carry `frame-ancestors 'self' <app origin>` and no `X-Frame-Options`

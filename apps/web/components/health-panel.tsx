@@ -3,6 +3,8 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, Check, Info, Loader2, OctagonAlert, RotateCw, Wrench } from "lucide-react";
 import type { PodIssue } from "@podway/shared";
+import { agentJobOf } from "@podway/shared/protocol";
+import { ago } from "@/components/incident-banner";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { runPodDoctor } from "@/lib/actions";
@@ -24,7 +26,7 @@ const TONE = {
  * path would be noise: someone opening this panel asked the question, so silence
  * would read as "it didn't run".
  */
-type Finding = PodIssue & { fixed?: boolean; invasive?: boolean };
+type Finding = PodIssue & { fixed?: boolean; invasive?: boolean; toldAt?: string | null };
 
 /** What doctor returns per finding — the owner and admin actions agree on this
  * shape, so the panel maps one way for both. */
@@ -41,6 +43,7 @@ type DoctorFinding = {
   fixed?: boolean;
   invasive?: boolean;
   agent?: string;
+  toldAt?: string | null;
 };
 
 export default function HealthPanel({
@@ -48,7 +51,14 @@ export default function HealthPanel({
   running,
   onConfirm,
   admin = false,
+  agentLabel = "Claude",
+  agentConnected,
 }: {
+  /** Is an agent signed in and connected? The healthy line says so only when it is true (podway ops,
+   * 2026-11-23: "Session alive, agents running" on a pod with no Claude). Unknown (admin view) → neither. */
+  agentConnected?: boolean;
+  /** Who podway messages about an agent's own failing job ("Claude was told"). */
+  agentLabel?: string;
   slug: string;
   running: boolean;
   /** Operator view: reads through the admin-scoped action (the owner action 404s
@@ -124,7 +134,11 @@ export default function HealthPanel({
   const fixing = fixMut.isPending;
 
   // Not running ⇒ the pod can't report on itself; don't show stale cached findings.
-  const issues: Finding[] | null = running ? (checkData ?? null) : null;
+  const all: Finding[] | null = running ? (checkData ?? null) : null;
+  // Alerts option B: an agent's own background job is not the owner's finding — it renders as a quiet
+  // grey row below ("Claude was told · nothing for you to do") and never offers a fix button.
+  const issues = all?.filter((i) => !agentJobOf(i.id)) ?? null;
+  const agentRows = all?.filter((i) => agentJobOf(i.id)) ?? [];
   const error = checkErr ? (checkErr as Error).message : fixMut.error ? (fixMut.error as Error).message : null;
 
   return (
@@ -136,7 +150,9 @@ export default function HealthPanel({
             : issues === null
               ? "Checking…"
               : issues.length === 0
-                ? "Doctor found no problems."
+                ? agentRows.length
+                  ? "Nothing for you to do."
+                  : "Doctor found no problems."
                 : `${issues.length} finding${issues.length === 1 ? "" : "s"}`}
         </span>
         <div className="flex items-center gap-2">
@@ -204,7 +220,7 @@ export default function HealthPanel({
       )}
 
       {running && issues !== null && issues.length === 0 && (
-        checking ? (
+        checking && agentRows.length === 0 ? (
           <p className="flex items-center gap-2 text-[13px] text-muted-foreground">
             <Loader2 className="size-4 shrink-0 animate-spin" />
             Running doctor…
@@ -212,10 +228,25 @@ export default function HealthPanel({
         ) : (
           <p className="flex items-center gap-2 text-[13px] text-success">
             <Check className="size-4 shrink-0" />
-            Session alive, agents running, disk healthy.
+            {agentConnected === undefined
+              ? "Pod healthy · disk healthy"
+              : agentConnected
+                ? "Pod healthy · agent connected · disk healthy"
+                : "Pod healthy · no agent connected"}
           </p>
         )
       )}
+
+      {agentRows.map((i) => (
+        <div key={i.id} data-testid="agent-job-row" className="flex items-start gap-2.5 text-[12.5px] text-muted-foreground">
+          <span aria-hidden className="mt-1.5 size-2 shrink-0 rounded-full border-[1.5px] border-muted-foreground" />
+          <span className="leading-relaxed">
+            <span className="text-foreground">{agentJobOf(i.id)} keeps exiting</span>
+            <br />
+            {i.toldAt ? `${agentLabel} was told · ${ago(i.toldAt)}` : `${agentLabel} is being told`} · nothing for you to do
+          </span>
+        </div>
+      ))}
 
       {error && <p className="text-[12.5px] text-destructive">{error}</p>}
 

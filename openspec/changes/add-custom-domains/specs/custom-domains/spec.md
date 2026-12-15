@@ -57,8 +57,9 @@ gateway redeploys.
 
 ### Requirement: A custom domain routes to its pod and is public
 For an `active` domain, the gateway SHALL route the terminated request by `Host` to the mapped pod's
-port 3000, over the existing pod network path. A custom domain SHALL be publicly reachable regardless
-of the pod's owner-only preview setting.
+port 3000, over the existing pod network path. A custom domain SHALL be publicly reachable: adding a
+domain makes the pod's preview public, and the preview cannot be made private while a domain is
+attached (owner decision 2026-10-27; see dashboard spec "A custom domain keeps the preview public").
 
 #### Scenario: Routing a live pod
 - **WHEN** a request for `app.customer.com` reaches the gateway and the mapped pod is running with an
@@ -67,7 +68,7 @@ of the pod's owner-only preview setting.
 
 #### Scenario: Public access
 - **WHEN** an unauthenticated visitor loads `app.customer.com`
-- **THEN** the app is served (the owner-only preview gate does NOT apply to the custom domain)
+- **THEN** the app is served, because a pod with a domain always has a public preview
 
 ### Requirement: Domain behaviour is defined when the pod is not serving
 When the mapped pod is suspended, unhealthy, or destroyed, the custom domain SHALL serve a clean
@@ -119,8 +120,9 @@ database read.
 
 When the pod's preview is owner-only, a custom domain MUST return a plain not-found and MUST NOT
 redirect to a Podway sign-in page: a visitor typing the owner's domain has no relationship with
-Podway, and redirecting would disclose where the site is hosted. Attaching a domain MUST NOT change
-the pod's privacy setting — the owner makes that choice explicitly.
+Podway, and redirecting would disclose where the site is hosted. (Since 2026-10-27 this state only
+arises for a domain attached before that date to a private pod, because adding a domain now makes the
+preview public.)
 
 #### Scenario: A domain whose certificate has not been issued
 
@@ -130,8 +132,7 @@ the pod's privacy setting — the owner makes that choice explicitly.
 #### Scenario: A live domain on an owner-only pod
 
 - **WHEN** a visitor requests an `active` custom domain whose pod's preview is owner-only
-- **THEN** the response SHALL be a plain not-found, NOT a sign-in redirect, and the pod's privacy
-  setting SHALL be unchanged
+- **THEN** the response SHALL be a plain not-found, NOT a sign-in redirect
 
 #### Scenario: The gateway's own hostname
 

@@ -1,7 +1,7 @@
 # uix-e2e-tests Specification
 
 ## Purpose
-Provides a hermetic, one-command end-to-end test stack with a production-inert test login that exercises the core user journeys — access gating and admin approval, and the pod lifecycle from launch to live terminal, login-chip surfacing, and deletion. It exists to keep these critical flows verified and to require every new flow to ship with its own flow test.
+Provides a hermetic, one-command end-to-end test stack with a production-inert test login that exercises the core user journeys — access gating and the admin gate, and the pod lifecycle from launch to live terminal, login-chip surfacing, and deletion. It exists to keep these critical flows verified and to require every new flow to ship with its own flow test.
 ## Requirements
 ### Requirement: Hermetic e2e stack
 
@@ -21,17 +21,17 @@ fake sandbox provider, with no external network dependencies (no GitHub OAuth, n
 
 ### Requirement: Access flows are covered
 
-The suite SHALL cover sign-in, the pending gate, admin approval, and sign-out.
+The suite SHALL cover sign-in, open sign-up, the admin gate, and sign-out.
 
-#### Scenario: Unapproved user is gated
+#### Scenario: A brand-new user goes straight in
 
-- **WHEN** a new user signs in without approval
-- **THEN** they land on the pending page and cannot reach dashboard, launcher, or pods
+- **WHEN** a new user signs in for the first time
+- **THEN** they reach the dashboard and can create a pod, with no approval step
 
-#### Scenario: Admin approves a user
+#### Scenario: Non-admin is kept out of the backoffice
 
-- **WHEN** an admin approves a pending user on the admin page
-- **THEN** that user can reach the dashboard on next navigation
+- **WHEN** a non-admin opens an admin page
+- **THEN** they are sent away from it
 
 ### Requirement: Pod lifecycle flows are covered
 
@@ -39,7 +39,7 @@ The suite SHALL cover launch, terminal attach, link chips, sleep/wake, and delet
 
 #### Scenario: Launch to live terminal
 
-- **WHEN** an approved user launches an environment from the launcher
+- **WHEN** a signed-in user launches an environment from the launcher
 - **THEN** they are routed to the pod workspace, the terminal reaches connected, and typing a
   command shows its output (real gateway → real pod-agent → tmux)
 

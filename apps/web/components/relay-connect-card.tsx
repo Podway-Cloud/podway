@@ -5,7 +5,9 @@ import { Copy, Check, Radio, Terminal } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { RelayInfoDialog } from "@/components/relay-info-dialog";
-import { mintRelayCommand, myRelayLive, type RelayCommand, type MyRelayLive } from "@/lib/relay-actions";
+import { RelayHealthNote } from "@/components/relay-health-note";
+import { useConfirm } from "@/components/ui/use-confirm";
+import { disconnectMyRelay, mintRelayCommand, myRelayLive, type RelayCommand, type MyRelayLive } from "@/lib/relay-actions";
 import { copyText } from "@/lib/clipboard";
 import { cn } from "@/lib/utils";
 
@@ -40,6 +42,7 @@ export default function RelayConnectCard({ initial }: { initial: MyRelayLive }) 
   const [pending, start] = useTransition();
   const busy = useRef(false);
   const misses = useRef(0);
+  const { confirm, dialog } = useConfirm();
 
   // Poll the live picture; keep last-good on a failed poll and debounce a transient connected:false
   // (a stale heartbeat) so the stats never flicker away — two consecutive misses to downgrade.
@@ -88,6 +91,24 @@ export default function RelayConnectCard({ initial }: { initial: MyRelayLive }) 
     }
   };
 
+  const disconnect = async () => {
+    if (!(await confirm({
+      title: "Disconnect your relay?",
+      message: "Your pods stop reaching sites through your computer, and the relay stops. To use it again, generate a new command and run it.",
+      confirmLabel: "Disconnect",
+      destructive: true,
+    }))) return;
+    start(async () => {
+      setError(null);
+      try {
+        await disconnectMyRelay();
+        setLive(await myRelayLive());
+      } catch {
+        setError("Could not disconnect — try again.");
+      }
+    });
+  };
+
   const expiresInMin = cmd ? Math.max(0, Math.round((cmd.expiresAt - Date.now()) / 60000)) : 0;
   const u = live.usage;
   const bytes = u ? u.bytesUp + u.bytesDown : 0;
@@ -98,15 +119,17 @@ export default function RelayConnectCard({ initial }: { initial: MyRelayLive }) 
   const linkClass = failing ? "text-destructive" : live.health?.state === "ok" ? "text-success" : "text-muted-foreground";
 
   return (
-    <section className="overflow-hidden rounded-xl border border-border bg-card">
+    <section id="relay" className="scroll-mt-6 overflow-hidden rounded-xl border border-border bg-card">
       {/* Header — icon + name + ⓘ on the left, the status pill on the RIGHT. */}
-      <div className="flex items-start justify-between gap-3 px-5 py-4">
+      <div className="flex flex-wrap items-start justify-between gap-3 px-5 py-4">
         <div className="flex items-center gap-2.5">
           <span className="grid size-9 shrink-0 place-items-center rounded-[10px] border border-sky-400/25 bg-sky-400/10 text-sky-400">
             <Radio className="size-[18px]" />
           </span>
           <div className="flex items-center gap-1">
-            <h2 className="text-[15.5px] font-semibold">Relay</h2>
+            <h2 className="whitespace-nowrap text-[15.5px] font-semibold">
+              Home connection<span className="hidden sm:inline"> (relay)</span>
+            </h2>
             <RelayInfoDialog />
           </div>
         </div>
@@ -127,6 +150,15 @@ export default function RelayConnectCard({ initial }: { initial: MyRelayLive }) 
             Not connected
           </Badge>
         )}
+      </div>
+
+      {/* What it is + when you need it — a new user meets "relay" here first (owner, 2026-11-24). */}
+      <div className="-mt-1 px-5 pb-4 text-[12.5px] text-muted-foreground">
+        <p>
+          Some sites, like Reddit and LinkedIn, block cloud servers. The relay lets your pods open them through
+          your own computer.
+        </p>
+        <p className="mt-0.5 text-[12px] text-muted-foreground/80">Only needed when your agent says a site blocked it.</p>
       </div>
 
       {live.connected ? (
@@ -159,7 +191,7 @@ export default function RelayConnectCard({ initial }: { initial: MyRelayLive }) 
 
           {/* Footer — health/stability note on the left, the action on the right. */}
           <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3">
-            <span className="text-[12px] text-muted-foreground">
+            <span className="flex flex-col gap-0.5 text-[12px] text-muted-foreground">
               {droppedRecently ? (
                 <span className="text-warning">
                   Dropped {Math.max(1, Math.round((Date.now() - Date.parse(live.lastDroppedAt!)) / 60_000))}m ago · link is
@@ -168,13 +200,25 @@ export default function RelayConnectCard({ initial }: { initial: MyRelayLive }) 
               ) : (
                 "Running on your machine."
               )}
+              <RelayHealthNote health={live.relayHealth} />
             </span>
-            {!cmd ? (
-              <Button variant="outline" size="sm" onClick={generate} disabled={pending}>
-                <Terminal className="size-3.5" />
-                {pending ? "Generating…" : "Use a different machine"}
+            <span className="flex flex-wrap items-center gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                className="border-destructive/40 text-destructive hover:bg-destructive/10"
+                onClick={disconnect}
+                disabled={pending}
+              >
+                Disconnect…
               </Button>
-            ) : null}
+              {!cmd ? (
+                <Button pending={pending} pendingLabel="Generating…" variant="outline" size="sm" onClick={generate} disabled={pending}>
+                  <Terminal className="size-3.5" />
+                  Use a different machine
+                </Button>
+              ) : null}
+            </span>
           </div>
         </>
       ) : (
@@ -182,9 +226,9 @@ export default function RelayConnectCard({ initial }: { initial: MyRelayLive }) 
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border/60 px-5 py-4">
           <span className="text-[12.5px] text-muted-foreground">Not running — start it on your computer with one command.</span>
           {!cmd ? (
-            <Button variant="outline" size="sm" onClick={generate} disabled={pending}>
+            <Button pending={pending} pendingLabel="Generating…" variant="outline" size="sm" onClick={generate} disabled={pending}>
               <Terminal className="size-3.5" />
-              {pending ? "Generating…" : "Generate command"}
+              Generate command
             </Button>
           ) : null}
         </div>
@@ -205,8 +249,8 @@ export default function RelayConnectCard({ initial }: { initial: MyRelayLive }) 
             </Button>
           </div>
           <div className="flex items-center gap-3">
-            <Button variant="ghost" size="xs" onClick={generate} disabled={pending}>
-              {pending ? "…" : "Generate a new one"}
+            <Button pending={pending} pendingLabel="…" variant="ghost" size="xs" onClick={generate} disabled={pending}>
+              Generate a new one
             </Button>
             <Button variant="ghost" size="xs" onClick={() => setCmd(null)}>
               Done
@@ -216,6 +260,7 @@ export default function RelayConnectCard({ initial }: { initial: MyRelayLive }) 
       )}
 
       {error && <p className="px-5 pb-4 text-[12px] text-destructive">{error}</p>}
+      {dialog}
     </section>
   );
 }

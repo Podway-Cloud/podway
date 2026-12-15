@@ -113,8 +113,16 @@ export type GateKind =
   | "trust"
   | "proceed"
   | "login-continue"
-  | "oauth-retry";
+  | "oauth-retry"
+  | "rc-menu";
 export function classifyGate(paneText: string): GateKind | null {
+  // `/remote-control` on an ALREADY-linked session: "Disconnect this session / [Show QR code /] ❯ Continue ·
+  // Enter to select · Esc to continue|close". Esc means Continue whatever the cursor is on. Left open it ate
+  // every app message for 5 days on The Observatory (2026-11-25 → 30). Not the first-time consent modal
+  // ("Enable Remote Control / Never mind"), where Esc declines remote control for good.
+  // Claude 2.1.332 dropped "Show QR code" and says "Esc to close" (emailprices.com, 2026-12-01): matching
+  // only "Esc to continue" left the menu unrecognized, so nothing closed it and the dashboard said "Needs you".
+  if (/Disconnect this session/.test(paneText) && /Esc to (continue|close)/i.test(paneText)) return "rc-menu";
   if (atBypassGate(paneText)) return "bypass";
   if (/select login method/i.test(paneText)) return "login-menu";
   if (/use this api key|custom api key in your environment/i.test(paneText)) return "api-key";
@@ -146,11 +154,25 @@ export function classifyGate(paneText: string): GateKind | null {
 // It used to match ANYWHERE: an agent merely DISCUSSING these words (a chat about sign-in bugs) read as
 // a live logout — the cockpit said "Sign-in expired", then the "recovery" respawn killed the working
 // session and claude.ai archived it (podway dev, 2026-09-24). The CLI prints these as their own line.
+// A bare "Sign in again" is NOT one of them: podway ops' agent wrote "Sign in again here. It takes about a
+// minute…" while relaying the sign-in notice, and that line kept it flagged as signed out in a loop
+// (2026-11-08). Only the CLI's own forms count: "needs to sign in again" / "please sign in again".
 const AUTH_FAILURE_LINE_RE =
-  /^[\s⎿●✗⏺>│|-]*(?:login expired|please run \/login|session initialization failed|oauth error|(?:your computer )?(?:needs to |please )?sign in again)|worker[_ ]auth[_ ]expired/i;
+  /^[\s⎿●✗⏺>│|-]*(?:login expired|please run \/login|session initialization failed|oauth error|(?:your computer )?(?:needs to|please) sign in again)|worker[_ ]auth[_ ]expired/i;
 const AUTH_FAILURE_TAIL_LINES = 15;
 export function authFailureInPane(paneText: string): boolean {
   if (/select login method/i.test(paneText)) return false;
   const tail = paneText.split("\n").filter((l) => l.trim()).slice(-AUTH_FAILURE_TAIL_LINES);
-  return tail.some((l) => AUTH_FAILURE_LINE_RE.test(l));
+  return tail.some((l) => AUTH_FAILURE_LINE_RE.test(l) && !CLOUDFLARE_BLOCK_RE.test(l));
+}
+// A Cloudflare block page in front of the API ("API Error: 403 Attention Required! | Cloudflare") makes the
+// CLI print "Please run /login · API Error: 403 …" although the login is fine. It flagged podway GTM and
+// ogo.co.il prod as signed out and sent the owner a false notice (2026-11-13). Not a logout.
+const CLOUDFLARE_BLOCK_RE = /attention required|cloudflare/i;
+
+/** Claude's answer to /remote-control when the login's Claude Team/Enterprise organization has Remote Control
+ * switched off: "Remote Control is disabled by your organization's policy." Claude reads that policy when it
+ * STARTS, so after an Owner turns it on only a restart picks it up (a new user's pod, 2026-10-17). */
+export function rcDisabledByOrg(paneText: string): boolean {
+  return /remote control is disabled by your organi[sz]ation.?s policy/i.test(paneText);
 }

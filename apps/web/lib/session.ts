@@ -3,6 +3,7 @@ import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { getSessionWithRetry } from "@podway/auth";
 import { authConfigured, getAuth } from "./auth";
+import { REQUEST_PATH_HEADER, signInUrlFor } from "./signin-callback";
 
 /** OSS / self-host single-tenant edition (one owner, no cloud account surfaces). The owner is
  * authenticated by a real session (self-host-auth-gate) — this flag no longer implies "no login". */
@@ -20,6 +21,8 @@ export interface CurrentUser {
   emailVerified: boolean;
   /** Account creation time (ISO) — the Google Ads sign-up conversion fires only for a minutes-old account. */
   createdAt?: string;
+  /** When this session started (ISO) — equal to `createdAt` (±seconds) only for the sign-up session. */
+  sessionCreatedAt?: string;
 }
 
 /**
@@ -43,12 +46,13 @@ export async function getCurrentUser(): Promise<CurrentUser | null> {
     image: u.image,
     emailVerified: Boolean(u.emailVerified),
     createdAt: u.createdAt ? new Date(u.createdAt).toISOString() : undefined,
+    sessionCreatedAt: session.session?.createdAt ? new Date(session.session.createdAt).toISOString() : undefined,
   };
 }
 
 /** Require an authenticated user; redirect to sign-in otherwise. */
 export async function requireUser(): Promise<CurrentUser> {
   const user = await getCurrentUser();
-  if (!user) redirect("/signin");
+  if (!user) redirect(signInUrlFor((await headers()).get(REQUEST_PATH_HEADER)));
   return user;
 }

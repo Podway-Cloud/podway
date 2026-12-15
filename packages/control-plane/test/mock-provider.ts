@@ -27,11 +27,15 @@ export class MockProvider implements SandboxProvider {
   /** createPod inputs (id + resolved tier) for sizing assertions. */
   created: { id: string; resources?: CreatePodInput["resources"] }[] = [];
 
+  /** The kickoff text the most recent createPod was given (landing-agreement brief tests). */
+  lastKickoff?: string;
+
   /** When set, createPod throws — to test provisioning-failure handling. */
   failCreate?: string;
 
   async createPod(input: CreatePodInput): Promise<PodInfo> {
     this.lastSecrets = input.secrets;
+    this.lastKickoff = input.resolved.kickoff;
     this.created.push({ id: input.id, resources: input.resources });
     if (this.failCreate) throw new Error(this.failCreate);
     // Adopt a machine the caller already knows about (the real provider does a
@@ -55,7 +59,10 @@ export class MockProvider implements SandboxProvider {
     this.pods.set(input.id, info);
     return info;
   }
-  async getPod(id: string): Promise<PodInfo> {
+  /** Optional provider capabilities a test switches on (box-health gate, frozen-pod restart). */
+  hostHealth?: () => Promise<{ availMb: number | null }>;
+  forceRestart?: (id: string) => Promise<void>;
+    async getPod(id: string): Promise<PodInfo> {
     return this.pods.get(id) ?? { id, status: "gone", region: this.region, endpoint: null, keepAwake: false };
   }
   async listPods(): Promise<PodInfo[]> {
@@ -78,8 +85,9 @@ export class MockProvider implements SandboxProvider {
     return p;
   }
   resized: { id: string; cpus: number; memoryGb: number; diskGb: number }[] = [];
-  async resize(id: string, r: { cpus: number; memoryGb: number; diskGb: number }): Promise<PodInfo> {
+  async resize(id: string, r: { cpus: number; memoryGb: number; diskGb: number }, onStage?: (s: string) => void): Promise<PodInfo> {
     this.resized.push({ id, ...r });
+    for (const st of ["stopping", "resizing", "starting", "waiting for agent"]) onStage?.(st); // the real provider's order
     return this.pods.get(id)!; // stays running; a real provider would blip it
   }
   async snapshot(): Promise<{ snapshotId: string }> {
@@ -147,11 +155,13 @@ export class MockProvider implements SandboxProvider {
   agentStatusResult: string | null = null;
   codexStatusResult: string | null = null;
   appListeningResult: boolean | undefined = undefined;
+  updateHoldsResult: { reason: string; since: string; until: string }[] | undefined = undefined;
   async podHealth(): Promise<import("@podway/provider").PodHealth> {
     return {
       agents: this.agentStatesResult,
       issues: this.issuesResult,
       repairs: this.repairsResult,
+      ooms: this.oomsResult,
       repairGaveUp: [],
       agentStatus: this.agentStatusResult,
       codexStatus: this.codexStatusResult,
@@ -159,6 +169,7 @@ export class MockProvider implements SandboxProvider {
       idleMs: this.idleMsResult,
       lastActivityMs: this.lastActivityMsResult,
       ...(this.appListeningResult !== undefined ? { appListening: this.appListeningResult } : {}),
+      ...(this.updateHoldsResult ? { updateHolds: this.updateHoldsResult } : {}),
     };
   }
   /** DEPRECATED terminal-output idle the health reports; null = not reported. */
@@ -181,6 +192,7 @@ export class MockProvider implements SandboxProvider {
   issuesResult: import("@podway/shared").PodIssue[] = [];
   /** Scriptable watchdog repairs, for the event-ingestion tests. */
   repairsResult: { target: string; reason: string; at: string }[] = [];
+  oomsResult: { victim: string; rssMb: number; victimIsAgent: boolean; ktime: number; at: string }[] = [];
   /** Records cockpit-sent sign-in codes (per-agent login flow). */
   sentAgentInput: { id: string; agent: string; text: string }[] = [];
   async sendAgentInput(id: string, agent: string, text: string): Promise<void> {
@@ -203,6 +215,16 @@ export class MockProvider implements SandboxProvider {
     this.specPatches.set(id, { ...(this.specPatches.get(id) ?? {}), ...patch });
   }
   /** Live config-refresh calls — id + number of .claude files + permissions delivered. */
+  /** App bundle updates (fast-ship-loop D4); set applyBundleResult to script the outcome. */
+  applyBundleCalls: string[] = [];
+  applyBundleResult: import("@podway/provider").BundleApplyResult | null = null;
+  /** Holds every applyBundle until resolved: lets a test overlap two updates of one pod. */
+  applyBundleGate: Promise<void> | null = null;
+  async applyBundle(id: string, b: import("@podway/provider").BundleDelivery): Promise<import("@podway/provider").BundleApplyResult> {
+    this.applyBundleCalls.push(`${id}:${b.id}`);
+    if (this.applyBundleGate) await this.applyBundleGate;
+    return this.applyBundleResult ?? { ok: true, bundleId: b.id, pushedParts: [] };
+  }
   refreshConfigCalls: { id: string; files: number; permissions: unknown }[] = [];
   refreshConfigResult: { refreshed: boolean; note?: string } = { refreshed: true };
   async refreshConfig(

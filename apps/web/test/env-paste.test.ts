@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { parseEnvBlob, looksLikeEnvBlob } from "@/lib/env-paste";
+import { parseEnvBlob, looksLikeEnvBlob, parsePastedEnv } from "@/lib/env-paste";
 
 describe("parseEnvBlob", () => {
   it("parses KEY=VALUE lines, skipping blanks, comments, and junk", () => {
@@ -50,5 +50,44 @@ describe("looksLikeEnvBlob", () => {
 
   it("is false for multi-line text with no assignment", () => {
     expect(looksLikeEnvBlob("just some\nprose here")).toBe(false);
+  });
+});
+
+// JSON exports from the old host (move-my-project): Heroku/Netlify/Railway `--json` give an object,
+// the Vercel API gives an array of {key,value}. Same review rows as a .env paste.
+describe("parsePastedEnv (JSON exports)", () => {
+  it("reads a {KEY: value} object, stringifying numbers/booleans and skipping objects/null", () => {
+    const text = JSON.stringify({ DATABASE_URL: "postgres://x", PORT: 3000, DEBUG: false, NESTED: { a: 1 }, NIL: null, lower: "no" });
+    expect(parsePastedEnv(text)).toEqual([
+      { key: "DATABASE_URL", value: "postgres://x" },
+      { key: "PORT", value: "3000" },
+      { key: "DEBUG", value: "false" },
+    ]);
+  });
+
+  it("reads an array of {key,value} or {name,value} (Vercel API)", () => {
+    const text = JSON.stringify([
+      { key: "A_KEY", value: "1", target: ["production"] },
+      { name: "B_KEY", value: "two" },
+      { key: "bad key", value: "x" },
+      "junk",
+    ]);
+    expect(parsePastedEnv(text)).toEqual([
+      { key: "A_KEY", value: "1" },
+      { key: "B_KEY", value: "two" },
+    ]);
+  });
+
+  it("falls back to .env parsing for non-JSON text, and to nothing for broken JSON", () => {
+    expect(parsePastedEnv("A=1\nB=2")).toEqual([
+      { key: "A", value: "1" },
+      { key: "B", value: "2" },
+    ]);
+    expect(parsePastedEnv('{"A": ')).toEqual([]);
+  });
+
+  it("a single-line JSON export is a blob; a lowercase-keyed JSON value (service account) is not", () => {
+    expect(looksLikeEnvBlob('{"OPENAI_API_KEY":"sk-1","PORT":3000}')).toBe(true);
+    expect(looksLikeEnvBlob('{"type":"service_account","private_key":"-----BEGIN"}')).toBe(false);
   });
 });

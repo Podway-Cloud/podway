@@ -20,6 +20,7 @@ export default function ReverifyButton({ domain }: { domain: string }) {
     <span className="inline-flex items-center gap-2">
       {error && <span className="text-[11px] text-destructive">{error}</span>}
       <Button
+        pending={pending} pendingLabel="…"
         variant="outline"
         size="xs"
         disabled={pending}
@@ -31,7 +32,7 @@ export default function ReverifyButton({ domain }: { domain: string }) {
         }
       >
         <RotateCw className="size-3.5" />
-        {pending ? "…" : "Re-check"}
+        Re-check
       </Button>
     </span>
   );

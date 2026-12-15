@@ -6,8 +6,8 @@
  *
  * Pure of I/O: every side effect is a dependency. The box is protected by updateIdlePods' own
  * concurrency cap + the global recreate gate (no separate "a pod-base build is running" signal exists).
- * ponytail: the "ran tonight" mark is in memory, so a gateway restart inside the window can run a second
- * pass (harmless: updated pods are no longer behind) and send a second email; persist it if that annoys.
+ * The "ran tonight" mark is durable (user.night_update_ran_on, via markRan): a gateway deploy inside the
+ * window re-sent the summary on 2026-11-15 when it lived only in memory. The in-memory map is a fast path.
  */
 import type { WatchEmail } from "./app-watch.js";
 
@@ -17,6 +17,8 @@ export interface NightOwner {
   tz: string;
   name: string | null;
   email: string | null;
+  /** Persisted local date (YYYY-MM-DD) of the last run (user.night_update_ran_on); wins after a restart. */
+  ranOn?: string | null;
 }
 
 /** A pod that is behind the pinned image (the summary's universe). */
@@ -26,13 +28,23 @@ export interface BehindPod {
   status: string;
   autoUpdate: string;
   t3Control: boolean;
+  /** Why updates are held (a running job, `podway hold`), or absent when not held. */
+  hold?: string | null;
 }
 
 export interface NightUpdateDeps {
   listOwners: () => Promise<NightOwner[]>;
+  /** Persist "ran on <local date>" BEFORE the work. Returns false when that date was already recorded
+   * (another gateway machine claimed it, e.g. during a rolling deploy) → skip. Absent = memory only. */
+  markRan?: (ownerId: string, date: string) => Promise<boolean>;
   behindPods: (ownerId: string) => Promise<BehindPod[]>;
   /** PodService.updateIdlePods for this owner → the pod ids it started. */
   updateIdle: (ownerId: string) => Promise<string[]>;
+  /** Ask the agents of the pods tonight's run could not update to get ready (PodService
+   * .askBusyPodsToGetReady); `skip` = the ids updateIdle just started. Absent = old behavior. */
+  askReady?: (ownerId: string, skip: string[]) => Promise<string[]>;
+  /** Names of pods updated since `sinceMs` because their agent said ready (for the email). */
+  readyUpdatedSince?: (ownerId: string, sinceMs: number) => Promise<string[]>;
   sendEmail: (to: string, subject: string, content: WatchEmail) => Promise<void>;
   appUrl: string;
   now?: () => Date;
@@ -55,12 +67,81 @@ export function localDateHour(now: Date, tz: string): { date: string; hour: numb
   }
 }
 
-/** Why an eligible-looking pod was not updated, in the owner's words. */
-function skipReason(p: BehindPod): string {
-  if (p.autoUpdate === "off") return "auto-update is off for this pod";
-  if (p.t3Control) return "T3 Code is driving it";
-  if (p.status !== "running") return `it is ${p.status}`;
-  return "its agent was busy or recently active";
+/** "a", "a and b", "a, b and c" — pod names in **bold** (the email layout renders it). */
+function nameList(n: string[]): string {
+  const b = n.map((x) => `**${x}**`);
+  return b.length < 2 ? (b[0] ?? "") : `${b.slice(0, -1).join(", ")} and ${b[b.length - 1]}`;
+}
+
+function names(ps: BehindPod[]): string {
+  return nameList(ps.map((p) => p.name ?? p.id));
+}
+
+/** The summary, one plain sentence per reason (owner, 2026-10-16: no per-pod repeats, no retry
+ * promise for pods that are never retried). null = nothing worth an email. */
+export interface SummaryOpts {
+  /** Busy pods' agents were asked to get ready (askReady wired). */
+  asked?: boolean;
+  /** Names of pods updated since the last email because their agent said ready. */
+  readyUpdated?: string[];
+}
+
+export function nightSummary(
+  behind: BehindPod[],
+  started: Set<string>,
+  opts: SummaryOpts = {},
+): { subject: string; paragraphs: string[] } | null {
+  const updated = behind.filter((p) => started.has(p.id));
+  const rest = behind.filter((p) => !started.has(p.id));
+  const off = rest.filter((p) => p.autoUpdate === "off");
+  const t3 = rest.filter((p) => p.autoUpdate !== "off" && p.t3Control);
+  const down = rest.filter((p) => p.autoUpdate !== "off" && !p.t3Control && p.status !== "running");
+  const held = rest.filter((p) => p.hold && !off.includes(p) && !t3.includes(p) && !down.includes(p));
+  const busy = rest.filter((p) => !off.includes(p) && !t3.includes(p) && !down.includes(p) && !held.includes(p));
+  const ready = opts.readyUpdated ?? [];
+  // Only an update or a retry is news. Pods we never touch (off, suspended, T3) would otherwise mail
+  // the same lines every night.
+  if (!updated.length && !busy.length && !ready.length && !held.length) return null;
+  const one = (n: number, a: string, b: string) => (n === 1 ? a : b);
+  const paragraphs: string[] = [];
+  if (updated.length) paragraphs.push(`We updated ${names(updated)} to the latest version overnight.`);
+  if (ready.length) {
+    paragraphs.push(
+      `Since yesterday, ${nameList(ready)} ${updated.length ? "also " : ""}updated when ${one(ready.length, "its agent was", "their agents were")} ready.`,
+    );
+  }
+  if (busy.length) {
+    const all = !updated.length && !ready.length && busy.length === behind.length;
+    paragraphs.push(
+      opts.asked
+        ? all
+          ? "All your pods were busy, so we asked their agents to get ready. Each one updates at its next safe point."
+          : `${names(busy)} ${one(busy.length, "was", "were")} busy, so we asked ${one(busy.length, "its agent", "their agents")} to get ready. ${one(busy.length, "It updates", "Each one updates")} at its next safe point.`
+        : all
+          ? "All your pods were busy, so we didn't update any. We'll try again tonight."
+          : `${names(busy)} ${one(busy.length, "was", "were")} busy, so we left ${one(busy.length, "it", "them")} alone. We'll try again tonight.`,
+    );
+  }
+  // One line per held pod: the reason is the point (what kept it from updating).
+  for (const p of held) paragraphs.push(`**${p.name ?? p.id}** had a job running (${p.hold!.replace(/\*/g, "")}), so we left it alone. We'll try again tonight.`);
+  if (t3.length) paragraphs.push(`${names(t3)} ${one(t3.length, "is", "are")} being driven by T3 Code, so we skipped ${one(t3.length, "it", "them")}.`);
+  if (down.length) paragraphs.push(`${names(down)} ${one(down.length, "isn't", "aren't")} running, so we skipped ${one(down.length, "it", "them")}.`);
+  if (off.length) {
+    paragraphs.push(
+      `${names(off)} ${one(off.length, "has", "have")} auto-update turned off, so ${one(off.length, "it's", "they're")} yours to update when it suits you.`,
+    );
+  }
+  const n = updated.length + ready.length;
+  const subject = !n
+    ? "Your pods were busy last night"
+    : updated.length
+      ? n === 1
+        ? "One of your pods updated overnight"
+        : `${n} of your pods updated overnight`
+      : n === 1
+        ? "One of your pods updated"
+        : `${n} of your pods updated`;
+  return { subject, paragraphs };
 }
 
 export class NightUpdateService {
@@ -75,35 +156,37 @@ export class NightUpdateService {
     for (const o of await this.deps.listOwners()) {
       const local = localDateHour(now, o.tz);
       if (!local || local.hour < NIGHT_START_HOUR || local.hour >= NIGHT_END_HOUR) continue;
-      if (this.ranOn.get(o.id) === local.date) continue;
+      if (o.ranOn === local.date || this.ranOn.get(o.id) === local.date) continue;
       this.ranOn.set(o.id, local.date);
+      // A failed write still runs (the in-memory mark guards this process), like before persistence.
+      if (this.deps.markRan && !(await this.deps.markRan(o.id, local.date).catch(() => true))) continue;
       ran.push(o.id);
       const behind = await this.deps.behindPods(o.id).catch(() => []);
-      if (behind.length === 0) continue; // nothing to do, nothing to say
+      if (behind.length === 0) {
+        // Nothing behind now, but pods may have updated during the day when their agent was ready.
+        const readyUpdated = (await this.deps.readyUpdatedSince?.(o.id, now.getTime() - 24 * 3600_000).catch(() => [])) ?? [];
+        if (readyUpdated.length) await this.email(o, [], new Set(), { asked: true, readyUpdated });
+        continue;
+      }
       const started = new Set(await this.deps.updateIdle(o.id).catch(() => []));
-      await this.email(o, behind, started);
+      const asked = this.deps.askReady !== undefined;
+      if (asked) await this.deps.askReady!(o.id, [...started]).catch(() => []);
+      const readyUpdated = (await this.deps.readyUpdatedSince?.(o.id, now.getTime() - 24 * 3600_000).catch(() => [])) ?? [];
+      await this.email(o, behind, started, { asked, readyUpdated });
     }
     return ran;
   }
 
-  private async email(o: NightOwner, behind: BehindPod[], started: Set<string>): Promise<void> {
-    if (!o.email) return;
-    const label = (p: BehindPod) => p.name ?? p.id;
-    const updated = behind.filter((p) => started.has(p.id));
-    const skipped = behind.filter((p) => !started.has(p.id));
-    const paragraphs: string[] = [];
-    if (updated.length) paragraphs.push(`Updated: ${updated.map(label).join(", ")}.`);
-    for (const p of skipped) paragraphs.push(`Not updated: ${label(p)} — ${skipReason(p)}. It will try again tomorrow night.`);
-    const subject = updated.length
-      ? `Podway updated ${updated.length} pod${updated.length === 1 ? "" : "s"} last night`
-      : "Podway could not update your pods last night";
+  private async email(o: NightOwner, behind: BehindPod[], started: Set<string>, opts: SummaryOpts = {}): Promise<void> {
+    const summary = nightSummary(behind, started, opts);
+    if (!o.email || !summary) return;
     await this.deps
-      .sendEmail(o.email, subject, {
-        name: o.name,
-        heading: subject,
-        paragraphs,
+      .sendEmail(o.email, summary.subject, {
+        name: (o.name ?? "").trim().split(/\s+/)[0] || null, // "Hi Vels", not the full name
+        heading: summary.subject,
+        paragraphs: summary.paragraphs,
         button: { label: "Open your pods", url: `${this.deps.appUrl}/dashboard` },
-        footer: "You turned on night updates in Settings. Turn them off there at any time.",
+        footer: "Night updates are on for your account. You can turn them off in Settings.",
       })
       .catch(() => undefined);
   }

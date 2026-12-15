@@ -11,7 +11,6 @@ import type { ChangeLogEntry, PeriodResult } from "@/lib/homepage-traffic-report
  * (Save would fail here — there is no DB). Not linked anywhere; returns null in production.
  */
 const NAV: NavItem[] = [
-  { href: "/admin", label: "Access requests", icon: "UserCheck", exact: true },
   { href: "/admin/experiments", label: "Experiments", icon: "ChartNoAxesCombined" },
 ];
 
@@ -53,7 +52,7 @@ const LOG: ChangeLogEntry[] = [
 export default function ExperimentsPanelHarness() {
   if (process.env.NODE_ENV === "production") return null;
   return (
-    <DashboardShell userName="Alex Morgan" userId="demo" nav={NAV} homeHref="/admin">
+    <DashboardShell userName="Alex Morgan" userId="demo" nav={NAV} homeHref="/admin/users">
       <DashboardPage title="Homepage landing" intro="What visitors see at podway.io, and how each landing converts." wide>
         <ExperimentsPanel definition={ACTIVE_LANDING_EXPERIMENT} traffic={TRAFFIC} results={RESULTS} log={LOG} />
       </DashboardPage>

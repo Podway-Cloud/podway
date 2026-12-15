@@ -7,7 +7,7 @@ const traffic = vi.hoisted(() => ({ value: null as HomepageTraffic | null }));
 vi.mock("../lib/homepage-traffic", () => ({ getHomepageTrafficCached: async () => traffic.value }));
 
 import { ACTIVE_LANDING_EXPERIMENT as EXP } from "../lib/landing-experiment-config";
-import { middleware } from "../middleware";
+import { proxy as middleware } from "../proxy";
 
 const header = (r: Response, name: string) => r.headers.get(`x-middleware-request-${name}`);
 afterEach(() => {
@@ -41,6 +41,6 @@ describe("middleware follows the admin's live traffic", () => {
     traffic.value = null;
     vi.spyOn(Math, "random").mockReturnValue(0.2);
     const res = await middleware(new NextRequest("https://podway.io/"));
-    expect(res.cookies.get(EXP.cookie.variant)?.value).toBe("agent-computer");
+    expect(res.cookies.get(EXP.cookie.variant)?.value).toBe("agent-computer"); // coded A/B/C: agent-computer 100%
   });
 });

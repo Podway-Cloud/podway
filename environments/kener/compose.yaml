@@ -1,0 +1,30 @@
+# Kener stack for an app-pod, from upstream's docker-compose.yml: the app (SQLite) + Redis. Docker is
+# provided by the pod image with its data-root on the persistent /home/dev volume, so the `data` volume
+# survives a pod restart AND an image update. `restart: unless-stopped` brings both back on every boot.
+services:
+  kener:
+    image: ${KENER_IMAGE}
+    restart: unless-stopped
+    # The cockpit preview forwards ONLY port 3000; Kener listens on 3000.
+    ports: [ "3000:3000" ]
+    volumes: [ "data:/app/database" ]
+    environment:
+      # Signs sessions and API keys. Generated per pod into .env; Kener refuses to sign in without it.
+      KENER_SECRET_KEY: ${KENER_SECRET_KEY:?KENER_SECRET_KEY missing from .env}
+      # MUST equal the address in the browser (SvelteKit refuses form posts from any other origin).
+      # Setup writes the pod's preview URL; a custom domain needs ORIGIN changed (see the kickoff).
+      ORIGIN: ${ORIGIN:?ORIGIN missing from .env}
+      REDIS_URL: redis://redis:6379
+      DATABASE_URL: sqlite://./database/kener.sqlite.db
+    depends_on:
+      redis:
+        condition: service_healthy
+  redis:
+    image: redis:7.4.12-alpine
+    restart: unless-stopped
+    healthcheck:
+      test: [ "CMD", "redis-cli", "ping" ]
+      interval: 5s
+      retries: 15
+volumes:
+  data: {}

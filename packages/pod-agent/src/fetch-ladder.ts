@@ -60,6 +60,11 @@ export const DEFAULT_ORDER: FetchRung[] = ["direct", "browser", "archive", "read
  * the most useful thing we learned.
  */
 export function adviseFrom(outcomes: FetchOutcome[]): string {
+  // First: every other piece of advice below ends in "use the relay", which is wrong
+  // when the relay is the thing that just broke.
+  if (outcomes.includes("error")) {
+    return "the relay itself failed (its reason is in the attempts) — that is the relay machine, not the site; fix it there, then retry";
+  }
   if (outcomes.includes("login")) {
     return "the content needs a signed-in session — the relay can fetch it as you, once you allowlist the domain and sign in";
   }
@@ -119,12 +124,24 @@ export async function climb(opts: {
       // A rung that throws did not work — recorded, not fatal. Distinguish a TIMEOUT
       // (slow/hung — transient, worth retrying) from a hard block, so the memory + the
       // dashboard say WHY, and a transient hiccup isn't mistaken for a refusal.
-      const timedOut = /tim(e|ed)[ -]?out/i.test(String((err as Error)?.message ?? err));
-      const outcome: FetchOutcome = timedOut ? "timeout" : "blocked";
+      //
+      // The RELAY never throws for the site's answer — a 403 through the relay comes back
+      // as a status. It throws only when the relay itself failed (gateway refusal, owner
+      // block, no browser on the owner's machine). That is not the site's verdict, so it
+      // is `error`, not `blocked`, and the reason carries the relay's own words: "could
+      // not be reached" while `relay check` is green sent an owner chasing the wrong thing
+      // (live 2026-12-06: the relay had no browser installed).
+      const msg = String((err as Error)?.message ?? err).slice(0, 300);
+      const timedOut = /tim(e|ed)[ -]?out/i.test(msg);
+      const outcome: FetchOutcome = timedOut ? "timeout" : rung === "relay" ? "error" : "blocked";
       const verdict: VerifyResult = {
         ok: false,
         outcome,
-        reason: timedOut ? "the rung did not answer in time" : "the rung could not be reached",
+        reason: timedOut
+          ? `the rung did not answer in time (${msg})`
+          : rung === "relay"
+            ? `the relay could not fetch it: ${msg}`
+            : `the rung could not be reached: ${msg}`,
         warnings: [],
         textLength: 0,
       };

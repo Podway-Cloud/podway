@@ -17,7 +17,7 @@ export * from "./schema.js"; // user, session, account, verification, schema, Sc
 // and Database type come from. Importing them straight from "drizzle-orm" pulls a
 // second, peer-hash-differentiated instance whose SQL<> type is nominally
 // incompatible — the source of the control-plane tsc clash. One instance, one type.
-export { and, eq, or, not, sql, inArray, desc, asc, gt, gte, lt, lte, isNull, isNotNull } from "drizzle-orm";
+export { and, eq, or, not, sql, inArray, desc, asc, gt, gte, lt, lte, isNull, isNotNull, like, ne } from "drizzle-orm";
 
 /** Unified DB type used across the app (both drivers satisfy this query surface). */
 export type Database = PgliteDatabase<typeof schema>;
@@ -28,10 +28,20 @@ const migrationsFolder = path.join(
   "drizzle",
 );
 
+/**
+ * Pin the session to UTC. Columns are `timestamp` (no zone) with `DEFAULT now()`, while drizzle writes JS Dates
+ * as UTC — a non-UTC session (a self-host Postgres, a CI box in another zone) stored `now()` in local time and
+ * skewed every compare by the offset. PGlite runs queries in order, so this lands before any other query.
+ */
+function utc(client: PGlite): PGlite {
+  void client.exec("SET TIME ZONE 'UTC'");
+  return client;
+}
+
 /** Construct a pglite-backed Database. `dataDir` persists it (across a process);
  * omit for an ephemeral in-memory instance. Migrations are NOT applied here. */
 export function createPgliteDb(dataDir?: string): Database {
-  const client = dataDir ? new PGlite(dataDir) : new PGlite();
+  const client = utc(dataDir ? new PGlite(dataDir) : new PGlite());
   return drizzlePglite(client, { schema });
 }
 
@@ -46,7 +56,7 @@ export async function migratePgliteDb(db: Database): Promise<void> {
  * single-writer, so migrate-then-close-then-open must not overlap.
  */
 export async function migratePgliteDir(dataDir: string): Promise<void> {
-  const client = new PGlite(dataDir);
+  const client = utc(new PGlite(dataDir));
   const db = drizzlePglite(client, { schema });
   await migratePglite(db, { migrationsFolder });
   await client.close();
@@ -57,7 +67,7 @@ export async function migratePgliteDir(dataDir: string): Promise<void> {
  * No network, no external database.
  */
 export async function createTestDb(): Promise<{ db: Database; close: () => Promise<void> }> {
-  const client = new PGlite();
+  const client = utc(new PGlite());
   const db = drizzlePglite(client, { schema });
   await migratePglite(db, { migrationsFolder });
   return { db, close: () => client.close() };
@@ -71,7 +81,7 @@ export function createPgDb(connectionString = process.env.DATABASE_URL): Databas
   // connections total, and even in a degenerate case (a stray extra pool) a small cap
   // plus a short idle recycle keeps well clear of Postgres's default 100-client limit —
   // the self-host cockpit was hitting `too many clients` (53300).
-  const pool = new pg.Pool({ connectionString, max: 8, idleTimeoutMillis: 10_000 });
+  const pool = new pg.Pool({ connectionString, max: 8, idleTimeoutMillis: 10_000, options: "-c TimeZone=UTC" });
   return drizzlePg(pool, { schema }) as unknown as Database;
 }
 

@@ -88,6 +88,33 @@ describe("relentless stop hook — a stop must be EARNED", () => {
     expect(out).toContain("1 more open");
   });
 
+  // GTM pod, 2026-10-24: no register file, so "nothing actionable" allowed EVERY stop — the hook never
+  // blocked once on that pod. A message that PROMISES later work while nothing runs to wake the agent
+  // is an escape, register or not (the banned closing lines of the relentless rules).
+  it("BLOCKS a 'later' promise with nothing running — even with NO register", () => {
+    for (const msg of [
+      "Batch 2 is queued. I report back when the batch finishes.",
+      "I'll check the replies when you are back.",
+      "Next time I'm active I will send the follow-ups.",
+      "Let me know and I'll draft the next batch.",
+      "Want me to send the follow-ups?",
+      "Shall I open the PR?",
+    ]) {
+      const { out } = run(msg, { hold: true });
+      expect(blocked(out), msg).toBe(true);
+      expect(out, msg).toMatch(/promises later work/);
+    }
+  });
+
+  it("ALLOWS the same promise while a background task really runs (that pod IS working)", () => {
+    const turn = [JSON.stringify({ role: "assistant", input: { run_in_background: true } })];
+    expect(blocked(run("I report back when the batch finishes.", { hold: true, turn }).out)).toBe(false);
+  });
+
+  it("does not flag an honest finished report with no promise", () => {
+    expect(blocked(run("Done: 20 emails sent, 3 replies, all logged in leads.md.", { hold: true }).out)).toBe(false);
+  });
+
   it("ALLOWS when the register is empty — idle is reachable, never assumed", () => {
     expect(blocked(run("Done.", { hold: true }).out)).toBe(false);
   });

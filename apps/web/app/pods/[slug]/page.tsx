@@ -1,6 +1,7 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { requireApprovedUser } from "@/lib/access";
+import { requireUser } from "@/lib/session";
+import LegacyThemePin from "@/components/legacy-theme-pin";
 import { getPodService } from "@/lib/pod-service";
 import { ControlError } from "@podway/control-plane";
 import PodTerminalLoader from "@/components/pod-terminal-loader";
@@ -11,7 +12,7 @@ export const dynamic = "force-dynamic";
 export async function generateMetadata({ params }: { params: Promise<{ slug: string }> }) {
   const { slug } = await params;
   try {
-    const user = await requireApprovedUser();
+    const user = await requireUser();
     const pod = await getPodService().getPod(user.id, slug);
     return { title: `$ ${pod.name?.trim() || slug}` };
   } catch {
@@ -20,7 +21,7 @@ export async function generateMetadata({ params }: { params: Promise<{ slug: str
 }
 
 export default async function PodPage({ params }: { params: Promise<{ slug: string }> }) {
-  const user = await requireApprovedUser();
+  const user = await requireUser();
   const { slug } = await params;
   let pod;
   try {
@@ -58,6 +59,7 @@ export default async function PodPage({ params }: { params: Promise<{ slug: stri
     (process.env.PODWAY_GATEWAY_SAMEORIGIN === "1" ? "auto" : "");
   return (
     <>
+      <LegacyThemePin createdAt={user.createdAt} />
       <HideSupportChat />
       <PodTerminalLoader
         podId={slug}

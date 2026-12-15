@@ -1,15 +1,16 @@
 import http from "node:http";
 import net, { type Socket } from "node:net";
+import { pipeline } from "node:stream";
 import { WebSocketServer, WebSocket } from "ws";
 import { PodControlHub, type PodLink } from "./pod-control-hub.js";
 import { TunnelRouter } from "./relay-tunnel-router.js";
 import { RelayRegistry } from "./relay-registry.js";
-import { ControlError } from "@podway/control-plane";
 import { createLogger, type Logger } from "@podway/shared/log";
+import { safeLang, safeTimeZone } from "@podway/shared";
 import { attachHeartbeat, type HeartbeatSocket } from "@podway/shared/heartbeat";
 import { isAgentMessage, type AgentMessage } from "@podway/shared/protocol";
 import { mintBridgeToken, verifyBridgeToken, PREVIEW_SESSION_COOKIE, BRIDGE_TOKEN_PARAM } from "@podway/auth/bridge-token";
-import type { GatewayConfig } from "./config.js";
+import type { CustomHostRoute, GatewayConfig } from "./config.js";
 
 /** Parse a proxied agent frame, or null. Used only to observe (activity +
  * onboarding milestones) — the frame is forwarded verbatim regardless. */
@@ -33,6 +34,72 @@ const AUTH_URL_RE = /https:\/\/(claude\.(com|ai)|[a-z.]*anthropic\.com)\/[^\s]*(
  * origin's host. Returns undefined when neither is known — a canary then reports
  * "unknown" rather than picking some site on the owner's behalf.
  */
+/** "Made with Podway" badge: HTML pages larger than this pass through without the badge. */
+export const BADGE_MAX_HTML_BYTES = 5 * 1024 * 1024;
+
+/** A top-level page load: GET, and `sec-fetch-dest: document` (or, from a client that sends no fetch
+ * metadata, an Accept that asks for HTML). Never an asset, API call, iframe or HEAD. */
+export function isPageLoad(req: http.IncomingMessage): boolean {
+  if (req.method !== "GET") return false;
+  const dest = req.headers["sec-fetch-dest"];
+  if (dest) return dest === "document";
+  return (req.headers.accept ?? "").includes("text/html");
+}
+
+/** Insert the badge script right before the LAST `</body>` (any case), else at the end. */
+export function injectBadgeTag(html: string, src: string): string {
+  const tag = `<script src="${src}" async></script>`;
+  const i = html.toLowerCase().lastIndexOf("</body>");
+  return i < 0 ? html + tag : html.slice(0, i) + tag + html.slice(i);
+}
+
+/** Let `origin` load scripts under a page's CSP: add it to script-src (and script-src-elem), or, when
+ * the policy only has default-src, add a script-src copied from default-src plus the origin. A source
+ * list that already allows it (the origin, `*`, `https:`) is left alone; `'none'` is replaced. */
+/**
+ * Preview-host framing: when the app forbids framing (X-Frame-Options and/or CSP `frame-ancestors`),
+ * replace that with `frame-ancestors 'self' <appOrigin>` so the cockpit iframe works and NO other site
+ * can frame the preview. No guard from the app → nothing added. Without an app origin (self-host /
+ * old config) the guard is removed, as before. Pure, for tests.
+ */
+export function previewFramingHeaders(
+  upstream: http.IncomingHttpHeaders,
+  appOrigin: string | undefined,
+): http.IncomingHttpHeaders {
+  const headers = { ...upstream };
+  const xfo = headers["x-frame-options"];
+  delete headers["x-frame-options"];
+  const csp = typeof headers["content-security-policy"] === "string" ? headers["content-security-policy"] : undefined;
+  const hadAncestors = !!csp && /(^|;)\s*frame-ancestors/i.test(csp);
+  if (!xfo && !hadAncestors) return headers;
+  const kept = (csp ?? "")
+    .split(";")
+    .map((d) => d.trim())
+    .filter((d) => d && !/^frame-ancestors/i.test(d));
+  if (appOrigin) kept.push(`frame-ancestors 'self' ${appOrigin}`);
+  if (kept.length) headers["content-security-policy"] = kept.join("; ");
+  else delete headers["content-security-policy"];
+  return headers;
+}
+
+export function allowScriptInCsp(csp: string, origin: string): string {
+  const dirs = csp.split(";").map((d) => d.trim()).filter(Boolean);
+  const name = (d: string) => d.split(/\s+/)[0]!.toLowerCase();
+  const allows = (d: string) => d.split(/\s+/).slice(1).some((t) => t === origin || t === "*" || t === "https:");
+  const widen = (d: string) => (allows(d) ? d : `${d.replace(/\s+'none'/i, "")} ${origin}`);
+  let touched = false;
+  const out = dirs.map((d) => {
+    if (name(d) !== "script-src" && name(d) !== "script-src-elem") return d;
+    touched = true;
+    return widen(d);
+  });
+  if (!touched) {
+    const def = dirs.find((d) => name(d) === "default-src");
+    if (def) out.push(widen(def.replace(/^default-src/i, "script-src")));
+  }
+  return out.join("; ");
+}
+
 function canaryTarget(appOrigin?: string): { host: string; port: number } | undefined {
   const raw = process.env.PODWAY_TUNNEL_CANARY_TARGET?.trim();
   if (raw) {
@@ -59,6 +126,8 @@ function stripAnsi(s: string): string {
 const RELAY_STALE_CONNECTION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 /** How often the reaper is allowed to run (it rides the frequent idle tick, but the cleanup is
  * daily-scale, so most ticks skip it). */
+/** Pods reconciled in parallel by the timed pass (each does several provider calls). */
+const RECONCILE_CONCURRENCY = 6;
 const RELAY_REAP_INTERVAL_MS = 6 * 60 * 60 * 1000; // 6 hours
 
 /** Extract the Codex one-time device sign-in code from a buffer of terminal output,
@@ -79,6 +148,15 @@ export function extractCodexDeviceCode(cleanBuf: string): string | null {
 /** The preview-session cookie (see consumePreviewHandshake for why SameSite=None + Partitioned). */
 function previewSessionCookie(token: string): string {
   return `${PREVIEW_SESSION_COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=3600`;
+}
+
+/** One cookie's (URI-decoded) value from a Cookie header, or null. */
+export function cookieValue(header: string | undefined, name: string): string | null {
+  for (const part of (header ?? "").split(";")) {
+    const eq = part.indexOf("=");
+    if (eq > 0 && part.slice(0, eq).trim() === name) return decodeURIComponent(part.slice(eq + 1).trim());
+  }
+  return null;
 }
 
 const PREVIEW_SESSION_MS = 60 * 60_000;
@@ -107,6 +185,57 @@ export function renewedPreviewCookie(
   return null;
 }
 
+/** Fly's proxy reaches the machine from 172.16.0.0/12 (measured: `::ffff:172.16.26.50`). Nothing else
+ * can: the internet only gets in through that proxy, and WireGuard drops sources outside its AllowedIPs. */
+const FLY_PROXY_NET = new net.BlockList();
+FLY_PROXY_NET.addSubnet("172.16.0.0", 12, "ipv4");
+
+/**
+ * The visitor's address, from a source a client cannot forge. On Fly (FLY_APP_NAME set) and only when
+ * the socket peer is Fly's proxy, that is `Fly-Client-IP`, which Fly's edge overwrites. Anywhere else
+ * (self-host, or a connection that did not come through Fly's proxy) it is the socket peer. Client-sent
+ * X-Forwarded-For / X-Real-IP are never read.
+ */
+export function clientIp(
+  req: http.IncomingMessage,
+  onFly = Boolean(process.env.FLY_APP_NAME),
+  behindLocalProxy = Boolean(process.env.PODWAY_EDGE_BOX),
+): string {
+  const peer = (req.socket.remoteAddress ?? "").replace(/^::ffff:/, "");
+  const fly = req.headers["fly-client-ip"];
+  if (onFly && typeof fly === "string" && net.isIP(fly.trim()) && FLY_PROXY_NET.check(peer, "ipv4")) return fly.trim();
+  // Box edge (per-box-edge): Caddy on the same host terminates TLS and APPENDS the client to
+  // X-Forwarded-For, so its last entry is the one address a client cannot forge. Only from loopback.
+  if (behindLocalProxy && (peer === "127.0.0.1" || peer === "::1")) {
+    const last = String(req.headers["x-forwarded-for"] ?? "").split(",").pop()?.trim() ?? "";
+    if (net.isIP(last)) return last;
+  }
+  return peer;
+}
+
+/** Client-supplied address headers the gateway never passes to a pod (it sets its own, below). */
+export const DROPPED_CLIENT_HEADERS = ["forwarded", "fly-client-ip"];
+
+/**
+ * What the pod's app needs to know about the public request (2026-10-28: apps saw only the pod's
+ * internal Host and no X-Forwarded-*). The Host sent upstream stays the pod's own — dev servers
+ * (Vite, Next) check it — so the public name travels in X-Forwarded-Host.
+ *
+ * Client address contract (2026-11-17): `X-Real-IP` and `X-Forwarded-For` are both exactly the trusted
+ * client address (see clientIp), replacing anything the client sent. The app's socket peer is the gateway,
+ * so ONE trusted hop is the standard: Express `trust proxy` 1, Laravel `*`/`**`, X-Real-IP readers as-is.
+ */
+export function forwardedHeaders(req: http.IncomingMessage, onFly?: boolean): Record<string, string> {
+  const first = (v: string | string[] | undefined) => (Array.isArray(v) ? v[0] : v);
+  const ip = clientIp(req, onFly);
+  return {
+    "x-forwarded-host": first(req.headers.host) ?? "",
+    "x-forwarded-proto": first(req.headers["x-forwarded-proto"]) ?? "https", // the public edge is TLS
+    "x-forwarded-for": ip,
+    "x-real-ip": ip,
+  };
+}
+
 export class GatewayServer {
   private readonly http: http.Server;
   private readonly wss: WebSocketServer;
@@ -117,7 +246,8 @@ export class GatewayServer {
   private controlTimer?: ReturnType<typeof setInterval>;
   private reconcileTimer?: ReturnType<typeof setInterval>;
   private relayTimer?: ReturnType<typeof setInterval>;
-  private reconcileCursor = 0;
+  /** True while a reconcile pass runs — a slow provider must not stack passes. */
+  private reconciling = false;
   /** Last time we reaped long-dead relay rows (throttle — the idle tick fires far more often than a
    * daily-scale cleanup needs). 0 ⇒ reap on the first tick after boot. */
   private lastRelayReapAt = 0;
@@ -127,7 +257,7 @@ export class GatewayServer {
       | "host"
       | "port"
       | "tickMs"
-      | "reconcilePerSweep"
+      | "reconcileSweepMs"
       | "provisionIntervalMs"
       | "wakeTimeoutMs"
       | "maintenanceDormantMs"
@@ -138,6 +268,7 @@ export class GatewayServer {
   private idleTimer?: NodeJS.Timeout;
   private provisionTimer?: NodeJS.Timeout;
   private readonly appOrigin?: string;
+  private readonly badgeCache = new Map<string, { on: boolean; at: number }>();
   private readonly log: Logger;
 
   constructor(private readonly config: GatewayConfig) {
@@ -146,8 +277,7 @@ export class GatewayServer {
       host: config.host ?? "::",
       port: config.port ?? 8090,
       tickMs: config.tickMs ?? 60 * 1000,
-      // 10/min covers a 100-pod fleet in ten minutes without a herd.
-      reconcilePerSweep: config.reconcilePerSweep ?? 10,
+      reconcileSweepMs: config.reconcileSweepMs ?? 90_000,
       // Off here by default: the provisioner runs in the WEB process (Next
       // instrumentation), which owns launchPod + all pod controls, so its
       // provider is the lifecycle authority. Opt-in if a gateway should run it.
@@ -225,6 +355,11 @@ export class GatewayServer {
       // customer's site at acme.com/healthz has to serve THEIR page, not our health JSON.
       if (this.config.resolveCustomHost && !this.isOwnHost(req)) {
         return void this.customHostSlug(req).then((s) => {
+          // The second name of a bare domain + www pair: send visitors to the main name, same path.
+          if (s && typeof s === "object") {
+            res.writeHead(308, { location: `https://${s.redirect}${req.url ?? "/"}` });
+            return void res.end();
+          }
           if (s) return this.handlePreviewHttp(s, req, res, { customHost: true });
           return this.httpFallback(req, res);
         });
@@ -244,6 +379,7 @@ export class GatewayServer {
         res.end(JSON.stringify({ ready: true }));
         return;
       }
+      if (req.url?.startsWith("/edge/") && this.config.edgeEndpoints) return void this.config.edgeEndpoints(req, res);
       // Live relay metrics for the admin dashboard — the queue/rate state lives only
       // in this process's RelayRegistry, so the web app fetches it here (bearer
       // ADMIN_API_TOKEN, same pattern as the web's /api/admin/images).
@@ -279,6 +415,22 @@ export class GatewayServer {
       // signed-in user's own id, so an owner can never probe someone else's relay.
       // POST runs a fresh canary; GET returns the last known result without spending a
       // connection on the owner's machine.
+      // The owner's "Disconnect" (web): their reconnect tokens are already revoked in the DB; this
+      // closes the live link too, so the relay stops now instead of at its next reconnect.
+      if (req.url?.startsWith("/relay-revoke") && req.method === "POST") {
+        const token = process.env.ADMIN_API_TOKEN;
+        if (!token || (req.headers.authorization ?? "") !== `Bearer ${token}`) {
+          res.writeHead(token ? 401 : 503);
+          res.end();
+          return;
+        }
+        const ownerId = new URL(req.url, "http://gw").searchParams.get("owner");
+        if (!ownerId) { res.writeHead(400); res.end(); return; }
+        const closed = this.relays?.revoke(ownerId) ?? false;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ closed }));
+        return;
+      }
       const health = req.url?.startsWith("/relay-tunnel-health") ? new URL(req.url, "http://gw") : null;
       if (health) {
         const token = process.env.ADMIN_API_TOKEN;
@@ -324,8 +476,11 @@ export class GatewayServer {
       // too, or the site half-loads and nothing says why.
       if (this.config.resolveCustomHost && !this.isOwnHost(req)) {
         const customSlug = await this.customHostSlug(req);
-        if (customSlug) return await this.handlePreviewUpgrade(customSlug, req, socket, head);
+        if (typeof customSlug === "string") return await this.handlePreviewUpgrade(customSlug, req, socket, head);
       }
+
+      // A box edge serves pod apps only; terminals and relays stay on the Fly gateway.
+      if (this.config.edge) return rejectLogged(404, "not served by the box edge");
 
       // The owner's relay, connecting OUTBOUND from their machine. No inbound port,
       // no tunnel, no third party — which is the whole reason it is shaped this way.
@@ -339,9 +494,9 @@ export class GatewayServer {
       const userId = await this.config.authenticate(req, { podId, purpose: "terminal" });
       if (!userId) return rejectLogged(401, "unauthenticated", { podId });
 
-      // Ownership: getPod is owner-scoped and throws not_found on miss/cross-owner.
+      // Ownership: podStatus is owner-scoped (a DB read — never a live Incus check on this hot path) and throws not_found on miss/cross-owner.
       try {
-        const pod = await this.config.control.getPod(userId, podId);
+        const pod = await this.config.control.podStatus(userId, podId);
         // Explicit suspend/resume: a suspended pod stays down until the OWNER
         // clicks Resume — we never auto-wake on connect (that was the old auto-
         // sleep model). The client renders a "Suspended — Resume to use" state.
@@ -359,13 +514,14 @@ export class GatewayServer {
           if (!running) return rejectLogged(504, "pod did not start", { podId, userId });
         }
       } catch (e) {
-        if (e instanceof ControlError && e.code === "not_found") {
+        // ControlError("not_found") — matched by code so the box edge bundle needs no control-plane import.
+        if ((e as { code?: unknown } | null)?.code === "not_found") {
           return rejectLogged(404, "not found", { podId, userId });
         }
         return rejectLogged(500, "control error", { podId, userId, err: e });
       }
 
-      const agentUrl = await this.config.resolveAgentUrl(podId);
+      const agentUrl = remoteSigninUpstream(await this.config.resolveAgentUrl(podId), req.url ?? "");
       // The machine reports "started" before the pod-agent is listening —
       // retry the upstream connect instead of bouncing the client with 502s.
       const upstream = await this.connectUpstream(agentUrl, this.opts.wakeTimeoutMs);
@@ -410,7 +566,7 @@ export class GatewayServer {
           ws.send(payload);
           return true;
         },
-        close: () => ws.close(),
+        close: (code?: number, reason?: string) => ws.close(code, reason),
       };
 
       // ownerId is not known until the async redeem resolves, but the relay sends its
@@ -431,6 +587,11 @@ export class GatewayServer {
               : [];
             void auth.markConnected(ownerId!, domains).catch(() => undefined);
             this.broadcastRelayState(ownerId!, true, domains);
+            return;
+          }
+          if (msg.type === "relay-health") {
+            // Relay 0.2.8+: version/memory/restarts, once a minute. Sanitized by the authority.
+            void auth.recordHealth?.(ownerId!, msg).catch(() => undefined);
             return;
           }
           if (msg.type?.startsWith("tunnel-")) {
@@ -703,7 +864,7 @@ export class GatewayServer {
   private async waitRunning(userId: string, podId: string) {
     const deadline = Date.now() + this.opts.wakeTimeoutMs;
     while (Date.now() < deadline) {
-      const pod = await this.config.control.getPod(userId, podId).catch(() => null);
+      const pod = await this.config.control.podStatus(userId, podId).catch(() => null);
       // "waking" = the machine is up but the agent isn't confirmed reachable yet
       // (status-honesty). Proceed on either — connectUpstream (terminal) and the
       // proxy (preview) are the real readiness gates and retry until the agent answers.
@@ -844,7 +1005,7 @@ export class GatewayServer {
    */
   private httpFallback!: (req: http.IncomingMessage, res: http.ServerResponse) => void;
 
-  private customHostCache = new Map<string, { slug: string | null; at: number }>();
+  private customHostCache = new Map<string, { slug: CustomHostRoute; at: number }>();
 
   /** Our own hosts — the gateway's and the preview root. Never resolved as a customer domain, so
    * /healthz and the admin endpoints keep working and never cost a database read. */
@@ -855,10 +1016,10 @@ export class GatewayServer {
     if (base && (host === base || host.endsWith("." + base))) return true;
     const own = this.gatewayPublicHost();
     if (own && host === own) return true;
-    return host === "localhost" || host.endsWith(".fly.dev") || host.endsWith(".internal");
+    return host === "localhost" || host === "127.0.0.1" || host.endsWith(".fly.dev") || host.endsWith(".internal");
   }
 
-  private async customHostSlug(req: http.IncomingMessage): Promise<string | null> {
+  private async customHostSlug(req: http.IncomingMessage): Promise<CustomHostRoute> {
     const resolve = this.config.resolveCustomHost;
     if (!resolve || !this.config.resolvePreviewOrigin) return null;
     const host = (req.headers.host ?? "").split(":")[0].toLowerCase();
@@ -882,7 +1043,7 @@ export class GatewayServer {
   private async resolvePreviewAccess(
     slug: string,
     req: http.IncomingMessage,
-  ): Promise<{ podId: string; ownerId: string } | { error: PreviewError }> {
+  ): Promise<{ podId: string; ownerId: string; previewPublic: boolean } | { error: PreviewError }> {
     // "No pod here" covers BOTH a non-existent pod AND a private pod that isn't yours — returning 403
     // for the latter would confirm the pod exists to a stranger (enumeration). Same 404 for both.
     const notHere: PreviewError = { code: 404, title: "No pod here", message: "There's no pod at this address." };
@@ -933,7 +1094,20 @@ export class GatewayServer {
         },
       };
     }
-    return { podId: pod.podId, ownerId: pod.ownerId };
+    return { podId: pod.podId, ownerId: pod.ownerId, previewPublic: pod.previewPublic };
+  }
+
+  /** "Made with Podway" badge for this pod (config.badgeFor), cached 60 s per pod so it costs a lookup
+   * at most once a minute per pod — and only on page loads. A toggle in the cockpit lands within that. */
+  private async badgeOn(pod: { podId: string; ownerId: string }): Promise<boolean> {
+    const badgeFor = this.config.badgeFor;
+    if (!badgeFor || !this.appOrigin) return false;
+    const hit = this.badgeCache.get(pod.podId);
+    if (hit && Date.now() - hit.at < 60_000) return hit.on;
+    const on = await badgeFor(pod).catch(() => false);
+    if (this.badgeCache.size > 5_000) this.badgeCache.clear(); // bounded
+    this.badgeCache.set(pod.podId, { on, at: Date.now() });
+    return on;
   }
 
   /** The pod's readiness for a preview. Explicit suspend/resume: a suspended pod is NOT auto-woken by
@@ -943,7 +1117,7 @@ export class GatewayServer {
     podId: string,
   ): Promise<"running" | "suspended" | "starting" | "unavailable"> {
     try {
-      const pod = await this.config.control.getPod(ownerId, podId);
+      const pod = await this.config.control.podStatus(ownerId, podId);
       if (pod.status === "running") return "running";
       if (pod.status === "suspended") return "suspended";
       return (await this.waitRunning(ownerId, podId)) ? "running" : "starting";
@@ -960,23 +1134,25 @@ export class GatewayServer {
    * `pw_preview` cookie and 302 to the token-stripped URL; on an invalid token, just strip it and 302
    * (the normal access path then 401s → app re-mints). Returns true when it wrote a response. Only
    * fires when `t` is present, so ordinary preview traffic is untouched. */
-  private consumePreviewHandshake(
+  private async consumePreviewHandshake(
     slug: string,
     req: http.IncomingMessage,
     res: http.ServerResponse,
-  ): boolean {
+  ): Promise<boolean> {
     const url = new URL(req.url ?? "/", "http://preview.invalid");
     const token = url.searchParams.get(BRIDGE_TOKEN_PARAM);
     if (!token) return false;
     url.searchParams.delete(BRIDGE_TOKEN_PARAM);
     const clean = url.pathname + (url.search === "?" ? "" : url.search);
-    const v = verifyBridgeToken(token, { now: Date.now(), secret: process.env.BETTER_AUTH_SECRET ?? "" });
+    const v = this.config.checkToken
+      ? await this.config.checkToken(token).catch(() => null)
+      : verifyBridgeToken(token, { now: Date.now(), secret: process.env.BETTER_AUTH_SECRET ?? "" });
     if (v && v.purpose === "preview" && v.podId === slug) {
       // Host-only (no Domain attribute) so it never leaks to the parent domain — PSL-safe. Max-Age is
       // an upper bound; the token's own exp is the real gate (verified on each request).
       //
       // SameSite=None + Partitioned, NOT Lax. The cockpit's preview iframe lives on podway.io while
-      // the preview itself is *.preview.podway.cloud — a different registrable domain, so EVERY
+      // the preview itself is *.podway.site — a different registrable domain, so EVERY
       // request the iframe makes is cross-site and a Lax cookie is simply not sent. The owner saw
       // exactly the shape that implies: the preview link works in a tab (where the preview host IS
       // top-level, so Lax applies) and the same preview is broken inside the cockpit (2026-09-06).
@@ -1026,6 +1202,17 @@ export class GatewayServer {
     }
   }
 
+  /** The sliding-session cookie for this response, or null (see renewedPreviewCookie). A box edge has
+   * no secret: its checkToken asks the Fly gateway, which returns the successor token when one is due. */
+  private async renewCookie(cookieHeader: string | undefined, slug: string): Promise<string | null> {
+    const check = this.config.checkToken;
+    if (!check) return renewedPreviewCookie(cookieHeader, slug, Date.now(), process.env.BETTER_AUTH_SECRET ?? "");
+    const t = cookieValue(cookieHeader, PREVIEW_SESSION_COOKIE);
+    if (!t) return null;
+    const v = await check(t).catch(() => null);
+    return v?.renewed && v.purpose === "preview" && v.podId === slug ? previewSessionCookie(v.renewed) : null;
+  }
+
   private async handlePreviewHttp(
     slug: string,
     req: http.IncomingMessage,
@@ -1036,8 +1223,8 @@ export class GatewayServer {
     // here with `?t=<bridge token>`. We verify it (preview purpose + this pod), drop a HOST-ONLY
     // `pw_preview` cookie carrying the token, then 302 to the same URL without `t` so it never sticks
     // in history/logs. Subsequent requests authenticate off the cookie (see main.ts authenticate).
-    if (this.consumePreviewHandshake(slug, req, res)) return;
     try {
+      if (await this.consumePreviewHandshake(slug, req, res)) return;
       const acc = await this.resolvePreviewAccess(slug, req);
       if ("error" in acc) {
         // A CUSTOM domain never shows a Podway sign-in page. Two reasons: a visitor typing
@@ -1060,33 +1247,62 @@ export class GatewayServer {
       const pod = acc;
       const origin = await this.config.resolvePreviewOrigin!(pod.podId);
       const target = new URL(req.url ?? "/", origin);
+      // Badge: only a top-level page load of a PUBLIC preview (owner-only previews are seen by the
+      // owner alone). Ask upstream for an uncompressed body so the HTML can be edited.
+      const badge = pod.previewPublic && isPageLoad(req) && (await this.badgeOn(pod));
+      const upHeaders: http.OutgoingHttpHeaders = { ...req.headers };
+      for (const h of DROPPED_CLIENT_HEADERS) delete upHeaders[h];
+      Object.assign(upHeaders, forwardedHeaders(req), { host: target.host });
+      if (badge) upHeaders["accept-encoding"] = "identity";
+      const renew = await this.renewCookie(req.headers.cookie, slug);
       const upstream = http.request(
         target,
-        { method: req.method, headers: { ...req.headers, host: target.host } },
+        { method: req.method, headers: upHeaders },
         (pres) => {
-          // The cockpit preview iframe (on podway.cloud) is CROSS-ORIGIN to the pod, so an upstream
-          // app that sends X-Frame-Options: SAMEORIGIN/DENY (n8n does) — or a CSP `frame-ancestors`
-          // — blocks the iframe and the owner sees a black preview. Strip those framing guards so the
-          // preview can embed any app; the preview is already access-gated by resolvePreviewAccess.
-          const headers = { ...pres.headers };
-          delete headers["x-frame-options"];
-          const csp = headers["content-security-policy"];
-          if (typeof csp === "string" && /frame-ancestors/i.test(csp)) {
-            const kept = csp
-              .split(";")
-              .filter((d) => !/^\s*frame-ancestors/i.test(d))
-              .join(";")
-              .trim();
-            if (kept) headers["content-security-policy"] = kept;
-            else delete headers["content-security-policy"];
-          }
-          const renew = renewedPreviewCookie(req.headers.cookie, slug, Date.now(), process.env.BETTER_AUTH_SECRET ?? "");
+          // Framing guards (X-Frame-Options / CSP frame-ancestors). The cockpit preview iframe on the app
+          // origin is CROSS-ORIGIN to the pod, so an app that forbids framing (n8n sends SAMEORIGIN) shows
+          // a black preview. On a PREVIEW host we therefore narrow the guard to "the app may frame this"
+          // instead of deleting it; on the owner's CUSTOM domain the app's own guards pass untouched —
+          // stripping them there made every customer site clickjackable (report, 2026-10-29).
+          const headers = opts.customHost ? { ...pres.headers } : previewFramingHeaders(pres.headers, this.appOrigin);
           if (renew) {
             const prev = headers["set-cookie"];
             headers["set-cookie"] = [...(Array.isArray(prev) ? prev : prev ? [prev] : []), renew];
           }
-          res.writeHead(pres.statusCode ?? 502, headers);
-          pres.pipe(res);
+          const status = pres.statusCode ?? 502;
+          const html = /^\s*text\/html/i.test(String(headers["content-type"] ?? ""));
+          if (!badge || status !== 200 || !html || headers["content-encoding"]) {
+            res.writeHead(status, headers);
+            pipeline(pres, res, () => {}); // either side dies ⇒ both destroyed (pipe() left the pod socket unread)
+            return;
+          }
+          const src = `${this.appOrigin}/badge.js`;
+          const policy = headers["content-security-policy"];
+          if (typeof policy === "string") headers["content-security-policy"] = allowScriptInCsp(policy, new URL(src).origin);
+          // Buffer the page (capped) to insert the tag; an oversize page streams through untouched.
+          const chunks: Buffer[] = [];
+          let size = 0;
+          let passthrough = false;
+          pres.on("data", (c: Buffer) => {
+            if (passthrough) return void res.write(c); // ponytail: no backpressure past the cap; rare (>5 MB HTML)
+            chunks.push(c);
+            size += c.length;
+            if (size > BADGE_MAX_HTML_BYTES) {
+              passthrough = true;
+              if (typeof policy === "string") headers["content-security-policy"] = policy;
+              res.writeHead(status, headers);
+              for (const b of chunks.splice(0)) res.write(b);
+            }
+          });
+          pres.on("end", () => {
+            if (passthrough) return void res.end();
+            const body = Buffer.from(injectBadgeTag(Buffer.concat(chunks).toString("latin1"), src), "latin1");
+            delete headers["transfer-encoding"];
+            headers["content-length"] = String(body.length);
+            res.writeHead(status, headers);
+            res.end(body);
+          });
+          pres.on("error", () => res.destroy());
         },
       );
       // Pod is running but nothing is serving :3000 (app not started, or crashed mid-session). Same
@@ -1099,6 +1315,12 @@ export class GatewayServer {
             "The pod is running, but no app is listening on :3000 — start your dev server and this page refreshes on its own.",
           retryAfter: 5,
         });
+      });
+      // Browser gone before the response finished ⇒ drop the pod socket. Otherwise it sat ESTABLISHED
+      // with its Recv-Q full, unread, forever — enough of them pushed TCP memory past the kernel's
+      // pressure mark and every preview crawled (prod, 2026-12-14).
+      res.on("close", () => {
+        if (!res.writableFinished) upstream.destroy();
       });
       req.pipe(upstream);
     } catch (e) {
@@ -1129,17 +1351,34 @@ export class GatewayServer {
       upstream.on("connect", () => {
         // Replay the upgrade request verbatim (rawHeaders preserves order/casing).
         let raw = `${req.method} ${req.url} HTTP/1.1\r\n`;
+        const fwd = forwardedHeaders(req);
         for (let i = 0; i < req.rawHeaders.length; i += 2) {
+          const name = req.rawHeaders[i].toLowerCase();
+          if (name in fwd || DROPPED_CLIENT_HEADERS.includes(name)) continue; // replaced below / never forwarded
           raw += `${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}\r\n`;
         }
+        for (const [k, v] of Object.entries(fwd)) raw += `${k}: ${v}\r\n`;
         upstream.write(raw + "\r\n");
         if (head?.length) upstream.write(head);
+        // Diagnostic (2026-10-15): Fly's proxy logs "invalid HTTP version parsed" ~every 6 s on this
+        // gateway; this raw pipe is the only path that can hand it non-HTTP bytes. Name the pod + path.
+        upstream.once("data", (chunk: Buffer) => {
+          if (!chunk.subarray(0, 5).equals(Buffer.from("HTTP/"))) {
+            this.log.warn("preview_ws_non_http", {
+              slug,
+              path: (req.url ?? "").split("?")[0],
+              first: JSON.stringify(chunk.subarray(0, 24).toString("latin1")),
+            });
+          }
+        });
         socket.pipe(upstream);
         upstream.pipe(socket);
       });
-      const bail = () => socket.destroy();
-      upstream.on("error", bail);
-      socket.on("error", bail);
+      // One side gone (FIN, RST or error) ⇒ destroy the other, or it leaks with unread bytes queued.
+      upstream.on("close", () => socket.destroy());
+      socket.on("close", () => upstream.destroy());
+      upstream.on("error", () => {});
+      socket.on("error", () => {});
     } catch (e) {
       this.log.error("preview_ws_error", { slug, err: e });
       reject(socket, 500, "gateway error");
@@ -1186,31 +1425,31 @@ export class GatewayServer {
   }
 
   /**
-   * Refresh pod status against the provider, a slice per tick.
+   * Re-check every non-terminal pod against the provider — the ONE timed reconcile pass.
    *
-   * Nothing else does this on a timer: every other reconcile is triggered by someone
-   * opening a page. So a crashed pod keeps reading "running" and a recovered one keeps
-   * reading "suspended" — and the control sweep and fleet health inherit that staleness.
-   * (The idle sweep used to be named here too; it was deleted on 2026-09-04 once the
-   * only provider it could act on was gone.)
+   * Every other reconcile is triggered by someone opening a page, so without this a crashed pod keeps
+   * reading "running" and a recovered one "suspended", and the control sweep and fleet health inherit
+   * that. Reconcile also drives the per-pod exchanges (messages, chat, fetch memory, usage sampling,
+   * config drift), so a pod's freshness is this interval.
    *
-   * Rotated in slices rather than reconciling everything each tick: reconcile talks to
-   * the provider per pod, and a large fleet would turn one timer into a thundering
-   * herd. A cursor in memory is enough — a restart just restarts the rotation.
+   * Until 2026-12-04 there were TWO timers: this one (10 pods/min, rotating) and a full pass every 90 s
+   * in main.ts, which each ran the same per-pod work. Now one full pass, at most RECONCILE_CONCURRENCY
+   * pods at a time so a large fleet is not a burst on the provider, and never two passes at once.
    */
   async sweepReconcile(): Promise<string[]> {
-    const ids = await this.config.control.listReconcilableIds().catch(() => [] as string[]);
-    if (ids.length === 0) return [];
-    const size = Math.min(this.opts.reconcilePerSweep, ids.length);
-    const slice: string[] = [];
-    for (let i = 0; i < size; i++) {
-      slice.push(ids[(this.reconcileCursor + i) % ids.length]!);
+    if (this.reconciling) return [];
+    this.reconciling = true;
+    try {
+      const ids = await this.config.control.listReconcilableIds().catch(() => [] as string[]);
+      for (let i = 0; i < ids.length; i += RECONCILE_CONCURRENCY) {
+        await Promise.all(
+          ids.slice(i, i + RECONCILE_CONCURRENCY).map((id) => this.config.control.reconcile(id).catch(() => undefined)),
+        );
+      }
+      return ids;
+    } finally {
+      this.reconciling = false;
     }
-    this.reconcileCursor = (this.reconcileCursor + size) % ids.length;
-    await Promise.all(
-      slice.map((id) => this.config.control.reconcile(id).catch(() => undefined)),
-    );
-    return slice;
   }
 
   /** Build any pods stuck in "provisioning" (durable provisioning worker). */
@@ -1220,11 +1459,19 @@ export class GatewayServer {
 
   async listen(): Promise<{ host: string; port: number }> {
     await new Promise<void>((r) => this.http.listen(this.opts.port, this.opts.host, r));
+    if (this.config.edge) return { host: this.opts.host, port: (this.http.address() as net.AddressInfo).port }; // a box edge never sweeps
+    let maintenanceRunning = false;
     this.idleTimer = setInterval(() => {
-      void this.sweepMaintenance().catch(() => undefined);
+      // Never stacked: on a slow box one sweep outlives the tick, and overlapping sweeps woke the same
+      // hung pod over and over (2026-12-01).
+      if (!maintenanceRunning) {
+        maintenanceRunning = true;
+        void this.sweepMaintenance()
+          .catch(() => undefined)
+          .finally(() => (maintenanceRunning = false));
+      }
       void this.sweepRelayReap().catch(() => undefined); // self-throttled; no-op without relay auth
     }, this.opts.tickMs);
-    let reconcileRunning = false;
     // Drain relay queues on a short tick: a request held back for pacing must go out
     // when its slot frees, not when someone happens to retry.
     if (this.relays) {
@@ -1233,17 +1480,13 @@ export class GatewayServer {
         for (const ownerId of this.relays!.pendingOwners()) this.relays!.pump(ownerId);
       }, 1000);
     }
-    // Status refresh first, so the control sweep acts on fresh status rather than on
-    // whatever a page view last happened to write.
-    this.reconcileTimer = setInterval(() => {
-      if (reconcileRunning) return; // a slow provider must not stack reconciles
-      reconcileRunning = true;
-      void this.sweepReconcile()
-        .catch((e) => this.log.warn("reconcile_sweep_failed", { err: e }))
-        .finally(() => {
-          reconcileRunning = false;
-        });
-    }, this.opts.tickMs);
+    // Status refresh, so the control sweep acts on fresh status rather than on whatever a page view
+    // last happened to write. 0 disables (self-host runs its own loop).
+    if (this.opts.reconcileSweepMs > 0) {
+      this.reconcileTimer = setInterval(() => {
+        void this.sweepReconcile().catch((e) => this.log.warn("reconcile_sweep_failed", { err: e }));
+      }, this.opts.reconcileSweepMs);
+    }
     if (this.controlHub) {
       let controlRunning = false;
       const sweepControl = async () => {
@@ -1291,6 +1534,27 @@ export class GatewayServer {
     await new Promise<void>((r) => this.wss.close(() => r()));
     await new Promise<void>((r) => this.http.close(() => r()));
   }
+}
+
+/**
+ * `/pods/<id>/remote-signin?w=&h=&s=&tz=&lang=` (or `?stop=1`, the viewer's Close) — the owner's "Sign in through your pod" viewer (RFB frames).
+ * Same owner auth + pod checks as the terminal; only the pod-agent path differs. Only the numeric
+ * screen params and a validated IANA zone / BCP-47 language are forwarded, so the client can't steer
+ * the pod-agent anywhere else.
+ */
+export function remoteSigninUpstream(agentUrl: string, reqUrl: string): string {
+  const u = new URL(reqUrl, "http://gw");
+  if (!/^\/pods\/[^/]+\/remote-signin\/?$/.test(u.pathname)) return agentUrl;
+  const q = new URLSearchParams();
+  for (const k of ["w", "h", "s", "stop"]) {
+    const v = Number(u.searchParams.get(k));
+    if (Number.isFinite(v) && v > 0) q.set(k, String(v));
+  }
+  const tz = safeTimeZone(u.searchParams.get("tz"));
+  const lang = safeLang(u.searchParams.get("lang"));
+  if (tz) q.set("tz", tz);
+  if (lang) q.set("lang", lang);
+  return `${agentUrl.replace(/\/$/, "")}/remote-signin?${q}`;
 }
 
 function parsePodId(url: string): string | null {

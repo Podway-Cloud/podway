@@ -1,43 +1,62 @@
 import Link from "next/link";
+import { X } from "lucide-react";
 import { requireAdmin } from "@/lib/access";
+import { MobileSort } from "@/components/admin-sort";
 import { getFleet } from "@/lib/fleet";
 import { getPodService } from "@/lib/pod-service";
 import DashboardPage from "@/components/dashboard-page";
-import AdminPodsTable, { POD_SORT_KEYS, type PodSortKey } from "@/components/admin-pods-table";
+import AdminPodsTable, { loadPodRows } from "@/components/admin-pods-table";
+import { AdminPodFilters } from "@/components/admin-pod-filters";
+import { POD_AGENTS, POD_AGENT_LABEL, POD_VIEWS, POD_VIEW_HINT, POD_VIEW_LABEL, listPods, parsePodQuery } from "@/lib/admin-pod-list";
 
 export const dynamic = "force-dynamic";
 
 /**
- * Backoffice pods table: which pod needs me, and act on it. One row per pod — size in GB, status, the
- * RAM it holds ON THE BOX (from the box's own numbers, not the guest's), uptime since its last boot,
- * how long its agent has been idle, its real image version, and a forced Update. Suspend / Resize /
- * Destroy stay on the drill-in (/admin/pods/[id]). Box capacity lives on /admin/boxes.
+ * Backoffice pods list (owner pick 2026-11-04, "B + pills"): ONE flat table of every pod. Saved-view tabs
+ * with live counts answer the usual questions in one click; search + Owner + App + Agent refine inside a
+ * view, and each active refine also shows as a removable pill. All state is in the URL. A row opens the
+ * admin pod page; the owner name filters to that owner, the icon next to it opens their user page.
  */
 
 export const metadata = { title: "Pods" };
 
-export default async function PodsPage({
-  searchParams,
-}: {
-  searchParams: Promise<{ sort?: string; dir?: string }>;
-}) {
+export default async function PodsPage({ searchParams }: { searchParams: Promise<Record<string, string | undefined>> }) {
   await requireAdmin();
   const sp = await searchParams;
-  const sort: PodSortKey = POD_SORT_KEYS.includes(sp.sort as PodSortKey) ? (sp.sort as PodSortKey) : "pod";
-  const dir: "asc" | "desc" = sp.dir === "desc" ? "desc" : "asc";
+  const query = parsePodQuery(sp);
   const fleet = await getFleet();
-  // Which pods need looking at — the question the per-pod drill-in can't answer,
-  // because you have to already know which pod to open. Cached briefly (it reads
-  // every running pod), and non-fatal: a sweep failure must not take out the table.
-  const attention = await getPodService()
-    .adminFleetHealth()
-    .catch(() => []);
+  const [all, attention] = await Promise.all([
+    loadPodRows(fleet.pods),
+    // Health issues the pods report themselves (unreachable, disk low, ...) - cached, non-fatal.
+    getPodService()
+      .adminFleetHealth()
+      .catch(() => []),
+  ]);
+  const { rows, counts } = listPods(all, query);
+  // One href builder: keep every param, change some, and drop the empty ones.
+  const href = (patch: Record<string, string>) => {
+    const next = new URLSearchParams();
+    for (const [k, v] of Object.entries({ ...sp, ...patch })) if (v) next.set(k, v);
+    const s = next.toString();
+    return s ? `/admin/pods?${s}` : "/admin/pods";
+  };
+  const owners = [...new Map(all.map((r) => [r.p.pod.ownerId, r.ownerLabel])).entries()]
+    .map(([id, label]) => ({ id, label }))
+    .sort((a, b) => a.label.localeCompare(b.label));
+  const apps = [...new Set(all.map((r) => r.p.pod.environmentName))].sort();
+  const pills = [
+    query.q && { key: "q", label: `Search: ${query.q}` },
+    query.owner && { key: "owner", label: `Owner is ${owners.find((o) => o.id === query.owner)?.label ?? query.owner}` },
+    query.app && { key: "app", label: `App is ${query.app}` },
+    query.agent && { key: "agent", label: `Agent: ${POD_AGENT_LABEL[query.agent]}` },
+  ].filter((x): x is { key: string; label: string } => Boolean(x));
+  const running = all.filter((r) => r.p.pod.status === "running").length;
   return (
-    <DashboardPage title="Pods" intro={`${fleet.pods.length} pods`} wide>
+    <DashboardPage title="Pods" intro={`${fleet.pods.length} pods · ${running} running · ${counts.attention} need attention`} wide>
       {attention.length > 0 && (
         <section className="mb-4 flex flex-col gap-2">
           <h2 className="text-[13px] font-semibold">
-            Needs attention · {attention.length} pod{attention.length === 1 ? "" : "s"}
+            Health issues · {attention.length} pod{attention.length === 1 ? "" : "s"}
           </h2>
           {attention.map((row) => (
             <Link
@@ -112,12 +131,84 @@ export default async function PodsPage({
         </p>
       )}
 
-      <AdminPodsTable pods={fleet.pods} sort={sort} dir={dir} basePath="/admin/pods" />
+      <nav aria-label="Pod views" className="mb-3 flex gap-1 overflow-x-auto border-b border-border/60" data-testid="pod-views">
+        {POD_VIEWS.map((v) => (
+          <Link
+            key={v}
+            href={href({ view: v === "all" ? "" : v })}
+            title={POD_VIEW_HINT[v]}
+            aria-current={query.view === v ? "page" : undefined}
+            className={`-mb-px inline-flex shrink-0 items-center gap-1.5 border-b-2 px-2.5 py-2 text-[13px] ${
+              query.view === v ? "border-foreground text-foreground" : "border-transparent text-muted-foreground hover:text-foreground"
+            }`}
+          >
+            {POD_VIEW_LABEL[v]}
+            <span
+              className={`rounded-full px-1.5 text-[11px] tabular-nums ${
+                (v === "attention" || v === "heavy") && counts[v] > 0 ? "bg-warning/12 text-warning" : "bg-muted text-muted-foreground"
+              }`}
+            >
+              {counts[v]}
+            </span>
+          </Link>
+        ))}
+      </nav>
+      <AdminPodFilters
+        key={`${query.owner}|${query.q}`}
+        owners={owners}
+        apps={apps}
+        agents={POD_AGENTS.map((a) => ({ value: a, label: POD_AGENT_LABEL[a] }))}
+      />
+      {pills.length > 0 && (
+        <div className="mb-3 flex flex-wrap items-center gap-1.5" data-testid="pod-pills">
+          {pills.map((p) => (
+            <Link
+              key={p.key}
+              href={href({ [p.key]: "" })}
+              aria-label={`Remove filter: ${p.label}`}
+              className="inline-flex items-center gap-1.5 rounded-full border border-border bg-white/[0.04] py-0.5 pl-2.5 pr-1.5 text-[12px] hover:bg-white/[0.06]"
+            >
+              {p.label}
+              <X className="size-3 text-muted-foreground" aria-hidden="true" />
+            </Link>
+          ))}
+          {pills.length > 1 && (
+            <Link href={href({ q: "", owner: "", app: "", agent: "" })} className="text-[12px] text-muted-foreground underline">
+              Clear all
+            </Link>
+          )}
+        </div>
+      )}
+      <MobileSort
+        sort={query.sort}
+        dir={query.dir}
+        options={[
+          { value: "pod", label: "Name" },
+          { value: "owner", label: "Owner" },
+          { value: "memory", label: "RAM" },
+          { value: "cpu", label: "CPU" },
+          { value: "disk", label: "Disk" },
+          { value: "oom", label: "OOM today" },
+          { value: "idle", label: "Idle" },
+          { value: "status", label: "Status" },
+          { value: "version", label: "Version" },
+        ]}
+      />
+      <p className="mb-2 text-[12px] text-muted-foreground">
+        {rows.length} of {all.length} pods · {POD_VIEW_HINT[query.view]}
+      </p>
+      {rows.length > 0 ? (
+        <AdminPodsTable rows={rows} sort={query.sort} dir={query.dir} ownerFilterHref={(id) => href({ owner: id })} />
+      ) : (
+        <p className="rounded-xl border border-border/60 px-3 py-6 text-center text-[13px] text-muted-foreground">
+          No pods match. <Link className="underline" href="/admin/pods">Show all pods</Link>
+        </p>
+      )}
 
       <p className="text-[12px] text-muted-foreground">
-        Click a pod for details + controls (Suspend, Resize, Rollback, Destroy). RAM on box is what the
-        pod&rsquo;s VM holds on the host; Up is time since its last boot; Idle is time since its agent last
-        worked. Update moves a pod to the pinned image even when it is current (a reinstall). Box capacity
+        Click a pod for details + controls (Suspend, Resize, Rollback, Delete). RAM is what the pod&rsquo;s VM
+        holds on the box, of its size; CPU and Disk (/home/dev) come from the pod itself and show &ldquo;&mdash;&rdquo;
+        until its pod-agent reports them (the next bundle). Idle is time since its agent last worked. Update moves a pod to the pinned image even when it is current (a reinstall). Box capacity
         lives on <a className="underline" href="/admin/boxes">Boxes</a>.
       </p>
     </DashboardPage>

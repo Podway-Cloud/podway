@@ -60,7 +60,7 @@ describe("every 'use server' action enforces an access gate", () => {
         expect(
           GATE_RE.test(body),
           `${name} in ${file} is a directly-invocable server action with NO access gate. Add ` +
-            `requireUser()/requireApprovedUser()/requireAdmin() (or an owner-scoping helper), or — if ` +
+            `requireUser()/requireAdmin() (or an owner-scoping helper), or — if ` +
             `it is genuinely safe to expose ungated — add it to ALLOWLISTED with a reason.`,
         ).toBe(true);
       });

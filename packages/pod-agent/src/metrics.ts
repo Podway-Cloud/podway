@@ -1,9 +1,10 @@
-import { readFileSync, writeFileSync, renameSync, statfsSync } from "node:fs";
+import { readFileSync, writeFileSync, renameSync, statfsSync, statSync } from "node:fs";
 import { execFile } from "node:child_process";
 import type {
   MetricSample,
   DiskBreakdownEntry,
   MetricsSnapshot,
+  PodUsageNow,
 } from "@podway/shared/metrics-types";
 import { compact, windowed } from "./rollup.js";
 
@@ -49,6 +50,9 @@ export interface SamplerDeps {
   readCgroupCpu?: () => { usageUsec: number; quotaCores: number } | null;
   /** { totalMb, usedMb } for the home volume. */
   readDisk: () => { totalMb: number; usedMb: number };
+  /** { totalMb, usedMb } for the root filesystem `/` (a separate volume from home on a pod). Optional —
+   * read on demand by `latestUsage()` (one statfs), never sampled into the ring. */
+  readRootDisk?: () => { totalMb: number; usedMb: number };
   /** Raw /proc/net/dev contents. */
   readNetDev: () => string;
   /** Raw /proc/pressure/memory contents (kernel PSI), or null when absent (older kernels, tests,
@@ -86,16 +90,39 @@ function safeRead<T>(fn?: () => T | null): T | null {
 /** Parse the aggregate `cpu ...` line of /proc/stat into busy/total jiffies. */
 export function parseCpu(procStat: string): CpuCounters {
   const line = procStat.split("\n").find((l) => l.startsWith("cpu "));
-  if (!line) return { busy: 0, total: 0 };
+  return line ? cpuLine(line) : { busy: 0, total: 0 };
+}
+
+/** Parse every per-core `cpuN ...` line of /proc/stat, in core order. Empty when there are none. */
+export function parseCpuCores(procStat: string): CpuCounters[] {
+  return procStat
+    .split("\n")
+    .filter((l) => /^cpu\d+\s/.test(l))
+    .map(cpuLine);
+}
+
+/** Per-core busy % from two parseCpuCores reads. Undefined when the core count changed (hotplug) or
+ * either read is empty — a mismatched pair would attribute one core's jiffies to another. */
+export function coreDeltas(prev: CpuCounters[], cur: CpuCounters[]): number[] | undefined {
+  if (cur.length === 0 || prev.length !== cur.length) return undefined;
+  return cur.map((c, i) => {
+    const dTotal = c.total - prev[i].total;
+    const dBusy = c.busy - prev[i].busy;
+    return dTotal > 0 ? Math.min(100, Math.max(0, Math.round((dBusy / dTotal) * 100))) : 0;
+  });
+}
+
+function cpuLine(line: string): CpuCounters {
   const n = line
     .trim()
     .split(/\s+/)
     .slice(1)
     .map((x) => Number(x) || 0);
   // user nice system idle iowait irq softirq steal guest guest_nice
-  const idle = (n[3] ?? 0) + (n[4] ?? 0); // idle + iowait
-  const total = n.reduce((a, b) => a + b, 0);
-  return { busy: total - idle, total };
+  // Steal = time the HOST gave to other VMs, not work this pod did; guest is already inside user/nice.
+  // Counting either as busy read ~25% for a ~21% pod on a loaded box (audit 2026-11-04).
+  const busy = (n[0] ?? 0) + (n[1] ?? 0) + (n[2] ?? 0) + (n[5] ?? 0) + (n[6] ?? 0);
+  return { busy, total: busy + (n[3] ?? 0) + (n[4] ?? 0) };
 }
 
 /** MemTotal/MemAvailable (kB) → used/total MB. */
@@ -128,14 +155,17 @@ export function parsePressure(pressureMem: string | null | undefined): number {
 export function parseCgroupMem(
   maxRaw: string,
   currentRaw: string,
+  statRaw = "",
 ): { usedMb: number; totalMb: number } | null {
   const max = maxRaw.trim();
   if (max === "" || max === "max") return null; // unlimited → let /proc answer
   const maxBytes = Number(max);
   const curBytes = Number(currentRaw.trim());
   if (!Number.isFinite(maxBytes) || maxBytes <= 0) return null;
+  // memory.current includes page cache; idle cache (inactive_file) is reclaimable, like MemAvailable.
+  const idleCache = Number(statRaw.match(/^inactive_file\s+(\d+)/m)?.[1] ?? 0);
   return {
-    usedMb: Math.max(0, Math.round((Number.isFinite(curBytes) ? curBytes : 0) / MB)),
+    usedMb: Math.max(0, Math.round(((Number.isFinite(curBytes) ? curBytes : 0) - idleCache) / MB)),
     totalMb: Math.round(maxBytes / MB),
   };
 }
@@ -172,6 +202,7 @@ export function parseNet(netDev: string): { rx: number; tx: number } {
 export class MetricsSampler {
   private readonly ring: MetricSample[] = [];
   private prevCpu: CpuCounters | null = null;
+  private prevCores: CpuCounters[] = [];
   /** Previous cgroup CPU usage (µs) + wall-clock, for the per-pod CPU% delta when limited. */
   private prevCgCpu: { usageUsec: number; t: number } | null = null;
   private prevNet: NetCounters | null = null;
@@ -202,7 +233,9 @@ export class MetricsSampler {
    * no previous counters, so cpu/net read 0 (a warm-up sample). */
   tick(): MetricSample {
     const t = this.deps.now();
-    const cpu = parseCpu(this.deps.readProcStat());
+    const procStat = this.deps.readProcStat();
+    const cpu = parseCpu(procStat);
+    const cores = parseCpuCores(procStat);
     const net = parseNet(this.deps.readNetDev());
     const disk = this.deps.readDisk();
     // Memory: prefer the pod's own cgroup limit when it's a real container limit — else /proc
@@ -229,7 +262,11 @@ export class MetricsSampler {
       const dBusy = cpu.busy - this.prevCpu.busy;
       cpuPct = dTotal > 0 ? Math.min(100, Math.max(0, Math.round((dBusy / dTotal) * 100))) : 0;
     }
+    // Per-core only when the pod is NOT cgroup-limited: under a cpu.max quota the cpuN lines are the
+    // HOST's cores, which would contradict the per-pod total above. First tick = warm-up, no cores.
+    const cpuCores = !cgCpu && this.prevCpu ? coreDeltas(this.prevCores, cores) : undefined;
     this.prevCpu = cpu;
+    this.prevCores = cores;
     this.prevCgCpu = cgCpu ? { usageUsec: cgCpu.usageUsec, t } : null;
 
     let netRxKbps = 0;
@@ -254,6 +291,7 @@ export class MetricsSampler {
       netTxKbps,
       agentStatus: this.deps.readAgentStatus(),
       memPressurePct: parsePressure(safeRead(this.deps.readPressureMem)),
+      ...(cpuCores ? { cpuCores } : {}),
     };
     this.ring.push(sample);
     // Fold older detail into coarser buckets so history reaches 30 days without the
@@ -346,6 +384,38 @@ export class MetricsSampler {
     return this.ring[this.ring.length - 1]?.memPressurePct ?? 0;
   }
 
+  /** Memory right now, from the same source the samples use (the pod's cgroup limit, else /proc).
+   * issues() reads this so the memory alerts and the charts agree. Null when unreadable. */
+  currentMem(): { usedMb: number; totalMb: number } | null {
+    try {
+      return safeRead(this.deps.readCgroupMem) ?? parseMem(this.deps.readMemInfo());
+    } catch {
+      return null;
+    }
+  }
+
+  /** The newest tick's CPU + disk, for /healthz (the admin pods list reads it on the sweep it already
+   * makes — no second per-pod call). Null before the first sample. Root disk is one statfs, read here. */
+  latestUsage(): PodUsageNow | null {
+    const last = this.ring[this.ring.length - 1];
+    if (!last) return null;
+    let root: { usedMb: number; totalMb: number } | null = null;
+    try {
+      root = this.deps.readRootDisk?.() ?? null;
+    } catch {
+      root = null; // never let a disk read break healthz
+    }
+    return {
+      cpuPct: last.cpuPct,
+      homeUsedMb: last.diskUsedMb,
+      homeTotalMb: last.diskTotalMb,
+      rootUsedMb: root?.usedMb ?? null,
+      rootTotalMb: root?.totalMb ?? null,
+      memUsedMb: last.memUsedMb,
+      memTotalMb: last.memTotalMb,
+    };
+  }
+
   /** The full tiered history, or just the requested window (at that window's
    * resolution) when the caller asks for one. */
   snapshot(windowMs?: number): MetricsSnapshot {
@@ -371,7 +441,32 @@ export function metricsHistoryPath(homePath: string): string {
   return `${homePath}/.podway-metrics.json`;
 }
 
+/**
+ * Disk used/total like `df`: total = used + what a normal user can still write. The root-reserved
+ * blocks (~5% on ext4) are left out, or a really-full disk read ~95% and the disk alerts fired late.
+ * `minusBytes` takes a file out of both sides (the pod's swapfile lives on /home/dev but is not data).
+ */
+export function diskMb(
+  s: { blocks: number; bfree: number; bavail: number; bsize: number },
+  minusBytes = 0,
+): { totalMb: number; usedMb: number } {
+  const used = Math.max(0, (s.blocks - s.bfree) * s.bsize - minusBytes);
+  return { totalMb: Math.round((used + s.bavail * s.bsize) / MB), usedMb: Math.round(used / MB) };
+}
+
+function fileBytes(path: string): number {
+  try {
+    return statSync(path).size;
+  } catch {
+    return 0;
+  }
+}
+
 /** Default deps reading the real pod. */
+function statfsMb(path: string, minusFile?: string): { totalMb: number; usedMb: number } {
+  return diskMb(statfsSync(path), minusFile ? fileBytes(minusFile) : 0);
+}
+
 export function realSamplerDeps(opts: {
   homePath: string;
   agentStatus: () => string | null;
@@ -389,7 +484,7 @@ export function realSamplerDeps(opts: {
       const max = tryRead("/sys/fs/cgroup/memory.max");
       const current = tryRead("/sys/fs/cgroup/memory.current");
       if (max == null || current == null) return null;
-      return parseCgroupMem(max, current);
+      return parseCgroupMem(max, current, tryRead("/sys/fs/cgroup/memory.stat") ?? "");
     },
     readCgroupCpu: () => {
       const cpuMax = tryRead("/sys/fs/cgroup/cpu.max");
@@ -400,12 +495,8 @@ export function realSamplerDeps(opts: {
       if (stat == null) return null;
       return { usageUsec: parseCpuStat(stat), quotaCores };
     },
-    readDisk: () => {
-      const s = statfsSync(opts.homePath);
-      const totalMb = Math.round((s.blocks * s.bsize) / MB);
-      const usedMb = Math.round(((s.blocks - s.bfree) * s.bsize) / MB);
-      return { totalMb, usedMb };
-    },
+    readDisk: () => statfsMb(opts.homePath, `${opts.homePath}/.swapfile`),
+    readRootDisk: () => statfsMb("/"),
     readAgentStatus: opts.agentStatus,
     readAppListening: (port) => {
       // A LISTEN socket shows local_address port (hex) with state 0A in

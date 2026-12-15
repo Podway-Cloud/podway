@@ -1,62 +1,36 @@
 ---
-title: Research the web with Relay
-description: Help Claude reach permitted websites that reject cloud datacenters, while keeping visibility and control on your computer.
+title: Web access and Relay
+description: Pods reach most websites directly. For sites that block cloud servers, Relay sends the pod's requests through your own connection.
 ---
 
-Claude can research most public websites directly from a pod. Some sites reject all cloud datacenter
-traffic, require a real browser, or show useful content only after you sign in. Podway Relay gives
-you a controlled way to help with those cases.
+Claude can read most public websites from the pod. Some sites block cloud servers, and some only
+show content after you sign in. For those, Claude tries an official API or a public archive first
+and tells you plainly when a site refuses. It does not try to get around a block.
 
-## Start with the outcome
+## Relay
 
-Ask Claude for the research you need, not a particular access method:
+**Relay** is a small program you run on your own computer. Pod requests that need it go out through
+your normal internet connection. One relay serves all your pods.
 
-> Compare these sources and prepare a brief with links. Use official APIs or public pages where
-> possible. Tell me if a source requires my relay or signed-in access.
+To set it up, open **Settings** in the dashboard, find **Relay**, choose **Generate command**, and run
+that command on your computer. It needs Node.js, a free tool from [nodejs.org](https://nodejs.org). Leave it running while Claude needs it.
 
-Claude first uses supported public routes and reports honestly when a site refuses access. It does
-not disguise bulk scraping or keep retrying a site that has said no.
+With Relay, Claude can:
 
-## When Relay helps
+- read pages that block cloud servers;
+- load pages that need a real browser;
+- use a site you are signed in to, but only sites you sign in to through Relay.
 
-Relay is an optional program that runs on a computer you control. It lets selected pod traffic leave
-through your normal internet connection instead of the pod's datacenter connection.
+## What you control
 
-This can help Claude:
+Relay has a dashboard on your computer. From there you can see which pods reached which sites,
+pause one pod, block a site, take back signed-in access to a site, or stop Relay.
 
-- read a permitted public page that blocks datacenter addresses;
-- use a real browser for a page that depends on JavaScript;
-- read a site through your signed-in session after you explicitly enable that site;
-- run a permitted project tool whose requests need your network identity.
+The pod cannot reach your files, your home network or devices on it. Sites open signed out unless
+you signed in to them through Relay, and the pod gets page content, never your cookies or passwords.
+If your computer is off, requests that need Relay fail instead of quietly going out from the cloud.
 
-Open **Settings → Relay** in Podway to generate the setup command. Run that command on your own
-computer and leave Relay running while Claude needs it. One relay can serve all of your pods.
-
-## What you can see and control
-
-The local Relay dashboard lets you:
-
-- see which of your pods used it and which sites they reached;
-- pause one pod without stopping the others;
-- block a site;
-- allow or revoke signed-in use for a specific site;
-- stop Relay immediately.
-
-Detailed activity stays on your computer. Podway stores only coarse domain-level success or failure
-information needed to improve future access decisions.
-
-## What Relay does not expose
-
-Your home files and private network are not available to the pod. Requests to local devices, private
-IP addresses, or LAN names are refused. Sites are opened signed out by default; your browser session
-is used only for domains you explicitly sign in to through Relay.
-
-Traffic that is configured to require Relay fails when your computer is offline instead of silently
-falling back to the datacenter. Your computer must therefore be awake and Relay connected while that
-work runs.
-
-<Callout type="warning" title="Your network, your responsibility">
-  Relay is not an anonymous proxy or a scraping bypass. Traffic looks like it came from your
-  connection. Use it only for access you are allowed to make, and respect site terms, rate limits,
-  and access controls.
+<Callout type="warning" title="Your connection, your responsibility">
+  Traffic through Relay comes from your internet address. Use it only for access you are allowed,
+  and respect each site's terms and rate limits. Relay is not available on self-hosted Podway.
 </Callout>

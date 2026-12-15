@@ -1,0 +1,115 @@
+WEBVTT
+
+00:00.300 --> 00:03.961
+This is a step-by-step guide on how to get a free pod on Podway.
+
+00:04.500 --> 00:09.036
+Step one: go to podway.io, and click Create my free pod.
+
+00:11.600 --> 00:16.693
+Step two: bring your own project, or pick an open-source, self-hosted app.
+
+00:17.200 --> 00:18.926
+Here we pick Uptime Kuma.
+
+00:21.000 --> 00:24.606
+Uptime Kuma checks that your site is online, every minute.
+
+00:25.200 --> 00:28.528
+Enter a name for your app, and press Sign in and create.
+
+00:32.600 --> 00:37.518
+Step three: sign in with GitHub or Google, to create your new Podway account.
+
+00:39.200 --> 00:42.854
+Step four: add a card, to verify that you're a real person.
+
+00:45.300 --> 00:48.501
+The first Small pod is free, and your card will not be charged.
+
+00:50.300 --> 00:53.918
+The card is stored by Stripe, so Podway never sees the number.
+
+00:58.800 --> 01:02.256
+Then save the card, and the build starts on its own.
+
+01:04.200 --> 01:07.191
+Step five: Podway builds your pod.
+
+01:07.400 --> 01:08.606
+This is real time.
+
+01:08.606 --> 01:09.880
+Nothing is sped up.
+
+01:11.000 --> 01:14.107
+It makes a machine with its own disk, and boots it.
+
+01:15.200 --> 01:19.143
+Then it starts your app, and Claude, the pod's AI admin.
+
+01:20.600 --> 01:22.385
+The first start is the slowest.
+
+01:22.385 --> 01:23.940
+It can take up to a minute.
+
+01:26.600 --> 01:28.628
+You can stay on this page and watch.
+
+01:31.200 --> 01:32.890
+And here is your pod page.
+
+01:34.300 --> 01:34.968
+Step six.
+
+01:34.968 --> 01:36.304
+Your app is ready.
+
+01:36.304 --> 01:38.011
+Click Open Uptime Kuma.
+
+01:40.300 --> 01:42.162
+This is your own Uptime Kuma.
+
+01:42.162 --> 01:45.693
+Sign in as admin, with the password from your pod page.
+
+01:47.800 --> 01:50.826
+Step seven is optional: connect your own Claude.
+
+01:51.200 --> 01:53.092
+Click Sign in with Claude.
+
+01:53.092 --> 01:55.202
+It uses your Pro or Max plan.
+
+01:56.400 --> 02:00.727
+Copy the code Claude shows you, paste it here, and click Connect.
+
+02:04.600 --> 02:05.307
+That's it.
+
+02:05.307 --> 02:06.720
+Claude is connected.
+
+02:07.400 --> 02:10.398
+Now a new session opens in your Claude app.
+
+02:10.398 --> 02:13.953
+Tell your pod admin what you want, in simple words.
+
+02:13.953 --> 02:16.393
+Like: warn me if my site goes down.
+
+02:17.000 --> 02:18.783
+And it also works on your phone.
+
+02:19.600 --> 02:24.286
+Open your monitor, see how the pod is doing, or ask Claude for a change, wherever you are.
+
+02:27.400 --> 02:31.156
+During early access, one Small pod is free.
+
+02:31.156 --> 02:33.340
+Start yours at podway.io.

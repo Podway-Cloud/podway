@@ -65,6 +65,29 @@ HOME_REGISTER = os.path.expanduser("~/.podway/register.md")
 # fragile spots), not a task queue. Neither is the agent's backlog.
 REPO_REGISTERS = ("WORKLOG.md",)
 
+# A stop that PROMISES later work ("I report back when…", "next time I'm active…", "let me know and
+# I'll…", "Want me to…?") while nothing runs to wake the agent — the banned closing lines of the
+# relentless rules. It is checked with or WITHOUT a register: GTM pod, 2026-10-24, had no register, so
+# "nothing actionable" allowed every stop and this hook never blocked once there. Only the TAIL of the
+# message is read — a promise in the middle of a report is not its ending.
+PROMISE = re.compile(
+    r"\bI(?:'ll| will)? report back\b"
+    r"|\bI(?:'ll| will) (?:check|come|get) back\b"
+    r"|\bnext time I(?:'m| am)\b"
+    r"|\blet me know (?:and|if) I(?:'ll| will)\b"
+    r"|\bwhen you(?:'re| are) back\b"
+    r"|\bI(?:'ll| will) (?:check|look|follow up|send|draft|do (?:it|that|this))\b[^.!?]{0,60}\b(?:when|once|later|after)\b"
+    r"|(?:^|[.!?\n]\s*)(?:Want me to|Shall I|Should I|Do you want me to)\b[^?]*\?\s*$",
+    re.IGNORECASE,
+)
+
+
+def _promises_later(message: str) -> str | None:
+    tail = (message or "").strip()[-400:]
+    m = PROMISE.search(tail)
+    return m.group(0).strip() if m else None
+
+
 # After this many refusals with no intervening user turn, yield. A wall that cannot be escaped is
 # worse than no wall: the user may have stepped away, and a pod cannot argue its way out of a loop.
 MAX_CONSECUTIVE_BLOCKS = 3
@@ -285,8 +308,116 @@ def _background_task_live(transcript: str) -> bool:
         return False
 
 
+# >>> podway:inbox-nudge (the gateway probes for this marker: a busy Claude is left to this hook)
+# Wakes used to be typed into the agent's box, which fails while a turn runs. Here, at the END of every
+# Claude turn, open pod messages / chat posts for Claude that were never announced are surfaced ONCE:
+# their ids go into the same "announced" records the gateway uses, so neither side announces them again.
+PODWAY_DIR = os.path.expanduser("~/.podway")
+CHAT_DIR = os.path.join(PODWAY_DIR, "chat")
+RECENT_SEC = 7 * 86400          # pod messages older than a week are not news
+CHAT_RECENT_SEC = 6 * 3600      # a chat post is news for a few hours
+
+
+def _lines(path: str) -> list[str]:
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read().split()
+    except OSError:
+        return []
+
+
+def _jsonl(path: str) -> list[dict]:
+    out = []
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    out.append(json.loads(line))
+                except ValueError:
+                    pass
+    except OSError:
+        pass
+    return out
+
+
+def _age(at: str) -> float:
+    try:
+        from datetime import datetime
+        return time.time() - datetime.fromisoformat(at.replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return float("inf")
+
+
+def _main_agent() -> str:
+    for path in (SPEC_LIVE, SPEC):
+        try:
+            agents = json.load(open(path)).get("agents") or []
+            if agents:
+                return str(agents[0])
+        except Exception:
+            continue
+    return "claude-code"
+
+
+def _inbox_nudge() -> str | None:
+    parts = []
+    if _main_agent() == "claude-code":        # pod messages go to the MAIN agent only
+        done = set(_lines(os.path.join(PODWAY_DIR, "msg-done")))
+        woken_path = os.path.join(PODWAY_DIR, "msg-woken")
+        woken = set(_lines(woken_path))
+        new = [m["id"] for m in _jsonl(os.path.join(PODWAY_DIR, "msg-inbox.jsonl"))
+               if m.get("id") and m["id"] not in done and m["id"] not in woken and _age(m.get("at", "")) < RECENT_SEC]
+        if new:
+            with open(woken_path, "a") as f:
+                f.write("".join(i + "\n" for i in new))
+            parts.append(f"{len(new)} new message{'s' if len(new) != 1 else ''} from your pods: podway msg inbox")
+    chat_woken_path = os.path.join(CHAT_DIR, ".woken")
+    chat_woken = set(_lines(chat_woken_path))
+    chans = {}
+    try:
+        names = [n for n in os.listdir(CHAT_DIR) if n.endswith(".jsonl") and not n.startswith(("pod-", "fleet"))]
+    except OSError:
+        names = []
+    for name in names:
+        for p in _jsonl(os.path.join(CHAT_DIR, name)):
+            key = f"claude-code:{p.get('id')}"
+            if "claude-code" in (p.get("for") or []) and key not in chat_woken and _age(p.get("at", "")) < CHAT_RECENT_SEC:
+                chans.setdefault(name[:-6], []).append(key)
+    if chans:
+        keys = [k for ks in chans.values() for k in ks]
+        with open(chat_woken_path, "a") as f:
+            f.write("".join(k + "\n" for k in keys))
+        first = sorted(chans)[0]
+        parts.append(f"chat: {len(keys)} post{'s' if len(keys) != 1 else ''} for you in #{first}: podway chat read #{first}")
+    if not parts:
+        return None
+    return "[podway] " + "; ".join(parts) + ". Handle them quietly (see your runtime rules), then you may stop."
+# <<< podway:inbox-nudge
+
+
 def _block(reason: str) -> None:
     print(json.dumps({"decision": "block", "reason": reason}))
+
+
+def _headless_claude() -> bool:
+    """True when this hook runs under a headless `claude -p` / `--print` run (a scheduled --prompt-file job,
+    a script): the inbox nudge and the inbox watch belong to the pod's INTERACTIVE agent only. A headless run
+    that announced them would steal them from it, and the asyncRewake watch kept `claude -p` alive ~1 h
+    (test:2, 2026-11-12). Walks the parent chain to the nearest claude process and reads its argv."""
+    pid = os.getppid()
+    for _ in range(12):
+        try:
+            argv = open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0")
+            stat = open(f"/proc/{pid}/stat").read()
+        except OSError:
+            return False
+        args = [a.decode(errors="ignore") for a in argv if a]
+        if any(os.path.basename(a) == "claude" or a.endswith("claude-code/cli.js") for a in args[:2]):
+            return "-p" in args or "--print" in args
+        pid = int(stat.rsplit(")", 1)[1].split()[1])  # ppid
+        if pid <= 1:
+            return False
+    return False
 
 
 def main() -> int:
@@ -298,6 +429,16 @@ def main() -> int:
 
     # The runtime's own infinite-loop protection has engaged. Blocking again deadlocks the session.
     if data.get("stop_hook_active") is True:
+        return ALLOW
+
+    # Open pod messages / chat posts for Claude that nobody announced yet: surface them once, on every pod
+    # (not gated on the relentless switch). The ids are recorded, so the next stop is free.
+    try:
+        nudge = None if _headless_claude() else _inbox_nudge()
+    except Exception:
+        nudge = None
+    if nudge:
+        _block(nudge)
         return ALLOW
 
     if not _hold_enabled():
@@ -319,9 +460,12 @@ def main() -> int:
     if "AskUserQuestion" in turn:
         return ALLOW
 
+    # --- not legal, register or not: the message promises later work but nothing will wake the agent.
+    promise = _promises_later(data.get("last_assistant_message") or "")
+
     # --- legal ending 3: nothing actionable left. Deliberately reachable, never assumed.
     items = _actionable()
-    if not items:
+    if not items and not promise:
         return ALLOW
 
     # --- the escape. Count refusals since the user last spoke.
@@ -349,6 +493,16 @@ def main() -> int:
         return ALLOW
 
     _save_state({"user_turns": turns_now, "streak": streak + 1})
+
+    if promise:
+        _block(
+            f"Your message promises later work (\"{promise}\") but nothing is running that will wake "
+            "you, so that later never comes and the work stops here.\n\n"
+            "Do one of these NOW — (a) do that work now; (b) start it as a background task, which "
+            "re-invokes you when it finishes; or (c) if it truly waits on the owner, put it in their "
+            "asks list and continue with the next thing that does not, or ask with AskUserQuestion."
+        )
+        return ALLOW
 
     top = items[0]
     more = f" ({len(items) - 1} more open)" if len(items) > 1 else ""

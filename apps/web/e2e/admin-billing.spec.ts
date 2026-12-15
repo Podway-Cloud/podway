@@ -37,8 +37,8 @@ test.describe("admin billing", () => {
   test("a non-admin cannot reach the billing page", async ({ page }) => {
     await login(page, "approved");
     await page.goto("/admin/billing");
-    // requireAdmin redirects a non-admin to /dashboard.
-    await expect(page).toHaveURL(/\/dashboard(\/|$|\?)/);
+    // requireAdmin sends a non-admin to the "not an admin" page.
+    await expect(page).toHaveURL(/\/not-admin$/);
     await expect(page.getByRole("heading", { name: "Billing", exact: true })).toHaveCount(0);
   });
 });

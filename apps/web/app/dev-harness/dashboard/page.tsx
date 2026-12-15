@@ -3,7 +3,6 @@ import { Plus } from "lucide-react";
 import DashboardShell, { type NavItem } from "@/components/dashboard-shell";
 import DashboardPage from "@/components/dashboard-page";
 import PodCardList from "@/components/pod-card-list";
-import SlotMeter from "@/components/slot-meter";
 import { Button } from "@/components/ui/button";
 import type { PodCardProps } from "@/components/pod-card";
 import type { PodCardLive } from "@/lib/pod-visual-state";
@@ -73,6 +72,14 @@ const CARDS: PodCardProps[] = [
     podAgents: ["claude-code", "codex"], codexDevices: [],
     live: base("idle"),
   },
+  {
+    // Idle Claude that still runs a server it started (design A, owner 2026-11-11).
+    slug: "crm-sync", name: "crm sync", environmentTitle: "Ops automation",
+    status: "running", agoLabel: "3h ago", previewPublic: false, previewUrl: null,
+    authedAt: new Date(T - 10_800_000).toISOString(), sessionUrl: "https://claude.ai/code/session_d6",
+    podAgents: ["claude-code"], codexDevices: [],
+    live: base("idle", { agents: [claude], codexStatus: null, agentBackgroundTasks: 1 }),
+  },
 ];
 
 export default function DashboardHeroHarness() {
@@ -91,7 +98,6 @@ export default function DashboardHeroHarness() {
           </Button>
         }
       >
-        <SlotMeter used={5} cap={8} unlimited={false} />
         <section>
           <PodCardList cards={CARDS} bulkUpdate />
         </section>

@@ -1,7 +1,8 @@
-import { jobsOverdueMs } from "./scheduler.js";
+import { jobAlertHeldMs, jobHeld, jobsOverdueMs, runningJobHolds } from "./scheduler.js";
+import { activeUpdateHolds } from "./update-holds.js";
 import http from "node:http";
-import { existsSync, copyFileSync, chmodSync, chownSync, appendFileSync, statSync, readFileSync, writeFileSync, rmSync, mkdirSync, readdirSync } from "node:fs";
-import { randomUUID } from "node:crypto";
+import { existsSync, copyFileSync, chmodSync, chownSync, appendFileSync, statSync, readFileSync, writeFileSync, rmSync, readdirSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
 import { dirname as pathDirname } from "node:path";
 import { execFile, execFileSync } from "node:child_process";
 import { OomWatcher } from "./oom-watcher.js";
@@ -11,7 +12,7 @@ import { RelayProxy } from "./relay-proxy.js";
 import { hostname } from "node:os";
 import { WebSocketServer, WebSocket } from "ws";
 import { handleControlMessage, takeOutcomes, type ControlDeps } from "./control-link.js";
-import { classifyAgentAuth, parseClientMessage, RELAY_LIMITS, type AgentAuthState, type AgentMessage, type WindowInfo } from "@podway/shared";
+import { classifyAgentAuth, parseCodexCallback, parseClientMessage, RELAY_LIMITS, type AgentAuthState, type AgentMessage, type WindowInfo } from "@podway/shared";
 import { createLogger, type Logger } from "@podway/shared/log";
 import { PtySession, type PtySessionOptions } from "./session.js";
 import {
@@ -21,21 +22,26 @@ import {
   capturePane,
   paneHash,
   credentialState,
+  credentialPlan,
   reconnectLanded,
   sessionStateFromDisk,
   codexActivityFromDisk,
   lastAgentActivityMs,
+  firstOwnerTurnReader,
   setupProgressFromDisk,
   listWindows,
   selectWindow,
   newWindow,
+  scrollPane,
   spawnAgentWindow,
   newestClaudeTranscript,
   repairEmptyJsonFile,
+  isCompleteAuthUrl,
 } from "./signals.js";
 import { runGreeter, driveLoginMenu, startResumeWatch, type GreeterOptions } from "./greeter.js";
 import {
   classifyGate,
+  rcDisabledByOrg,
   authFailureInPane,
   agentGone,
   paneAcceptsInput,
@@ -44,12 +50,16 @@ import {
   type GateKind,
 } from "@podway/shared/pane";
 import { recoverContextOverflow, type RecoveryState } from "./context-recovery.js";
+import { freshUnstick, readScreen, reportedWaitingFor, stepUnstick, STALL_MS, type UnstickState } from "./agent-unstick.js";
 import type { RcState } from "@podway/shared/protocol";
 import { classifyRcState, isOrphanedRcYield, shouldAttemptRcRestore } from "./rc-state.js";
 import { parseLoginPane, nextLoginAttempt, type LoginAttempt } from "./login-capture.js";
+import { forwardCodexCallback } from "./codex-callback.js";
+import { RemoteSignin, bridgeWsToTcp, systemRemoteSigninDeps } from "./remote-signin.js";
+import { healOwnership, mkdirOwned } from "./owned-fs.js";
 import { buildReport, ReportLimiter, REPORTS_OUTBOX, secretValuesFrom, type ReportInput } from "./bug-report.js";
 import { bridgeDeadSinceMs, rcBridgeDead } from "./rc-heartbeat.js";
-import { credentialsPathForAgent, sanitizeSessionName, podNameFromSpec, loginCommandFor, RESERVED_ANTHROPIC_KEY, RESERVED_CLAUDE_OAUTH_TOKEN } from "./boot.js";
+import { type CodexLogin, KICKOFF_PATH, KICKOFF_TRIGGER, RESUME_TRIGGER, credentialsPathForAgent, CODEX_STANDALONE, codexStandaloneSeedable, codexStandaloneSeedCommand, sanitizeSessionName, podNameFromSpec, loginCommandFor, RESERVED_ANTHROPIC_KEY, RESERVED_CLAUDE_OAUTH_TOKEN } from "./boot.js";
 import { shouldRepair, pruneHistory, isCapped, recoveryDue, oauthRetryAllowed, type RepairAttempt } from "./repair-policy.js";
 import {
   collectDescendants,
@@ -59,34 +69,34 @@ import {
   isSupervisionPaused,
   nextCacheDir,
   parseListeningPids,
+  isPodUserPid,
   pausePath,
   pidfileState,
   respawnStartupProcess,
   shouldCleanNextCache,
+  finishedCleanly,
+  tailLines,
+  restartForSecrets,
   SUPERVISE_PAUSE_DIR,
+  FailingEpisodes,
+  reportsStartupFailure,
   type StartupProcess,
 } from "./startup-supervisor.js";
 import { computeIssues } from "./health-checks.js";
-import { parseMem } from "./metrics.js";
+import { postSwitchStep, startedOnNewRelease, type PostSwitch } from "./post-switch.js";
+import { scrub } from "./bug-report.js";
 import { MetricsSampler, realSamplerDeps } from "./metrics.js";
 import { PreviewShotter } from "./preview-shot.js";
-import { setGithubToken, githubStatus, clearGithubToken, listRepos, cloneRepo, ghDeviceStart, ghDevicePoll } from "./gh-auth.js";
-import { readRequests, addRequest, removeRequest, setKeysIn } from "./secret-requests.js";
+import { setGithubToken, githubStatus, clearGithubToken, listRepos, cloneRepo, onRepoCloned, ghDeviceStart, ghDevicePoll } from "./gh-auth.js";
+import { readRequests, addRequest, removeRequest, setKeysIn, openRequests } from "./secret-requests.js";
 
 /** The remote-control hand-off URL Claude Code prints when `/remote-control` is active. */
 const SESSION_URL_RE = /https:\/\/claude\.ai\/code\/session_[A-Za-z0-9]+/;
 /** Claude's OAuth sign-in URL (same shape the gateway matches on the links frame). */
 const AUTH_URL_RE = /https:\/\/(claude\.(com|ai)|[a-z.]*anthropic\.com)\/[^\s]*(oauth|login)/i;
-/** A captured OAuth URL is only usable once the WHOLE thing has painted. The claude TUI hard-wraps
- * the sign-in URL across ~6 pane lines, so a health tick that samples MID-RENDER can grab a partial —
- * and the partial is CACHED STICKILY, so a truncated URL sticks forever. `redirect_uri` alone is not
- * enough: it appears EARLY (line 2), so a 5-of-6-line capture ending at `…code_challenge_method=S256`
- * still has it but is missing the trailing `&state=…`, which OAuth requires — Claude then rejects it
- * as "Missing state parameter" (velsa hit this on afisha, 2026-08-22). `state` is the LAST param, so
- * requiring BOTH redirect_uri AND state proves the URL painted end-to-end before we cache it. We keep
- * re-capturing each tick until then. Non-oauth `/login` URLs pass through unchanged. */
-const isCompleteAuthUrl = (u: string): boolean =>
-  !/oauth/i.test(u) || (/[?&]redirect_uri=/.test(u) && /[?&]state=/.test(u));
+/** The ChatGPT sign-in link `codex login` prints (browser flow) — complete only with its PKCE challenge + state. */
+const CODEX_AUTHORIZE_RE = /^https:\/\/auth\.openai\.com\/oauth\/authorize\?(?=.*code_challenge=)(?=.*state=)/;
+
 /** Strip ANSI so a device code isn't split by colour escapes. */
 const stripAnsiText = (s: string): string => s.replace(/\u001b\[[0-9;?]*[A-Za-z]/g, "");
 
@@ -114,9 +124,6 @@ function readCgroupOomCounts(root = "/sys/fs/cgroup"): Record<string, number> {
   return out;
 }
 
-/** The Codex STANDALONE build's binary — the daemon (`remote-control start`) hard-fails
- * without it (the npm codex can't daemonize). init.sh seeds it here from the image. */
-const CODEX_STANDALONE = "/home/dev/.codex/packages/standalone/current/codex";
 /** The Codex RC daemon refuses to start on an empty one (GTM disk-full, 2026-09-25). */
 const CODEX_DAEMON_SETTINGS = "/home/dev/.codex/app-server-daemon/settings.json";
 /** Owner turned Codex remote control OFF (cockpit toggle). Lives on the home
@@ -131,6 +138,9 @@ const CODEX_RC_OFF = "/home/dev/.podway/codex-rc-off";
  * Cleared when control is handed back. */
 const CLAUDE_RC_OFF = "/home/dev/.podway/claude-rc-off";
 const PODWAY_STARTUP_JSON = "/home/dev/.podway/startup.json";
+// The agent's open secret requests. On the PERSISTENT home volume: under /etc/podway an update-recreate
+// wiped them, so an ask made before an update silently vanished from the Secrets tab (2026-11-23).
+const SECRET_REQUESTS_PATH = process.env.PODWAY_SECRET_REQUESTS ?? "/home/dev/.podway/secret-requests.json";
 /** The two CLIs a pod can host. A tmux window NAMED after one hosts that agent
  * (spawnAgentWindow names added-agent windows this way — the pod-side registry). */
 const AGENT_IDS = ["claude-code", "codex"] as const;
@@ -145,6 +155,7 @@ function gateLabel(gate: GateKind): string {
     case "proceed": return "a confirmation only you can answer";
     case "login-continue": return "the post-login continue prompt";
     case "oauth-retry": return "a rejected sign-in code — reconnect to try again";
+    case "rc-menu": return "the Remote Control menu";
   }
 }
 
@@ -161,6 +172,10 @@ const CONTEXT_RESET_NOTICE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
 
 
 export interface AgentServerOptions extends PtySessionOptions {
+  /** The current release's VERSION file (podway-bundle-apply). Read ONCE at start: tests override it. */
+  bundleVersionPath?: string;
+  /** Where the last release this pod-agent started on is recorded (the after-update check). */
+  releaseMarkerPath?: string;
   /** Bind host — pod-internal by default (control plane is the security boundary). */
   host?: string;
   port?: number;
@@ -193,11 +208,15 @@ export interface AgentServerOptions extends PtySessionOptions {
   /** Builds the boot command for an agent being ADDED to a live pod (slice 3).
    * main.ts owns the pod-spec (permission mode etc.), so it supplies this rather
    * than the server guessing. Absent → /agent/add is unavailable. */
-  agentCommandFor?: (agent: string) => string;
+  agentCommandFor?: (agent: string, codexLogin?: CodexLogin) => string;
   /** Greeter (claude only): once an AUTHED session is up, enable remote control
    * + seed the kickoff trigger, with verification (see greeter.ts). Runs at
    * boot when already authed, or right after the login→kickoff respawn. */
   greeter?: Pick<GreeterOptions, "rcTitle" | "agentAuth" | "kickoffTrigger" | "resumeTrigger" | "greetedMarkerPath">;
+  /** The pod's agent login mode, read live from the pod-spec. The greeter carries it too, but a pod
+   * whose MAIN agent is Codex has no greeter — without this an ADDED Claude on a setup-token read as
+   * RC-capable and sat at rcState "unknown" forever (test:2, 2026-11-04). */
+  agentAuth?: () => GreeterOptions["agentAuth"];
   /** The app port the preview proxies to (Stats app-health probe). Default 3000. */
   appPort?: number | null;
 }
@@ -351,6 +370,8 @@ export class AgentServer {
    * NOT "an app is paired": pairing lives server-side and nothing local reveals it
    * (see codex-pair-panel.tsx). */
   private codexRcActive = false;
+  /** The app bundle this process started from (see the constructor); null on an image without releases. */
+  private readonly startedBundleId: string | null;
   /** agent id → its captured sign-in value (Claude: OAuth URL, Codex: device code).
    * Sticky: the value scrolls out of the pane seconds after it prints. */
   // agent id → its current login attempt (value + issuedAt/expiresAt + running). Survives scroll-away,
@@ -395,6 +416,8 @@ export class AgentServer {
   /** How long a requested reconnect keeps surfacing its link. Long enough for a human to finish an
    * OAuth round-trip in a browser, short enough that an abandoned attempt goes quiet by itself. */
   private static readonly RECONNECT_WINDOW_MS = 15 * 60 * 1000;
+  /** A reconnect's signin window may take a moment to appear; only after this is "no window" proof it ended. */
+  private static readonly SIGNIN_WINDOW_GRACE_MS = 10_000;
   /** agent id → its OWN remote-control session URL (sticky). An added Claude's RC
    * link prints in ITS window; the pod-level capture only ever watched the
    * primary's, so the added agent looked permanently unconnected. */
@@ -444,6 +467,20 @@ export class AgentServer {
   /** Targets that burned their attempts; reported so the cockpit can say so
    * instead of showing a state that looks transient forever. */
   private readonly cappedTargets = new Set<string>();
+  /** When each startup job's failing episode began — `since` on its issue (the agent-notice key). */
+  private readonly failingEpisodes = new FailingEpisodes();
+  // doctor-gaps (2026-11-05): what doctor saw and /healthz did not. Probed every ~30 s in healthProbes().
+  /** Agents whose window is a bare shell (PODWAY-AGENT-EXITED). */
+  private exitedAgents = new Set<string>();
+  private probeTick = 0;
+  /** Last exit of each respawned startup process, keyed `startup:<slug>`. */
+  private readonly lastExit = new Map<string, number | null>();
+  /** Startup targets that exited 0 (finished): not restarted until `podway startup restart` runs them again. */
+  private readonly finishedTargets = new Set<string>();
+  /** secrets.env fingerprint (sha256, never the values) — a change restarts the dev server. */
+  private secretsPrint: string | null | undefined = undefined;
+  /** The after-update check (post-switch.ts). */
+  private postSwitch: PostSwitch = { stage: "idle" };
   /** Added agents whose window we've already respawned after their login (once each).
    * Mirrors the PRIMARY agent's maybeRespawnAuthed: the `claude /login` process must
    * be killed and the CLI restarted, or the pane sits forever on "Login successful.
@@ -453,17 +490,30 @@ export class AgentServer {
   private readonly reportLimiter = new ReportLimiter(5, 3_600_000);
   private readonly autoReported = new Map<string, number>();
   private codexRcFailStreak = 0;
+  private codexNoStandaloneLogged = false;
+  private codexSeeding = false;
+  private codexSeedFailed = false;
   private readonly log: Logger;
+  /** "Sign in through your pod" (remote-signin.ts): an on-demand Chrome the owner drives over RFB. */
+  private readonly remoteSignin: RemoteSignin;
   /** tmux queries must run as the uid that owns the session's tmux server. */
   private readonly tmuxUid?: number;
   private readonly tmuxGid?: number;
   private readonly authedRespawn?: { credsPath: string; command: string };
   private readonly credential?: { agent: string; path: string };
-  private readonly agentCommandFor?: (agent: string) => string;
+  private readonly agentCommandFor?: (agent: string, codexLogin?: CodexLogin) => string;
   private readonly declaredAgents: string[];
   private readonly exitForRestart: () => void;
+  /** The pending watchdog exit — close() cancels it, or it outlives the server (a test run's process.exit). */
+  private exitTimer?: NodeJS.Timeout;
   private readonly displayName?: string;
   private readonly greeter?: Pick<GreeterOptions, "rcTitle" | "agentAuth" | "kickoffTrigger" | "resumeTrigger" | "greetedMarkerPath">;
+  private readonly agentAuthOf?: () => GreeterOptions["agentAuth"];
+  /** When each agent's rcState last changed (epoch ms) — doctor flags an "unknown" that never resolves. */
+  private readonly rcSince = new Map<string, { state: string; at: number }>();
+  private agentAuthMode(): GreeterOptions["agentAuth"] {
+    return this.greeter?.agentAuth ?? this.agentAuthOf?.();
+  }
   private bootedUnauthed = false;
   /** Set when credentials are seen ABSENT or EXPIRED while running, so the next renewal
    * respawns the window (and therefore `--continue`s) even though boot was authenticated. */
@@ -476,6 +526,16 @@ export class AgentServer {
   private stopResumeWatch?: () => void;
   private readonly metrics: MetricsSampler;
   private readonly previewShotter: PreviewShotter;
+  /** Activation funnel: when the owner first typed to the agent. Podway's own turns (kickoff, resume) don't count. */
+  private readonly firstOwnerTurn = firstOwnerTurnReader(() => {
+    let kickoff = "";
+    try {
+      kickoff = readFileSync(KICKOFF_PATH, "utf8");
+    } catch {
+      /* no kickoff on this pod */
+    }
+    return [KICKOFF_TRIGGER, RESUME_TRIGGER, kickoff];
+  });
   /** Slugs with a startup stop/start/restart in flight — a second command for the same slug is refused
    * rather than allowed to spawn a competing process (overlapping restarts spawned ~6 procs all
    * crash-looping on the port; afisha-crawler, 2026-08-26). */
@@ -530,6 +590,23 @@ export class AgentServer {
 
   constructor(options: AgentServerOptions & { logger?: Logger }) {
     this.log = options.logger ?? createLogger("pod-agent");
+    // The bundle THIS process started from, fixed for its lifetime. Reading `current/VERSION` per request
+    // let the OLD pod-agent report the NEW bundle in the seconds between a switch and its restart (seen on
+    // test:2, 2026-11-03) — so a restart that silently failed would have passed applyBundle's check.
+    this.startedBundleId = currentBundleId(options.bundleVersionPath);
+    {
+      let release = this.startedBundleId;
+      if (!release) {
+        try {
+          release = readFileSync("/etc/podway/image-version", "utf8").trim() || null;
+        } catch {
+          /* unknown image */
+        }
+      }
+      if (startedOnNewRelease(release, options.releaseMarkerPath ?? "/home/dev/.podway/last-release")) {
+        this.postSwitch = { stage: "waiting", since: Date.now() };
+      }
+    }
     this.tmuxUid = options.uid;
     this.tmuxGid = options.gid;
     this.authedRespawn = options.authedRespawn;
@@ -538,6 +615,7 @@ export class AgentServer {
     this.declaredAgents = options.declaredAgents ?? [];
     this.displayName = options.displayName;
     this.greeter = options.greeter;
+    this.agentAuthOf = options.agentAuth;
     this.exitForRestart = options.exitForRestart ?? (() => process.exit(1));
     // "Booted unauthed" = the CLI came up with no credentials, so login is still pending.
     // Track it even when there's NO kickoff to respawn into (an OSS/bare pod) so RC still
@@ -551,6 +629,15 @@ export class AgentServer {
       tickMs: options.tickMs ?? 3000,
     };
     this.session = new PtySession(options);
+    this.remoteSignin = new RemoteSignin(
+      systemRemoteSigninDeps({
+        uid: options.uid,
+        gid: options.gid,
+        env: options.env,
+        credPath: this.credPathFor("claude-code"),
+        log: (event, detail) => this.log.info(event, detail ?? {}),
+      }),
+    );
 
     // Resource sampler for the Stats tab (docs/plans/stats-redesign-plan.md).
     this.metrics = new MetricsSampler(
@@ -602,32 +689,43 @@ export class AgentServer {
         res.end(
           JSON.stringify({
             ready: ok,
+            // The app bundle this pod-agent STARTED from (fast-ship-loop D4), fixed at process start.
+            // null on an image without bundles. applyBundle waits for this to change after a restart.
+            bundleId: this.startedBundleId,
             sessionName: this.session.sessionName,
             idleMs: this.session.idleMs(),
             // The HONEST "last active" signal: ms since the agent's newest transcript entry (message,
             // tool call, or tool result), the same source the Claude app shows. Unlike idleMs (which
             // is terminal-OUTPUT time and ticks on spinners), this reflects real turns/tool work.
             lastActivityMs: lastAgentActivityMs(),
+            // Activation funnel: ms since the owner's FIRST own turn to the agent (null = none yet).
+            firstOwnerTurnMs: ((t) => (t === null ? null : Math.max(0, Date.now() - t)))(this.firstOwnerTurn()),
             sessionUrl: this.lastSessionUrl ?? null,
             agentStatus: sess.status ?? null,
+            // An IDLE Claude's running background tasks (status refined from "shell"); 0 otherwise.
+            agentBackgroundTasks: sess.bgTasks ?? 0,
             // Codex has no live state file; this is derived from how recently it wrote to
             // its rollout log — `busy` (working) vs `idle` (quiet) vs null (no session yet).
             codexStatus: codexActivityFromDisk(),
             // The CLI's own "what am I blocked on" detail (e.g. "dialog open") —
             // lets the dashboard tell "needs an answer" apart from plain waiting.
-            agentWaitingFor: sess.waitingFor ?? null,
+            agentWaitingFor: reportedWaitingFor(sess.waitingFor, this.unstick.get(this.credential?.agent ?? "")?.screen),
             // Memory-pressure (kernel PSI "some" avg10, %): sustained high = the pod is thrashing
             // into swap (working set > RAM). Drives the dashboard "under memory pressure — size up"
             // badge. Cheap read of the sampler's latest tick.
             memPressurePct: this.metrics.latestPressurePct(),
+            // CPU % + disk used/total for /home/dev and / from the sampler's newest tick — the admin pods
+            // list reads them on the health sweep it already makes. null before the first sample.
+            usage: this.metrics.latestUsage(),
             // How many secrets the pod has ASKED the owner for and not yet received. Reported here,
             // on a read the control plane already makes once per pod per poll, so the dashboard can
             // mark a pod that is blocked waiting on the owner WITHOUT a second per-pod call. The
             // detail (which keys, why) stays behind /secret-requests — a count is all a marker needs.
             secretRequests: (() => {
               try {
-                return readRequests(
-                  process.env.PODWAY_SECRET_REQUESTS ?? "/etc/podway/secret-requests.json",
+                return openRequests(
+                  SECRET_REQUESTS_PATH,
+                  process.env.PODWAY_SECRETS_ENV ?? "/etc/podway/secrets.env",
                 ).length;
               } catch {
                 return 0; // never let a marker's input break healthz
@@ -651,6 +749,15 @@ export class AgentServer {
             issues: this.issues(),
             // Age of the oldest held-back scheduled job (fleet health alerts); null = none overdue.
             jobsOverdueMs: jobsOverdueMs("/home/dev/.podway/ops-state.json"),
+            // Update holds (update-hold): `podway hold` holds + running background jobs. While any is
+            // listed the control plane's auto-updates skip this pod.
+            updateHolds: (() => {
+              try {
+                return [...activeUpdateHolds(), ...runningJobHolds("/home/dev/.podway/ops-state.json")];
+              } catch {
+                return []; // never let a hold file break healthz
+              }
+            })(),
             // The env's own current first-boot deploy milestone (podway-progress marker), or
             // null once setup is done / when the env emits none. See
             // openspec/changes/add-deploy-progress — a generic convention, no app-specific
@@ -826,6 +933,15 @@ export class AgentServer {
         return;
       }
 
+      // `podway doctor --fix` runs as dev and has no sudo on egress-locked pods, so it asks us (root) to hand
+      // ~/.podway back to the pod user. Only ever chowns TO the pod user, under its own home: idempotent.
+      if (req.method === "POST" && req.url === "/podway-ownership") {
+        const fixed = this.tmuxUid === undefined ? 0 : healOwnership("/home/dev/.podway", this.tmuxUid, this.tmuxGid ?? this.tmuxUid);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ fixed }));
+        return;
+      }
+
       if (req.method === "POST" && req.url === "/doctor") {
         void (async () => {
           try {
@@ -874,7 +990,7 @@ export class AgentServer {
               // A pre-multi-agent image never seeded the codex STANDALONE build (the daemon
               // hard-fails without it), so turning RC on would SILENTLY no-op. Fail loudly and tell
               // the owner to update, instead of leaving the toggle looking broken (velsa, 2026-08-14).
-              if (!existsSync(CODEX_STANDALONE)) {
+              if (!existsSync(CODEX_STANDALONE) && !codexStandaloneSeedable()) {
                 res.writeHead(409, { "Content-Type": "application/json" });
                 res.end(JSON.stringify({ error: "This pod's image is too old for Codex remote control — update the pod (Settings → Update), then turn it on." }));
                 return;
@@ -882,7 +998,7 @@ export class AgentServer {
               rmSync(CODEX_RC_OFF, { force: true });
               this.ensureCodexDaemon("toggle-on");
             } else {
-              mkdirSync("/home/dev/.podway", { recursive: true });
+              mkdirOwned("/home/dev/.podway", this.tmuxUid, this.tmuxGid);
               writeFileSync(CODEX_RC_OFF, `${new Date().toISOString()}\n`);
               await new Promise<void>((resolve) =>
                 execFile("pkill", ["-f", "app-server --remote-control"], () => resolve()),
@@ -930,6 +1046,17 @@ export class AgentServer {
           try {
             const body = await readBounded(req);
             const { agent, text } = JSON.parse(body || "{}") as { agent?: string; text?: string };
+            // Codex "Paste the link": the address of the page that did not load goes to the `codex login`
+            // listener INSIDE this pod, never into a pane. Codex needs no typed input otherwise (its device
+            // flow polls), so anything else is refused. The code and URL are never logged.
+            if (agent === "codex") {
+              const cb = typeof text === "string" ? parseCodexCallback(text) : null;
+              const r = cb ? await forwardCodexCallback(cb) : ({ ok: false, error: "invalid" } as const);
+              this.log.info("codex_callback_forwarded", { ok: r.ok, error: r.ok ? null : r.error });
+              res.writeHead(r.ok ? 200 : 400, { "Content-Type": "application/json" });
+              res.end(JSON.stringify(r));
+              return;
+            }
             // A sign-in code must go to the window that is ASKING for it.
             //
             // The login was moved into its own `signin` window so an autonomous agent could not type over
@@ -1019,7 +1146,9 @@ export class AgentServer {
         void (async () => {
           try {
             const body = await readBounded(req);
-            const requested = String(JSON.parse(body || "{}").agent ?? "");
+            const parsedBody = JSON.parse(body || "{}") as { agent?: unknown; codexLogin?: unknown };
+            const requested = String(parsedBody.agent ?? "");
+            const codexLogin = parsedBody.codexLogin === "device" ? "device" : "browser";
             const agent = requested || this.declaredAgents[0] || "claude-code";
             const w = this.windowForAgent(agent);
             if (w == null || !this.agentCommandFor) {
@@ -1032,7 +1161,7 @@ export class AgentServer {
             await new Promise<void>((resolve) =>
               execFile(
                 "tmux",
-                ["respawn-pane", "-k", "-t", target, this.agentCommandFor!(agent)],
+                ["respawn-pane", "-k", "-t", target, this.agentCommandFor!(agent, codexLogin)],
                 { uid: this.tmuxUid, gid: this.tmuxGid },
                 () => resolve(),
               ),
@@ -1041,8 +1170,8 @@ export class AgentServer {
               this.ensureCodexDaemon("agent_restart");
             } else if (
               !existsSync(this.credPathFor(agent)) &&
-              this.greeter?.agentAuth !== "setup-token" &&
-              this.greeter?.agentAuth !== "api-key"
+              this.agentAuthMode() !== "setup-token" &&
+              this.agentAuthMode() !== "api-key"
             ) {
               // Only a SUBSCRIPTION pod goes through /login on a missing credential. A setup-token /
               // api-key pod launches the agent directly on its token/key (no creds file, no /login) —
@@ -1126,14 +1255,34 @@ export class AgentServer {
           };
           try {
             const body = await readBounded(req);
-            const requested = String(JSON.parse(body || "{}").agent ?? "");
+            const parsedBody = JSON.parse(body || "{}") as { agent?: unknown; codexLogin?: unknown };
+            const requested = String(parsedBody.agent ?? "");
+            const codexLogin = parsedBody.codexLogin === "device" ? "device" : "browser";
             const agent = requested || this.declaredAgents[0] || "claude-code";
             // Codex authenticates through its own daemon, not a slash command in a pane.
             if (agent === "codex") {
               // Codex has no in-session /login: a fresh device-auth login in ITS OWN signin window mints a
               // new code (agent-auth-state D5). The old refusal left a timed-out Codex with no way to sign in.
               await this.closeSigninWindow(this.signinWindowFor("codex")); // a previous Codex attempt only
-              const cw = await spawnAgentWindow(this.session.sessionName, this.signinWindowFor("codex"), loginCommandFor("codex"), {
+              // Not signed in yet: Codex's OWN window is already running `codex login` on 127.0.0.1:1455. A second
+              // login in a signin window takes that port by cancelling the first ("Login cancelled"); the window's
+              // supervisor then restarts ITS login, which cancels the owner's link in turn, and after two tries the
+              // window is a bare shell that nothing restarts — "Codex stopped running" right after a good sign-in
+              // (dedistock.com, 2026-12-01). So restart the login IN Codex's window: one login, and Codex starts
+              // there the moment it lands (bootCommandForAgent).
+              const aw = this.windowForAgent("codex");
+              if (aw != null && this.agentCommandFor && !existsSync(this.credPathFor("codex"))) {
+                const target = `${this.session.sessionName}:${aw}`;
+                const run = (args: string[]) =>
+                  new Promise<void>((resolve) => execFile("tmux", args, { uid: this.tmuxUid, gid: this.tmuxGid }, () => resolve()));
+                await run(["respawn-pane", "-k", "-t", target, this.agentCommandFor("codex", codexLogin)]);
+                await run(["clear-history", "-t", target]); // the old login's link must never be read as the new one
+                this.reconnectInFlight.delete("codex");
+                this.loginAttempts.set("codex", { value: null, issuedAt: null, expiresAt: null, running: true });
+                this.log.info("codex_login_restarted", { codexLogin });
+                return reply(200, { ok: true, agent: "codex", window: aw });
+              }
+              const cw = await spawnAgentWindow(this.session.sessionName, this.signinWindowFor("codex"), loginCommandFor("codex", codexLogin), {
                 uid: this.tmuxUid,
                 gid: this.tmuxGid,
               });
@@ -1147,7 +1296,7 @@ export class AgentServer {
             // A setup-token / api-key pod launches the agent on its token and never goes through
             // /login at all — driving a login menu at it fights a session that is actually fine
             // (the test:2 lesson recorded on /agent/restart above).
-            if (this.greeter?.agentAuth === "api-key" || this.greeter?.agentAuth === "setup-token") {
+            if (this.agentAuthMode() === "api-key" || this.agentAuthMode() === "setup-token") {
               return reply(200, { ok: false, reason: "rc-incapable" });
             }
             // Liveness is judged on the AGENT's pane, ALWAYS — even though the login runs elsewhere.
@@ -1278,10 +1427,27 @@ export class AgentServer {
         // rcCapable comment): restoring would just spin forever waiting for a session URL that Claude
         // refuses to print. Tell the caller so it can offer the real fix (sign in with a subscription)
         // instead of reporting a false ok:true.
-        if (this.greeter?.agentAuth === "api-key" || this.greeter?.agentAuth === "setup-token") {
-          this.log.info("rc_restore_skipped_rc_incapable", { auto: false, agentAuth: this.greeter?.agentAuth });
+        if (this.agentAuthMode() === "api-key" || this.agentAuthMode() === "setup-token") {
+          this.log.info("rc_restore_skipped_rc_incapable", { auto: false, agentAuth: this.agentAuthMode() });
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ ok: false, reason: "rc-incapable" }));
+          return;
+        }
+        // Claude read "Remote Control disabled by your organization's policy" when it STARTED; once an
+        // Owner turns it on, typing /remote-control again only repeats the refusal. Restart Claude (it
+        // resumes the conversation with --continue and re-reads the policy) — a new user's pod, 2026-10-17.
+        const w = this.windowForAgent(this.credential?.agent ?? "claude-code");
+        if (this.rcOrgDisabled && w != null && this.agentCommandFor) {
+          this.rcOrgDisabled = false;
+          execFile(
+            "tmux",
+            ["respawn-pane", "-k", "-t", `${this.session.sessionName}:${w}`, this.agentCommandFor(this.credential?.agent ?? "claude-code")],
+            { uid: this.tmuxUid, gid: this.tmuxGid },
+            () => {},
+          );
+          this.log.info("rc_restore_restart_for_org_policy", {});
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true, rcState: "recovering", restarted: true }));
           return;
         }
         this.pendingRcRestore = true;
@@ -1340,19 +1506,18 @@ export class AgentServer {
       // Secrets the agent has asked the owner for (names + reason only, never values),
       // so the pod dashboard can render them as inputs to fill.
       if (req.method === "GET" && req.url === "/secret-requests") {
-        const path = process.env.PODWAY_SECRET_REQUESTS ?? "/etc/podway/secret-requests.json";
+        const path = SECRET_REQUESTS_PATH;
         const secretsEnv = process.env.PODWAY_SECRETS_ENV ?? "/etc/podway/secrets.env";
         // Hide a request the instant its secret is set, so filling it in the dashboard
         // makes the ask disappear with no explicit dismiss step.
-        const satisfied = setKeysIn(secretsEnv);
-        const requests = readRequests(path).filter((r) => !satisfied.has(r.key));
+        const requests = openRequests(path, secretsEnv);
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ requests }));
         return;
       }
       if (req.method === "POST" && req.url === "/secret-request") {
         void (async () => {
-          const path = process.env.PODWAY_SECRET_REQUESTS ?? "/etc/podway/secret-requests.json";
+          const path = SECRET_REQUESTS_PATH;
           try {
             const body = await readBounded(req, 8192);
             const { key, description } = JSON.parse(body || "{}") as { key?: unknown; description?: unknown };
@@ -1372,7 +1537,7 @@ export class AgentServer {
       }
       // Once a request is satisfied (or withdrawn), the web app drops it.
       if (req.method === "DELETE" && (req.url ?? "").startsWith("/secret-request/")) {
-        const path = process.env.PODWAY_SECRET_REQUESTS ?? "/etc/podway/secret-requests.json";
+        const path = SECRET_REQUESTS_PATH;
         const key = decodeURIComponent((req.url ?? "").slice("/secret-request/".length));
         try {
           removeRequest(path, key);
@@ -1487,9 +1652,12 @@ export class AgentServer {
           cloneRepo(repo, { force })
             .then((r) => {
               if (r.ok) {
-                this.log.info("gh_repo_cloned", { repo, dest: r.dest });
+                this.log.info("gh_repo_cloned", { repo, dest: r.dest, replaced: r.replaced });
                 res.writeHead(200, { "Content-Type": "application/json" });
                 res.end(JSON.stringify({ ok: true, dest: r.dest }));
+                void this.restartAgentForRepoSwitch(repo, r.replaced).catch((e) =>
+                  this.log.warn("repo_switch_restart_failed", { repo, err: String(e) }),
+                );
               } else {
                 // 409 for a non-empty workspace: not an error, a refusal the UI explains.
                 res.writeHead(r.reason === "not-empty" ? 409 : 400, { "Content-Type": "application/json" });
@@ -1562,8 +1730,39 @@ export class AgentServer {
     // terminal path is untouched by this.
     this.wss.on("connection", (ws, req) => {
       if ((req.url ?? "").startsWith("/control")) this.onControlLink(ws);
+      else if ((req.url ?? "").startsWith("/remote-signin")) this.onRemoteSignin(ws, req.url ?? "");
       else this.onConnection(ws);
     });
+  }
+
+  /**
+   * A remote sign-in viewer (RFB over WebSocket, `/remote-signin?w=&h=&s=&tz=&lang=`; `?stop=1` ends it). Starts — or joins — the
+   * on-demand pod browser and bridges this socket to its loopback VNC port. Claude only: Codex signs in
+   * with a device code that already works from any network.
+   */
+  private onRemoteSignin(ws: WebSocket, url: string): void {
+    if (!this.agentsOnPod().some((a) => a !== "codex")) return void ws.close(1008, "no claude agent");
+    const q = new URL(url, "http://pod").searchParams;
+    // The viewer's Close: end the pod browser now, not after the no-viewer grace period.
+    if (q.get("stop") === "1") {
+      this.remoteSignin.stop("closed-by-owner");
+      return void ws.close(1000, "stopped");
+    }
+    this.remoteSignin.attach();
+    let left = false;
+    ws.once("close", () => {
+      left = true;
+      this.remoteSignin.detach();
+    });
+    this.remoteSignin
+      .start(Number(q.get("w")), Number(q.get("h")), Number(q.get("s") ?? 1), { tz: q.get("tz"), lang: q.get("lang") })
+      .then((port) => {
+        if (!left) bridgeWsToTcp(ws, port);
+      })
+      .catch((e: unknown) => {
+        this.log.warn("remote_signin_failed", { err: e instanceof Error ? e.message : String(e) });
+        ws.close(1011, "pod browser did not start");
+      });
   }
 
   /**
@@ -1701,7 +1900,7 @@ export class AgentServer {
       if (this.tryRepair("session", "session_dead")) {
         this.log.error("watchdog_session_restart", { session: this.session.sessionName });
         // Give the log a beat to flush, then let the supervisor restart us.
-        setTimeout(() => this.exitForRestart(), 250);
+        this.exitTimer = setTimeout(() => this.exitForRestart(), 250);
       }
       return; // nothing else is assessable without a session
     }
@@ -1750,6 +1949,8 @@ export class AgentServer {
         // no serve-check to do this otherwise, which is how a recovered afisha-ops would still show
         // as [critical] "gave up" forever.
         const alive = `startup:${p.slug}`;
+        this.finishedTargets.delete(alive);
+        this.failingEpisodes.alive(alive, now);
         if (this.cappedTargets.delete(alive)) {
           this.repairs.delete(alive);
           this.failedServes.delete(alive);
@@ -1766,8 +1967,20 @@ export class AgentServer {
       if (p.probePort && (await this.portAnswers(p.probePort))) continue;
 
       const target = `startup:${p.slug}`;
+      if (finishedCleanly(p, this.lastExit.get(target))) {
+        if (!this.finishedTargets.has(target)) {
+          this.finishedTargets.add(target);
+          this.failingEpisodes.forget(target);
+          this.cappedTargets.delete(target);
+          this.repairs.delete(target);
+          this.appendStartupLog(p, `[podway] ${p.slug} finished (exit 0) — not restarted. Start it again with 'podway startup restart ${p.slug}'.`);
+          this.log.info("startup_finished", { slug: p.slug });
+        }
+        continue;
+      }
       const history = pruneHistory(this.repairs.get(target) ?? [], now);
       const cause = this.oomWatcher.sawOomSince(90_000) ? "oom" : undefined;
+      this.failingEpisodes.dead(target);
 
       // Capped: back off the tight loop, but NEVER give up permanently — EVERY supervised target
       // (not just the dev server) gets a spaced-out recovery attempt so an unattended pod heals
@@ -1787,7 +2000,11 @@ export class AgentServer {
             this.cappedTargets.add(target);
             this.log.error("watchdog_gave_up", { target, reason: "process_dead" });
             this.appendStartupLog(p, `[podway] ${p.slug} kept failing — backing off; podway retries it automatically. Force it now with 'podway startup restart ${p.slug}'.`);
-            void this.autoReport(`startup:${p.slug}`, "startup", `startup entry '${p.slug}' keeps failing`, "");
+            this.failingEpisodes.failed(target, now);
+            // An agent-added job is the agent's bug, not podway's: no platform bug report (the agent is
+            // told by one pod message instead — control-plane agent-job-notice). The dev server still reports.
+            if (reportsStartupFailure(p.slug))
+              void this.autoReport(`startup:${p.slug}`, "startup", `startup entry '${p.slug}' keeps failing`, "");
           }
           continue;
         }
@@ -1802,9 +2019,9 @@ export class AgentServer {
 
       // Corrupted-.next recovery: a Next dev server that came up but never served is almost always
       // a poisoned build cache (a hard kill mid-build). Wipe it before respawning. Recovery
-      // attempts always clean, since by then the cache is the prime suspect.
+      // attempts of the dev server always clean, since by then the cache is the prime suspect.
       const failed = this.failedServes.get(target) ?? 0;
-      if (recovery || shouldCleanNextCache(p, failed)) this.cleanNextCache(p);
+      if (shouldCleanNextCache(p, failed, recovery)) this.cleanNextCache(p);
 
       // A line the AGENT can actually see (first10 saw ZERO signal a supervisor existed).
       this.appendStartupLog(
@@ -1813,7 +2030,7 @@ export class AgentServer {
       );
       this.log.warn("watchdog_respawn_startup", { slug: p.slug, cause, recovery });
       try {
-        const pid = respawnStartupProcess(p, { uid: this.tmuxUid, gid: this.tmuxGid, home });
+        const pid = respawnStartupProcess(p, { uid: this.tmuxUid, gid: this.tmuxGid, home, onExit: this.recordExit(p.slug) });
         this.log.info("watchdog_respawned_startup", { slug: p.slug, pid, recovery });
         // Outcome-based cap: verify it actually SERVES. A serve clears the slate; a came-up-but-
         // -dead respawn counts as a failed serve (feeding .next recovery + the cap).
@@ -1877,7 +2094,7 @@ export class AgentServer {
    * so a crash mid-op can never disable recovery forever (see isSupervisionPaused). */
   private pauseSupervision(pausefile: string, ttlMs: number): void {
     try {
-      mkdirSync(SUPERVISE_PAUSE_DIR, { recursive: true });
+      mkdirOwned(SUPERVISE_PAUSE_DIR, this.tmuxUid, this.tmuxGid);
       writeFileSync(pausefile, String(Date.now() + ttlMs));
     } catch {
       /* best-effort — a missed pause just means the loop's own guards apply */
@@ -2023,7 +2240,8 @@ export class AgentServer {
         encoding: "utf8",
         timeout: 3000,
       });
-      return parseListeningPids(out).filter((pid) => pid !== process.pid);
+      // Only the pod user's processes: never a root-owned holder such as Docker's docker-proxy.
+      return parseListeningPids(out).filter((pid) => pid !== process.pid && isPodUserPid(pid));
     } catch {
       return [];
     }
@@ -2086,7 +2304,7 @@ export class AgentServer {
     // tracked pid; killCommandOrphans mops up any earlier generation that leaked.
     const spawn = (): number => {
       this.killCommandOrphans(p);
-      return respawnStartupProcess(p, { uid: this.tmuxUid, gid: this.tmuxGid, home });
+      return respawnStartupProcess(p, { uid: this.tmuxUid, gid: this.tmuxGid, home, onExit: this.recordExit(p.slug) });
     };
     switch (action) {
       case "stop": {
@@ -2172,8 +2390,11 @@ export class AgentServer {
       this.cappedTargets.delete(target);
       this.repairs.delete(target);
       this.failedServes.delete(target);
+      this.failingEpisodes.forget(target);
       this.log.info("startup_target_undeclared_cleared", { target });
     }
+    for (const target of Object.keys(this.failingEpisodes.snapshot()))
+      if (target !== "startup:dev-server" && !declared.has(target)) this.failingEpisodes.forget(target);
   }
 
   async startupControl(
@@ -2205,7 +2426,7 @@ export class AgentServer {
     // tracked pid; killCommandOrphans mops up any earlier generation that leaked.
     const spawn = (): number => {
       this.killCommandOrphans(p);
-      return respawnStartupProcess(p, { uid: this.tmuxUid, gid: this.tmuxGid, home });
+      return respawnStartupProcess(p, { uid: this.tmuxUid, gid: this.tmuxGid, home, onExit: this.recordExit(p.slug) });
     };
     switch (action) {
       case "stop": {
@@ -2381,6 +2602,8 @@ export class AgentServer {
     authUrl: string | null;
     sessionUrl: string | null;
     rcCapable: boolean;
+    authState: AgentAuthState;
+    exited: boolean;
   }[] {
     return this.agentsOnPod().map((id) => {
       // authed is now TOKEN-AWARE (false when the login has hard-expired), not mere file-presence —
@@ -2412,7 +2635,7 @@ export class AgentServer {
       // up no matter how long we wait. Default to capable (true) when agentAuth is unknown
       // (e.g. an older greeter/pod-image that never set it) so a normal pod is never mis-flagged.
       const rcCapable =
-        id === "codex" ? true : this.greeter?.agentAuth !== "api-key" && this.greeter?.agentAuth !== "setup-token";
+        id === "codex" ? true : this.agentAuthMode() !== "api-key" && this.agentAuthMode() !== "setup-token";
       const rcState: RcState =
         id === "codex"
           ? !cred.authed || cred.expired
@@ -2435,6 +2658,7 @@ export class AgentServer {
                 // the conservative, no-worse-than-before choice.
                 rcYielded: existsSync(CLAUDE_RC_OFF),
               });
+      if (isPrimaryClaude && rcState === "active") this.rcOrgDisabled = false; // RC is up — the refusal is history
       return {
       // Live auth-failure (the primary claude): a mid-session logout the FILE misses. Only the primary
       // has the live signal (failStateWatchdog); others fall back to the file-expiry via loginExpired.
@@ -2452,6 +2676,7 @@ export class AgentServer {
       // this introduces (an unauthenticated Codex now reads inactive even if a stale codexRcActive
       // flag were still true, which the pgrep tick keeps in sync in practice anyway).
       rcActive: rcState === "active",
+      rcStateSince: this.rcStateSince(id, rcState),
       sessionUrl: this.agentSessionUrls.get(id) ?? this.lastSessionUrl ?? null,
       // Claude: its sign-in URL. Codex: its one-time device CODE. Both scraped
       // from THAT agent's own window, so an added agent gets the cockpit's
@@ -2459,8 +2684,21 @@ export class AgentServer {
       authUrl: this.servableLoginValue(id),
       authState: this.authStateFor(id, cred, isPrimaryClaude),
       rcCapable,
+      plan: id === "codex" ? null : credentialPlan(this.credPathFor(id)),
+      rcOrgDisabled: isPrimaryClaude && rcState !== "active" && this.rcOrgDisabled,
+      // Its window is a bare shell (PODWAY-AGENT-EXITED): signed in is not "started" (the cockpit showed
+      // Start ✓ over a dead Codex, dedistock.com 2026-12-01).
+      exited: this.exitedAgents.has(id),
       };
     });
+  }
+
+  private rcStateSince(id: string, state: string): number {
+    const prev = this.rcSince.get(id);
+    if (prev && prev.state === state) return prev.at;
+    const at = Date.now();
+    this.rcSince.set(id, { state, at });
+    return at;
   }
 
   /** tmux window index hosting an agent (primary by position, added by name). */
@@ -2470,7 +2708,7 @@ export class AgentServer {
   /** The ONE sign-in state the cockpit renders (agent-auth-state D1) — every raw signal goes through
    * the shared classifier here instead of being re-derived in the web app. */
   private authStateFor(id: string, cred: { authed: boolean; expired: boolean }, isPrimaryClaude: boolean): AgentAuthState {
-    const mode = id === "codex" ? null : (this.greeter?.agentAuth ?? null);
+    const mode = id === "codex" ? null : (this.agentAuthMode() ?? null);
     const tokenKey = mode === "api-key" ? RESERVED_ANTHROPIC_KEY : RESERVED_CLAUDE_OAUTH_TOKEN;
     const secrets = process.env.PODWAY_SECRETS_ENV ?? "/etc/podway/secrets.env";
     return classifyAgentAuth({
@@ -2562,9 +2800,26 @@ export class AgentServer {
       // when the sign-in link must be surfaced. Window-limited so an abandoned attempt goes quiet.
       const inflight = this.reconnectInFlight.get(id);
       const startedAt = inflight?.startedAt;
-      const reconnecting =
+      let reconnecting =
         startedAt != null && Date.now() - startedAt < AgentServer.RECONNECT_WINDOW_MS;
       if (startedAt != null && !reconnecting) this.reconnectInFlight.delete(id);
+      // The reconnect's own signin window is GONE (the login was cancelled, timed out or killed): that login
+      // is over. Without this the dead link stayed "login-pending" for 15 min over a valid login, and the
+      // agent read as mid-sign-in (test:2, 2026-11-11). The grace covers the window's first seconds.
+      const windowGone =
+        reconnecting && signinW == null && startedAt != null && Date.now() - startedAt > AgentServer.SIGNIN_WINDOW_GRACE_MS;
+      const cs0 = windowGone ? credentialState(id, this.credPathFor(id)) : null;
+      // …unless it LANDED (same proof as below): then the landed path closes it as usual.
+      const landedFirst =
+        cs0 != null &&
+        (reconnectLanded(inflight?.baseExpiry ?? null, cs0.expiresAt) ||
+          (id === "codex" && cs0.authed && inflight?.baseHash !== undefined && cs0.hash !== inflight.baseHash));
+      if (windowGone && !landedFirst) {
+        this.reconnectInFlight.delete(id);
+        const attempt = this.loginAttempts.get(id);
+        if (attempt?.running) this.loginAttempts.set(id, { ...attempt, running: false });
+        reconnecting = false;
+      }
       // Read the signin window ONLY for the agent that is mid-relogin: a leftover signin window used to
       // be read for EVERY agent, hiding Codex's real code behind Claude's (agent-auth-state D4).
       const readW = reconnecting && signinW != null ? signinW : w;
@@ -2629,7 +2884,7 @@ export class AgentServer {
         const pane = stripAnsiText(await capturePane(target, exec));
         const urls =
           id === "codex"
-            ? []
+            ? (await extractLinks(target, exec)).filter((u) => CODEX_AUTHORIZE_RE.test(u))
             : (await extractLinks(target, exec)).filter(
                 (u) => AUTH_URL_RE.test(u) && !SESSION_URL_RE.test(u) && isCompleteAuthUrl(u),
               );
@@ -2642,30 +2897,153 @@ export class AgentServer {
     }
   }
 
+  /** onExit for a respawned startup process: remember its exit code for the crash-loop finding. */
+  private recordExit(slug: string): (code: number | null, signal: string | null) => void {
+    return (code, signal) => this.lastExit.set(`startup:${slug}`, code ?? (signal ? 128 : null));
+  }
+
+  private cockpitUrl(): string | null {
+    try {
+      const u = (JSON.parse(readFileSync("/etc/podway/pod-spec.json", "utf8")) as { cockpitUrl?: unknown }).cockpitUrl;
+      return typeof u === "string" && /^https:\/\//.test(u) ? u : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Exit code + last log lines of each backed-off startup target, scrubbed of secret values. */
+  private startupEvidence(): Record<string, { exitCode: number | null; tail: string[] }> {
+    const out: Record<string, { exitCode: number | null; tail: string[] }> = {};
+    const targets = [...this.cappedTargets].filter((t) => t.startsWith("startup:"));
+    if (!targets.length) return out;
+    let secrets: string[] = [];
+    try {
+      secrets = secretValuesFrom(readFileSync(process.env.PODWAY_SECRETS_ENV ?? "/etc/podway/secrets.env", "utf8"));
+    } catch {
+      /* no secrets file */
+    }
+    const procs = [devServerProcess("/home/dev", "/home/dev/work"), ...declaredStartupProcesses("/home/dev", "/home/dev/work")];
+    for (const t of targets) {
+      const p = procs.find((x) => x && `startup:${x.slug}` === t);
+      if (!p) continue;
+      let text = "";
+      try {
+        const st = statSync(p.logfile);
+        const buf = readFileSync(p.logfile);
+        text = buf.subarray(Math.max(0, st.size - 16_384)).toString("utf8"); // the tail only
+      } catch {
+        /* no log yet */
+      }
+      out[t] = { exitCode: this.lastExit.get(t) ?? null, tail: tailLines(scrub(text, secrets)) };
+    }
+    return out;
+  }
+
+  /**
+   * Every ~30 s: the probes doctor ran that /healthz lacked (doctor-gaps, 2026-11-05) — an agent exited
+   * to a bare shell — plus the secrets-change restart and the after-update check. Cached for the synchronous issues().
+   */
+  private async healthProbes(): Promise<void> {
+    const exec = { uid: this.tmuxUid, gid: this.tmuxGid };
+    const exited = new Set<string>();
+    for (const id of this.agentsOnPod()) {
+      const w = this.windowForAgent(id);
+      if (w == null) continue;
+      const pane = await capturePane(`${this.session.sessionName}:${w}`, exec).catch(() => "");
+      if (pane && agentGone(pane)) exited.add(id);
+    }
+    this.exitedAgents = exited;
+
+    // "Dev server not serving" stays the preview card's alone (one home per finding, 2026-07-29).
+    const dev = await this.devState().catch(() => null);
+
+    await this.restartOnSecretsChange(dev);
+    this.advancePostSwitch();
+  }
+
+  /**
+   * A secret the owner sets after the app started is NOT in its environment until a restart — and an
+   * auth gate reading a missing key fails OPEN. Restart the dev server when secrets.env changes. Not on
+   * the first push after boot when the app was already waiting for it (withSecretsWait loads it).
+   */
+  private async restartOnSecretsChange(dev: { present: boolean; pid: number | null } | null): Promise<void> {
+    const path = process.env.PODWAY_SECRETS_ENV ?? "/etc/podway/secrets.env";
+    let print: string | null = null;
+    try {
+      const raw = readFileSync(path);
+      print = raw.length ? createHash("sha256").update(raw).digest("hex") : null;
+    } catch {
+      /* no file */
+    }
+    const prev = this.secretsPrint;
+    this.secretsPrint = print;
+    if (!restartForSecrets(prev, print, { keysFileExists: existsSync("/home/dev/.podway/secrets-keys"), devRunning: Boolean(dev?.present && dev.pid != null) })) return;
+    this.log.info("secrets_changed_restart_dev", {}); // never the values
+    await this.devControl("restart").catch(() => undefined);
+  }
+
+  /** The after-update check: see post-switch.ts. */
+  private advancePostSwitch(): void {
+    if (this.postSwitch.stage === "idle") return;
+    const down = this.agentStates()
+      .filter(
+        (a) =>
+          a.authState?.state === "signed-in" &&
+          (a.window == null ||
+            this.exitedAgents.has(a.id) ||
+            (a.rcCapable && a.id !== "codex" && !existsSync(CLAUDE_RC_OFF) && a.rcState !== "active" && a.rcState !== "recovering")),
+      )
+      .map((a) => a.id);
+    const { next, restore } = postSwitchStep(this.postSwitch, Date.now(), down);
+    this.postSwitch = next;
+    for (const id of restore) {
+      this.log.warn("post_update_restore", { agent: id });
+      const w = this.windowForAgent(id);
+      if ((w == null || this.exitedAgents.has(id)) && this.agentCommandFor) {
+        if (w == null) {
+          void spawnAgentWindow(this.session.sessionName, id, this.agentCommandFor(id), { uid: this.tmuxUid, gid: this.tmuxGid }).catch(() => undefined);
+        } else {
+          execFile("tmux", ["respawn-pane", "-k", "-t", `${this.session.sessionName}:${w}`, this.agentCommandFor(id)], { uid: this.tmuxUid, gid: this.tmuxGid }, () => undefined);
+        }
+      } else if (id !== "codex") {
+        this.rcRestore = { attempts: 0, lastAt: 0, surfaced: false };
+        this.reenableRemoteControl(0);
+      }
+    }
+  }
+
   /** Current problems, computed from the signals we already collect. */
   private issues() {
     const m = this.metrics.snapshot();
-    // Read memory fresh (the snapshot samples it, but issues() runs on /healthz and a
-    // current read is cheap). Absent/unreadable → no memory issue.
-    let memory: { availableMb: number; totalMb: number } | undefined;
-    try {
-      const mem = parseMem(readFileSync("/proc/meminfo", "utf8"));
-      if (mem.totalMb > 0) memory = { availableMb: Math.max(0, mem.totalMb - mem.usedMb), totalMb: mem.totalMb };
-    } catch {
-      /* no memory issue when we can't read it */
-    }
+    // Read memory fresh (issues() runs on /healthz; a current read is cheap). Unreadable → no issue.
+    // Same source as the samples (cgroup limit on a limited self-host pod, else /proc) — a self-host
+    // container without LXCFS sees the HOST's /proc/meminfo, which would never raise an alert.
+    const mem = this.metrics.currentMem();
+    const memory = mem && mem.totalMb > 0 ? { availableMb: Math.max(0, mem.totalMb - mem.usedMb), totalMb: mem.totalMb } : undefined;
     return computeIssues({
       sessionAlive: this.session.isAlive,
-      agents: this.agentStates().map((a) => ({ id: a.id, window: a.window, authed: a.authed, loginExpired: a.loginExpired, needsReauth: a.needsReauth, expiresAt: a.expiresAt, stuckGate: this.menuStuck.get(a.id), contextReset: this.contextReset.has(a.id) })),
+      agents: this.agentStates().map((a) => ({ id: a.id, window: a.window, authed: a.authed, loginExpired: a.loginExpired, needsReauth: a.needsReauth, expiresAt: a.expiresAt, stuckGate: this.menuStuck.get(a.id), stuckAlert: this.unstick.get(a.id)?.alert ?? undefined, contextReset: this.contextReset.has(a.id), authState: a.authState, exited: this.exitedAgents.has(a.id) })),
+      cockpitUrl: this.cockpitUrl(),
+      onboarded: existsSync("/home/dev/.podway-setup-done"),
+      startupEvidence: this.startupEvidence(),
+      rootDisk: (() => {
+        const u = this.metrics.latestUsage();
+        return u && u.rootTotalMb ? { usedMb: u.rootUsedMb ?? 0, totalMb: u.rootTotalMb } : undefined;
+      })(),
+      postUpdateDown: this.postSwitch.stage === "done" ? this.postSwitch.down : [],
       repairGaveUp: [...this.cappedTargets],
       startupMissingDir: this.startupMissingDirs(),
+      startupFailingSince: this.failingEpisodes.snapshot(),
       disk: { usedMb: m.disk.usedMb, totalMb: m.disk.totalMb },
       memory,
       app: m.app.port != null ? { port: m.app.port, listening: m.app.listening } : null,
       codexRuntimeMissing:
         this.codexOnPod() &&
         existsSync(this.credPathFor("codex")) &&
-        !existsSync(CODEX_STANDALONE),
+        !existsSync(CODEX_STANDALONE) &&
+        !this.codexSeeding,
+      jobAlertHeldMs: jobAlertHeldMs("/home/dev/.podway/ops-state.json"),
+      jobHeld: jobHeld("/home/dev/.podway/ops-state.json"),
     });
   }
 
@@ -2690,7 +3068,8 @@ export class AgentServer {
     ws.on("message", (raw) => {
       const msg = parseClientMessage(raw.toString());
       if (!msg) return;
-      if (msg.type === "input") this.session.write(msg.data);
+      if (msg.type === "input") this.writeInput(msg.data);
+      else if (msg.type === "scroll") this.scroll(msg.lines);
       else if (msg.type === "resize") this.session.resize(msg.cols, msg.rows);
       else if (msg.type === "ping") this.send(ws, { type: "pong" });
       else if (msg.type === "select-window") {
@@ -2713,6 +3092,41 @@ export class AgentServer {
     };
     ws.on("close", detach("close"));
     ws.on("error", detach("error"));
+  }
+
+  /** The pane is scrolled back into tmux history (copy mode). */
+  private scrolled = false;
+  private scrollExit: ReturnType<typeof setTimeout> | null = null;
+  /** Serializes scroll + input so a keystroke never lands in copy mode (it would be eaten there). */
+  private paneQueue: Promise<void> = Promise.resolve();
+
+  private scroll(lines: number): void {
+    this.paneQueue = this.paneQueue.then(async () => {
+      const active = await scrollPane(this.session.sessionName, lines, { uid: this.tmuxUid, gid: this.tmuxGid });
+      this.setScrolled(active);
+    });
+  }
+
+  private setScrolled(active: boolean): void {
+    if (this.scrollExit) clearTimeout(this.scrollExit);
+    this.scrollExit = null;
+    // Our own injections (scheduled jobs, pod messages) type into the pane too — never leave it
+    // parked in copy mode, where they would be eaten. Back to live after 2 min without a scroll.
+    if (active) this.scrollExit = setTimeout(() => this.scroll(0), 120_000);
+    if (active !== this.scrolled) {
+      this.scrolled = active;
+      this.broadcast({ type: "scrolled", active });
+    }
+  }
+
+  /** Typing returns to live first (copy mode would swallow the keys), then reaches the agent. */
+  private writeInput(data: string): void {
+    if (!this.scrolled) {
+      this.paneQueue = this.paneQueue.then(() => this.session.write(data));
+      return;
+    }
+    this.scroll(0);
+    this.paneQueue = this.paneQueue.then(() => this.session.write(data));
   }
 
   private broadcast(msg: AgentMessage): void {
@@ -2797,6 +3211,11 @@ export class AgentServer {
     // driver is clearing (any respawn site — reconnect, resume, update, window-repair)
     // and drive/surface it. Same "after advanceAddedAgents" rationale.
     await this.menuWatchdog();
+    // Unstick watchdog: close the Remote Control menu left open, restart a frozen turn, and raise an
+    // owner alert (emailed by the gateway) for what it can't fix — see agent-unstick.ts.
+    await this.unstickWatchdog();
+    // doctor-gaps: the probes doctor ran and /healthz lacked, plus the after-update check.
+    if (this.probeTick++ % 10 === 0) await this.healthProbes();
     // Context watchdog: catch an agent wedged at the context limit (screenshot-heavy overflow) —
     // alive but unable to take a turn, with no menu up, so menuWatchdog never sees it. Trim + recover.
     await this.contextWatchdog();
@@ -2930,6 +3349,8 @@ export class AgentServer {
    * (logged once per pane) that the CLI changed its menu wording, the way tonight's reconnect hang
    * rode a version bump. Both read from the pane already captured in menuWatchdog. */
   private readonly menuStuck = new Map<string, string>();
+  /** The primary Claude's screen shows "Remote Control is disabled by your organization's policy". */
+  private rcOrgDisabled = false;
   /** When the pod-agent pressed Enter on a rejected first-sign-in code, per agent (oauthRetryAllowed). */
   private readonly oauthRetries = new Map<string, number[]>();
   /** Sign-in codes the CLI rejected (oauth-retry gate seen), sent in every status frame for the cockpit. */
@@ -2972,7 +3393,13 @@ export class AgentServer {
       const target = `${this.session.sessionName}:${w}`;
       const pane = await capturePane(target, { uid: this.tmuxUid, gid: this.tmuxGid }).catch(() => "");
       const gate = pane ? classifyGate(pane) : null;
+      // Sticky: the refusal scrolls away while the owner keeps chatting; it clears when RC comes up or on a restart.
+      if (id === this.credential?.agent && rcDisabledByOrg(pane)) this.rcOrgDisabled = true;
       const prev = this.menuGateState.get(id) ?? { hash: "", staticTicks: 0, drives: 0, surfaced: false };
+      if (gate === "rc-menu") {
+        this.menuStuck.delete(id); // unstickWatchdog's: it closes this menu after a minute
+        continue;
+      }
       if (!gate) {
         this.menuStuck.delete(id); // no known gate up → not stuck on our account
         // 3c tripwire: a numbered selection menu (❯ 1.) the classifier does NOT recognize, sitting
@@ -3049,6 +3476,83 @@ export class AgentServer {
     }
   }
 
+  /** Per Claude agent: the unstick state machine (agent-unstick.ts). In memory — a pod-agent restart
+   * starts the clocks over, which only delays a fix by a minute (or 15 for a frozen turn). */
+  private readonly unstick = new Map<string, UnstickState>();
+
+  private async unstickWatchdog(): Promise<void> {
+    const now = Date.now();
+    const disk = sessionStateFromDisk(now);
+    for (const id of this.agentsOnPod()) {
+      if (id === "codex") continue;
+      const w = this.windowForAgent(id);
+      if (w == null) continue;
+      const target = `${this.session.sessionName}:${w}`;
+      const pane = await capturePane(target, { uid: this.tmuxUid, gid: this.tmuxGid }).catch(() => "");
+      if (!pane) continue;
+      // The session file is the primary Claude's; an added Claude's own state isn't separable from it.
+      const primary = id === this.credential?.agent;
+      const prev = this.unstick.get(id) ?? freshUnstick(now);
+      const busy = primary && disk.rawStatus === "busy" && /esc to interrupt/i.test(pane);
+      // Walking every transcript is not free: only once the turn has been busy long enough to matter.
+      const activityAgeMs = busy && prev.busySince !== null && now - prev.busySince >= STALL_MS ? lastAgentActivityMs(now) : null;
+      const { action, state } = stepUnstick(prev, {
+        now,
+        screen: readScreen(pane, primary ? disk.waitingFor : undefined),
+        hash: paneHash(pane),
+        busy,
+        activityAgeMs,
+      });
+      if (state.alert && state.alert !== prev.alert) this.log.warn("agent_stuck_needs_owner", { agent: id, issue: state.alert.issue });
+      this.unstick.set(id, state);
+      if (action === "dismiss") void this.dismissRcMenu(id, target);
+      if (action === "restart" && primary) void this.restartStalledAgent(id, target);
+    }
+  }
+
+  /** Esc on the Remote Control menu = "Continue" whatever the cursor is on. Re-check the screen right
+   * before the key (Esc on a running turn would interrupt it), then confirm it closed. */
+  private async dismissRcMenu(id: string, target: string): Promise<void> {
+    const tmuxOpts = { uid: this.tmuxUid, gid: this.tmuxGid };
+    if (classifyGate(await capturePane(target, tmuxOpts).catch(() => "")) !== "rc-menu") return;
+    await new Promise<void>((r) => execFile("tmux", ["send-keys", "-t", target, "Escape"], tmuxOpts, () => r()));
+    await new Promise((r) => setTimeout(r, 1500));
+    const closed = classifyGate(await capturePane(target, tmuxOpts).catch(() => "")) !== "rc-menu";
+    this.log.warn("agent_unstuck", { agent: id, screen: "rc-menu", key: "Escape", closed });
+    if (closed) this.noteSelfFix(id, "unstuck:rc-menu");
+  }
+
+  /** A turn frozen 15 min: the /agent/restart respawn (resumes with --continue), then the greeter
+   * re-links remote control and gives the agent a turn to pick up where it stopped. */
+  private async restartStalledAgent(id: string, target: string): Promise<void> {
+    if (!this.agentCommandFor) return;
+    this.log.warn("agent_stalled_restart", { agent: id });
+    this.noteSelfFix(id, "restarted:stalled");
+    await new Promise<void>((r) =>
+      execFile("tmux", ["respawn-pane", "-k", "-t", target, this.agentCommandFor!(id)], { uid: this.tmuxUid, gid: this.tmuxGid }, () => r()),
+    );
+    if (!this.greeter || existsSync(CLAUDE_RC_OFF) || this.primaryLoginExpired()) return;
+    await runGreeter({
+      ...this.greeter,
+      kickoffTrigger: undefined,
+      resumeTrigger:
+        "Podway restarted you: your last turn showed thinking for 15 minutes without any progress. " +
+        "Pick up where you stopped. If the owner sent a message you have not answered, answer it now.",
+      sessionName: target,
+      uid: this.tmuxUid,
+      gid: this.tmuxGid,
+      logger: this.log,
+      traceFile: "/home/dev/.podway-greeter.log",
+      respawnCommand: this.authedRespawn?.command,
+    }).catch((e) => this.log.error("agent_stalled_greeter_failed", { err: e }));
+  }
+
+  /** A self-fix the owner should see in the pod's timeline: rides /healthz `repairs` → a pod_repaired event. */
+  private noteSelfFix(target: string, reason: string): void {
+    this.recentRepairs.push({ target, reason, at: new Date().toISOString() });
+    if (this.recentRepairs.length > 20) this.recentRepairs.shift();
+  }
+
   /** Drive one classified gate in a specific window. Reuses the proven login-menu driver; sends the
    * exact keystrokes the greeter uses for the others; deliberately does NOT auto-answer `proceed`
    * (owner decision — the surfaced "needs you" via menuWatchdog is the handling). */
@@ -3115,6 +3619,38 @@ export class AgentServer {
       this.log.warn("agent_context_limit_detected", { agent: id, window: w });
       void this.runContextRecovery(id, target, w).finally(() => this.contextRecovering.delete(id));
     }
+  }
+
+  /** A clone replaced ~/work: respawn the primary agent the way /agent/restart does (`respawn-pane -k`
+   * with the boot command), then have the greeter re-link remote control (so the Claude app shows the
+   * NEW repo) and type the repo-switch note as its resume turn. The greeter drives Claude only. */
+  private async restartAgentForRepoSwitch(repo: string, replaced: boolean): Promise<void> {
+    const agent = this.declaredAgents[0] || "claude-code";
+    const w = this.windowForAgent(agent);
+    if (w == null || !this.agentCommandFor) return;
+    const target = `${this.session.sessionName}:${w}`;
+    await onRepoCloned(repo, replaced, {
+      restartAgent: () =>
+        new Promise<void>((resolve) =>
+          execFile("tmux", ["respawn-pane", "-k", "-t", target, this.agentCommandFor!(agent)], { uid: this.tmuxUid, gid: this.tmuxGid }, () => resolve()),
+        ),
+      typeNote: async (note) => {
+        if (agent === "codex") return this.ensureCodexDaemon("repo_switch");
+        if (!this.greeter || existsSync(CLAUDE_RC_OFF) || this.primaryLoginExpired()) return;
+        await runGreeter({
+          ...this.greeter,
+          kickoffTrigger: undefined,
+          resumeTrigger: note,
+          sessionName: target,
+          uid: this.tmuxUid,
+          gid: this.tmuxGid,
+          logger: this.log,
+          traceFile: "/home/dev/.podway-greeter.log",
+          respawnCommand: this.authedRespawn?.command,
+        });
+      },
+    });
+    this.log.info("repo_switch_agent_restarted", { repo, agent, window: w });
   }
 
   /** Run the recovery ladder for one agent, out of band from the tick (it sleeps minutes). Wires the
@@ -3334,7 +3870,7 @@ export class AgentServer {
     void runGreeter({
       rcTitle: sanitizeSessionName(this.displayName),
       // An added agent in api-key mode also boots on the key → same accept-the-prompt.
-      agentAuth: this.greeter?.agentAuth,
+      agentAuth: this.agentAuthMode(),
       sessionName: target,
       uid: this.tmuxUid,
       gid: this.tmuxGid,
@@ -3488,7 +4024,7 @@ export class AgentServer {
    * in and the harness drives them with the same on-disk logins. Durable across
    * restart/resume (the sentinels live on the home volume). */
   private async yieldAgentControl(): Promise<void> {
-    mkdirSync("/home/dev/.podway", { recursive: true });
+    mkdirOwned("/home/dev/.podway", this.tmuxUid, this.tmuxGid);
     const stamp = `${new Date().toISOString()}\n`;
     writeFileSync(CLAUDE_RC_OFF, stamp);
     writeFileSync(CODEX_RC_OFF, stamp);
@@ -3542,10 +4078,18 @@ export class AgentServer {
     } catch {
       /* unreadable → treat as not-expired (fail open) */
     }
+    // Mid-copy, `current/codex` already exists but is half-written and not yet the pod user's (EACCES, test:2).
+    if (this.codexSeeding) return;
     if (!existsSync(CODEX_STANDALONE)) {
-      this.log.warn("codex_rc_no_standalone", { path: CODEX_STANDALONE });
+      // Codex added after boot: copy the build in now, then start (init.sh only does it at boot).
+      if (!this.codexSeedFailed && codexStandaloneSeedable()) return this.seedCodexStandalone(reason);
+      // Once per missing spell, not every 3 s tick (it filled podway ops' journal); /healthz carries
+      // codex-runtime-missing to the cockpit meanwhile.
+      if (!this.codexNoStandaloneLogged) this.log.warn("codex_rc_no_standalone", { reason, path: CODEX_STANDALONE });
+      this.codexNoStandaloneLogged = true;
       return;
     }
+    this.codexNoStandaloneLogged = false;
     try {
       if (repairEmptyJsonFile(CODEX_DAEMON_SETTINGS, '{\n  "remoteControlEnabled": true\n}\n', this.tmuxUid, this.tmuxGid))
         this.log.warn("codex_daemon_settings_repaired", { path: CODEX_DAEMON_SETTINGS });
@@ -3584,6 +4128,24 @@ export class AgentServer {
           }
         },
       );
+    });
+  }
+
+  /** Copy the bundle's Codex standalone build onto the volume (once at a time; a failure is not retried
+   * until the pod-agent restarts, whose init.sh seeds it again), then start the daemon. */
+  private seedCodexStandalone(reason: string): void {
+    if (this.codexSeeding) return;
+    this.codexSeeding = true;
+    this.log.info("codex_standalone_seed", { reason });
+    execFile("bash", ["-c", codexStandaloneSeedCommand(undefined, undefined, `${this.tmuxUid ?? 1000}:${this.tmuxGid ?? 1000}`)], { timeout: 300_000 }, (err) => {
+      this.codexSeeding = false;
+      if (err) {
+        this.codexSeedFailed = true;
+        this.log.warn("codex_standalone_seed_failed", { err: String(err).slice(0, 300) });
+        return;
+      }
+      this.log.info("codex_standalone_seeded", {});
+      this.ensureCodexDaemon(`${reason}-seeded`);
     });
   }
 
@@ -3712,7 +4274,7 @@ export class AgentServer {
     // path, or the pod would drive a "Select login method" menu at a session that never shows one
     // (test:2 sat at /login forever, 2026-08-30). The greeter self-guards when RC is yielded to T3.
     const tokenMode =
-      this.greeter?.agentAuth === "setup-token" || this.greeter?.agentAuth === "api-key";
+      this.agentAuthMode() === "setup-token" || this.agentAuthMode() === "api-key";
     if (this.credential && (existsSync(this.credential.path) || tokenMode)) this.startGreeter();
     else if (this.greeter && this.credential) this.startLoginAssistant();
     // Codex has no greeter/tmux RC — start its app-server daemon so the pod is
@@ -3770,7 +4332,7 @@ export class AgentServer {
       new Date().toISOString(),
     );
     const outbox = process.env.PODWAY_REPORTS_OUTBOX ?? REPORTS_OUTBOX;
-    mkdirSync(pathDirname(outbox), { recursive: true });
+    mkdirOwned(pathDirname(outbox), this.tmuxUid, this.tmuxGid);
     appendFileSync(outbox, `${JSON.stringify({ id: randomUUID(), ...report })}\n`);
     if (this.tmuxUid != null && this.tmuxGid != null) {
       try { chownSync(outbox, this.tmuxUid, this.tmuxGid); } catch { /* best-effort */ }
@@ -3788,9 +4350,11 @@ export class AgentServer {
   }
 
   async close(): Promise<void> {
+    if (this.exitTimer) clearTimeout(this.exitTimer);
     if (this.tick) clearInterval(this.tick);
     if (this.windowTick) clearInterval(this.windowTick);
     this.metrics.stop();
+    this.remoteSignin.stop("shutdown");
     this.stopResumeWatch?.();
     this.tunnelMux.reset();
     await this.relayProxy?.close();
@@ -3803,5 +4367,17 @@ export class AgentServer {
     this.http.closeAllConnections();
     await closed;
     await this.session.killSession();
+  }
+}
+
+/** The app bundle in /usr/local/lib/podway/current/VERSION (podway-bundle-apply); null when the image has
+ * no releases. The server reads it ONCE at start (startedBundleId): /healthz must name the bundle this
+ * process runs, never one switched in after it started. */
+export function currentBundleId(path = "/usr/local/lib/podway/current/VERSION"): string | null {
+  try {
+    const v = readFileSync(path, "utf8").trim();
+    return v || null;
+  } catch {
+    return null;
   }
 }

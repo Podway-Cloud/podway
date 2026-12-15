@@ -19,6 +19,8 @@ describe("self-host landing and homepage promotion", () => {
   it("keeps the self-host page stable and separate from acquisition measurement", () => {
     const metadata = selfhostLandingMetadata("https://podway.io/selfhost");
     expect(metadata.alternates?.canonical).toBe("https://podway.io/selfhost");
+    // The /selfhost ROUTE canonicalizes to / — it is the same page (SEO audit, 2026-10-25).
+    expect(route).toContain('selfhostLandingMetadata("https://podway.io")');
     expect(metadata.openGraph?.url).toBe("https://podway.io/selfhost");
     expect(metadata.openGraph?.images).toEqual([
       {
@@ -55,7 +57,7 @@ describe("self-host landing and homepage promotion", () => {
     expect(landing).toContain('const primaryHref = "/start?tab=apps&ref=selfhost-landing";');
     expect(landing).toContain('const primaryLabel = "Start free";');
     expect(landing).toContain('href={`/start?app=${app.slug}&ref=selfhost-lineup`}');
-    expect(landing).toContain('href="/start?tab=apps&ref=selfhost-full-catalog"');
+    expect(landing).toContain('href="/start?tab=apps&all=1&ref=selfhost-full-catalog"');
     expect(landing).toContain('href={`/start?tab=apps&ref=selfhost-pricing-${t.id}`}');
     expect(landing).toContain('item="selfhost-hero"');
     expect(landing).toContain('item="selfhost-final"');

@@ -27,7 +27,7 @@ describe("connect walkthrough steps", () => {
     // Assert the PREDICATE, not the receiver: the source legitimately became
     // `(customSteps ?? STEPS).filter(...)` when custom steps were added, and matching the whole
     // expression made this fail for a change that kept the guarantee perfectly intact.
-    expect(src).toContain(".filter((s) => !s.agent || agents.includes(s.agent))");
+    expect(src).toContain('.filter((s) => !s.agent || agentsKey.split(",").includes(s.agent))');
   });
 
   it("keeps the shared tab steps ungated so every pod still gets them", () => {

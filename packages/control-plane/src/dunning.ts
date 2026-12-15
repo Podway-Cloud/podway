@@ -15,7 +15,7 @@
 import { billingDelinquencies, user, eq, type Database } from "@podway/db";
 import { priceForSize, isPodSize, ramGbForSize, noCardRamGb, freePodGb, type PodSize } from "@podway/shared";
 import { createLogger, type Logger } from "@podway/shared/log";
-import { freePodId, type BillingService } from "./billing.js";
+import { billingMockCharges, freePodId, type BillingService } from "./billing.js";
 import type { PodService } from "./service.js";
 import type { PodRecord } from "./types.js";
 
@@ -90,7 +90,7 @@ export class DunningService {
      * due when we suspended it. Without this, a suspended account looked "paid", was resolved, and its
      * pods resumed an hour later with no payment (found by the hourly-sweep test, 2026-09-30). */
     suspendedDueCents = 0,
-  ): Promise<{ delinquent: boolean; amountDueCents: number }> {
+  ): Promise<{ delinquent: boolean; amountDueCents: number; freeIndex: number | null }> {
     const [row] = await this.db
       .select({ ref: user.ref, offer: user.freeOffer, createdAt: user.createdAt })
       .from(user)
@@ -100,19 +100,23 @@ export class DunningService {
     const free = freePodId(billablePods.map((p, i) => ({ podId: String(i), size: p.size as PodSize })), offerGb);
     const owed = billablePods.filter((_, i) => String(i) !== free);
     const amountDueCents = Math.max(this.amountDueCents(owed), suspendedDueCents);
+    const freeIndex = free === null ? null : Number(free);
+    // Mock-charges mode: nobody is charged, so nobody is in arrears — every account is in good standing
+    // (an open row resolves and resumes the pods it suspended). See billingMockCharges.
+    if (billingMockCharges()) return { delinquent: false, amountDueCents: 0, freeIndex };
     // No billable pods → nothing owed → never delinquent (and any stale row gets resolved).
-    if (amountDueCents <= 0) return { delinquent: false, amountDueCents: 0 };
+    if (amountDueCents <= 0) return { delinquent: false, amountDueCents: 0, freeIndex };
     const acct = await this.billing.getAccount(ownerId);
     // Free in alpha (owner, 2026-10-08): a no-card account running only what fits its no-card budget
     // (one Mini; one Small for an email-*/selfhst-tile-* lead; a claimed offer's free pod) owes nothing — the wizard
     // promises "free", so billing must not nag or suspend it.
     const ramGb = billablePods.reduce((n, p) => n + (isPodSize(p.size) ? ramGbForSize(p.size) : 0), 0);
-    if (!acct.hasCard && !suspendedDueCents && ramGb <= (this.deps.freeRamGb ?? noCardRamGb(row?.ref, offerGb))) {
-      return { delinquent: false, amountDueCents: 0 };
+    if (!acct.hasCard && !suspendedDueCents && ramGb <= (this.deps.freeRamGb ?? noCardRamGb(row?.ref, offerGb, row?.createdAt, row?.offer))) {
+      return { delinquent: false, amountDueCents: 0, freeIndex };
     }
     const noWorkingPayment = !acct.hasCard || (await this.billing.hasOpenInvoice(ownerId));
     const delinquent = noWorkingPayment && acct.creditCents < amountDueCents;
-    return { delinquent, amountDueCents };
+    return { delinquent, amountDueCents, freeIndex };
   }
 
   private async getRow(ownerId: string) {
@@ -234,7 +238,7 @@ export class DunningService {
   ): Promise<{ opened: number; emailed: number; suspended: number; resolved: number }> {
     const delta = { opened: 0, emailed: 0, suspended: 0, resolved: 0 };
     let row = existingRow;
-    const { delinquent, amountDueCents } = await this.evaluateOwner(
+    const { delinquent, amountDueCents, freeIndex } = await this.evaluateOwner(
       ownerId,
       billable,
       row?.suspendedAt ? row.amountDueCents : 0,
@@ -262,7 +266,8 @@ export class DunningService {
       // Grace elapsed → suspend the account's pods (once).
       if (!row.suspendedAt) {
         let suspendedCount = 0;
-        for (const p of billable) {
+        // The free pod is not on the bill, so non-payment never suspends it (create-wizard-v1).
+        for (const p of billable.filter((_, i) => i !== freeIndex)) {
           if (await this.pods.suspendForNonpayment(p.id).catch(() => false)) suspendedCount++;
         }
         await this.db

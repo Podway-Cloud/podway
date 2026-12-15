@@ -1,4 +1,5 @@
 import "server-only";
+import type { BoxInfo } from "./boxes";
 import { customDomainService } from "./custom-domain-service";
 import {
   PodService,
@@ -17,8 +18,8 @@ import {
   IncusProvider,
   IncusApi,
   isIncusConfigured,
-  loadIncusClientOptions,
-  loadIncusConfig,
+  loadIncusBoxes,
+  parseNewPodBoxes,
   type SandboxProvider,
   type HostCapacity,
 } from "@podway/provider";
@@ -205,7 +206,7 @@ type FakeGlobal = typeof globalThis & { [fakeKey]?: FakeProvider };
 function chooseProvider(): SandboxProvider {
   if (isFakeProvider()) {
     const g = globalThis as FakeGlobal;
-    g[fakeKey] ??= new FakeProvider({ agentEndpoint: process.env.PODWAY_FAKE_AGENT_ENDPOINT });
+    g[fakeKey] ??= new FakeProvider({ agentEndpoint: process.env.PODWAY_FAKE_AGENT_ENDPOINT, agentInputEndpoint: process.env.PODWAY_FAKE_AGENT_INPUT });
     return g[fakeKey];
   }
   if (isLocalProvider()) return new LocalProvider(); // stateless (queries Docker) — no singleton needed
@@ -217,6 +218,17 @@ function chooseProvider(): SandboxProvider {
 /** Server-only PodService: app DB always, real/fake provider + secret vault.
  * Incus joins the provider map only when PODWAY_INCUS_URL is set (never in fake
  * mode); PODWAY_DEFAULT_PROVIDER flips where NEW pods land (infra-strategy M1). */
+/** Every Incus box as the web shows it (multi-box-us): [] on fake/self-host/unconfigured. Admin pages and the
+ * admin launch-on-box pick read this; one box ⇒ one entry. */
+export function incusBoxList(): BoxInfo[] {
+  if (isFakeProvider() || isLocalProvider() || !isIncusConfigured()) return [];
+  try {
+    return loadIncusBoxes().map((b) => ({ name: b.name, region: b.config.region, ramGb: b.ramGb }));
+  } catch {
+    return [];
+  }
+}
+
 export function getPodService(): PodService {
   const db = createAppDb();
   const store = new DrizzlePodStore(db);
@@ -224,16 +236,22 @@ export function getPodService(): PodService {
   const localMode = isLocalProvider();
   // OSS self-host runs one provider named "local"; cloud runs "incus" only.
   const providers: Record<string, SandboxProvider> = localMode ? { local: base } : {};
-  if (!isFakeProvider() && !localMode && isIncusConfigured()) {
-    providers.incus = new IncusProvider(new IncusApi(loadIncusClientOptions()), loadIncusConfig());
-  }
+  // One provider per Incus box: "incus" (box 1) plus "incus-<id>" per PODWAY_INCUS_BOXES (multi-box-us).
+  const boxes = !isFakeProvider() && !localMode && isIncusConfigured() ? loadIncusBoxes() : [];
+  for (const b of boxes) providers[b.name] = new IncusProvider(new IncusApi(b.client), b.config);
   const defaultProviderName = process.env.PODWAY_DEFAULT_PROVIDER ?? (localMode ? "local" : "incus");
   const svc = new PodService(providers[defaultProviderName] ?? base, store, {
     environmentsRoot: getEnvironmentsRoot(),
     secretVault: secretVault(db),
+    // An image update also puts the current app bundle on (the same rule as the pod's Quick update).
+    // Dynamic import: bundle-update reads the manifests, which must not load with this module.
+    latestBundleFor: async (p) => (await (await import("./bundle-update")).pendingBundleUpdate(p))?.delivery ?? null,
     // A deleted pod takes its custom domains with it (cert revoked, hostname freed).
-    onPodDestroyed: (pod) => customDomainService().removeForPod(pod.id),
+    onPodDestroyed: (pod) => customDomainService().removeForPod(pod.id, pod.name),
     boxRamGb: Number(process.env.PODWAY_BOX_RAM_GB) || undefined,
+    boxRamGbByProvider: Object.fromEntries(boxes.flatMap((b) => (b.ramGb ? [[b.name, b.ramGb]] : []))),
+    // Box ids or provider names ("phx,incus" = new accounts to Phoenix, box 1 as overflow); unknown ⇒ throws.
+    newPodBoxes: boxes.length ? parseNewPodBoxes(process.env, boxes) : undefined,
     providers,
     defaultProviderName,
     // Shared fetch memory: pods report what they learned on the reconcile poll and

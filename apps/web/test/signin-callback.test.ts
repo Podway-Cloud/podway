@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { resolveSignInCallback } from "../lib/signin-callback";
+import { resolveSignInCallback, signInUrlFor } from "../lib/signin-callback";
 
 describe("resolveSignInCallback", () => {
   it("preserves local paths, queries, and fragments", () => {
@@ -23,5 +23,18 @@ describe("resolveSignInCallback", () => {
     "http://[invalid",
   ])("rejects unsafe destination %s", (next) => {
     expect(resolveSignInCallback(next)).toBe("/dashboard");
+  });
+});
+
+describe("signInUrlFor", () => {
+  it("carries a gated deep link as next=", () => {
+    expect(signInUrlFor("/dashboard/settings")).toBe("/signin?next=%2Fdashboard%2Fsettings");
+    expect(signInUrlFor("/dashboard/pods/x?tab=secrets")).toBe("/signin?next=%2Fdashboard%2Fpods%2Fx%3Ftab%3Dsecrets");
+  });
+  it("drops a missing, default or off-origin path", () => {
+    expect(signInUrlFor(null)).toBe("/signin");
+    expect(signInUrlFor("/dashboard")).toBe("/signin");
+    expect(signInUrlFor("//evil.com")).toBe("/signin");
+    expect(signInUrlFor("/\\evil.com")).toBe("/signin");
   });
 });

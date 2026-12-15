@@ -24,6 +24,10 @@ RUN pnpm install --frozen-lockfile
 # Dummy DB env: every page is force-dynamic so `next build` never queries the DB, but the env
 # must exist for the pg code path to construct. Scoped to this RUN only — compose provides the
 # real values at runtime (server components read them per-request, nothing is baked).
+# Version-skew protection (apps/web/deployment-id.mjs): the commit, from the image workflow;
+# empty → a build timestamp.
+ARG NEXT_DEPLOYMENT_ID=""
+ENV NEXT_DEPLOYMENT_ID=$NEXT_DEPLOYMENT_ID
 RUN PODWAY_EDITION=oss PODWAY_DB=pg DATABASE_URL=postgres://build@127.0.0.1:5/build \
     pnpm -r build
 # The Next standalone server serves static/public only from INSIDE its own tree.

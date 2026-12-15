@@ -39,13 +39,14 @@ export class AdmissionGate {
   }
 
   /**
-   * Run `fn` once a slot is free. `label` is for logging only.
+   * Run `fn` once a slot is free. `label` is for logging only. `bypass` (the owner's own single-pod
+   * click) starts at once without waiting, but still holds a slot, so queued work waits for it.
    *
    * The slot is released in a `finally`, so a throwing operation can never leak one — a leaked
    * slot is worse than the contention this exists to prevent, because it is permanent.
    */
-  async run<T>(label: string, fn: () => Promise<T>): Promise<T> {
-    if (this.running >= this.max) {
+  async run<T>(label: string, fn: () => Promise<T>, opts: { bypass?: boolean } = {}): Promise<T> {
+    if (!opts.bypass && this.running >= this.max) {
       this.onEvent?.("admission_waiting", { label, running: this.running, waiting: this.queue.length + 1, max: this.max });
       await new Promise<void>((resolve) => this.queue.push(resolve));
     }
@@ -56,8 +57,8 @@ export class AdmissionGate {
       this.running--;
       // FIFO: the longest-waiting caller goes next, so one owner's 50-pod sweep cannot starve
       // another owner's single update indefinitely.
-      const next = this.queue.shift();
-      if (next) next();
+      // Only when a slot is really free: a bypassing run may have pushed `running` past `max`.
+      if (this.running < this.max) this.queue.shift()?.();
     }
   }
 }

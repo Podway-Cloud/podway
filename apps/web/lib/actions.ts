@@ -1,25 +1,33 @@
 "use server";
 
+import { recentDuplicate } from "@/lib/launch-guard";
 import type { AgentAuthState } from "@podway/shared";
 
 import { revalidatePath } from "next/cache";
 import { createLogger } from "@podway/shared/log";
 import { getPostHogClient } from "./posthog-server";
 import type { MetricsSnapshot, PodIssue } from "@podway/shared";
-import type { PodLiveSignals, ClaudeSettings } from "@podway/control-plane";
+import type { PodLiveSignals, ClaudeSettings, UpdateSkipReason } from "@podway/control-plane";
 import { IDLE_UPDATE_DWELL_MS } from "@podway/control-plane";
 import { requireUser, editionOss } from "./session";
+import { parseGithubRepo } from "./github-link";
 import { syncOwnerBilling } from "./billing-sync";
-import { harnessEnabled } from "./agent-harness";
-import QRCode from "qrcode";
-import { requireApprovedUser } from "./access";
 import { DEFAULT_POD_SIZE, maxSize, type PodSize } from "@podway/shared/tiers";
-import { accountRamCapGb } from "@/lib/account-limits";
+import { accountRamCapGb, freePodTaken } from "@/lib/account-limits";
+import { FREE_POD_TAKEN } from "@/lib/pod-copy";
 import { getConnectionToken } from "./github-connect";
+import { kickoffBrief } from "./landing-agreement";
+import { agreementIdFrom, getLandingAgreement, markAgreementSigned } from "./landing-agreement-store";
+import { customDomainsProvisioned } from "./custom-domain-config";
+import { customDomainService } from "./custom-domain-service";
 import { getEnvironmentDetail } from "./environments";
-import { getPodService, isProvisioningEnabled, localPreviewUrl } from "./pod-service";
+import { getPodService, incusBoxList, isProvisioningEnabled } from "./pod-service";
+import { launchBoxFor } from "./boxes";
 import { markWalkthroughSeenForUser, resetWalkthroughForUser } from "./walkthrough";
+import { imageState } from "./pod-image";
+import { pendingBundleUpdate, bulkBundleTarget } from "./bundle-update";
 import { recordAttributedUserEvent } from "./landing-experiment-store";
+import { withToldAt } from "./agent-notices";
 import { getAccountRef } from "./attribution";
 import { sanitizeRef } from "@podway/shared";
 import {
@@ -153,13 +161,26 @@ export async function runPodDoctor(
         detail: string;
         fixed: boolean;
         invasive?: boolean;
+        /** An agent's own failing job: when podway messaged the agent about it (null = not yet). */
+        toldAt?: string | null;
       }[];
     }
   | { error: string }
 > {
   const user = await requireUser();
   try {
-    return await getPodService().runDoctor(user.id, slug, mode);
+    const r = await getPodService().runDoctor(user.id, slug, mode); // owner-scoped: throws on someone else's pod
+    return { ...r, issues: await withToldAt(slug, r.issues) };
+  } catch (e) {
+    return { error: message(e) };
+  }
+}
+
+/** Restart the pod's app (cockpit Admin tab → Restart app). Owner-scoped; the pod keeps running. */
+export async function restartPodApp(slug: string): Promise<ActionResult> {
+  const user = await requireUser();
+  try {
+    await getPodService().restartAppForOwner(user.id, slug); // throws on someone else's pod
   } catch (e) {
     return { error: message(e) };
   }
@@ -270,6 +291,16 @@ export async function forgetCodexDevice(slug: string, name: string): Promise<Act
   }
 }
 
+/** After a Codex sign-in: drop the self-reported device list (see PodService.clearCodexDevices). */
+export async function clearCodexDevices(slug: string): Promise<ActionResult> {
+  const user = await requireUser();
+  try {
+    await getPodService().clearCodexDevices(user.id, slug);
+  } catch (e) {
+    return { error: message(e) };
+  }
+}
+
 type ActionResult = { error: string } | void;
 
 function message(e: unknown): string {
@@ -278,10 +309,6 @@ function message(e: unknown): string {
 
 /** Launch a pod from a catalog environment. Returns the new pod id — the
  * client opens the workspace in a new tab (a server redirect can't). */
-/** T3 Code enable/connect surfaces refuse when the T3 harness is disabled (agent-harness-toggle §3).
- * disableT3Code is deliberately NOT guarded — an already-T3 pod must keep an off-switch. */
-const T3_DISABLED = { error: "T3 Code isn't available." } as const;
-
 export async function launchPod(
   environmentName: string,
   config?: {
@@ -294,12 +321,8 @@ export async function launchPod(
     cpus?: number;
     memoryMb?: number;
     githubRepo?: string;
-    /** Agent(s) chosen at launch — the pod's providers, ≥1 (multi-agent-plan slice 3 / t3-unattended 3.1). */
+    /** Agent(s) chosen at launch — the pod's providers, ≥1 (multi-agent-plan slice 3). */
     agents?: string[];
-    /** Control mode (t3-unattended-integration 3.1): "podway" (default) or "t3" (unattended). NOTE: the
-     * T3 provisioning (enable T3 + the 1-year token once the pod is ready) is task 3.2/C — this param is
-     * accepted + recorded now; a "t3" launch currently provisions a normal Podway pod until 3.2 lands. */
-    control?: "podway" | "t3";
     /** Auth mode + BYO key (api-key-pod-mode.md). */
     agentAuth?: "subscription" | "api-key";
     agentApiKey?: string;
@@ -307,18 +330,29 @@ export async function launchPod(
      * from a fresh visit this session. Absent ⇒ falls back to the account's first-touch ref.
      * Cloud only; self-host has no attribution surface. */
     ref?: string;
+    /** The landing agreement the visitor signed before sign-up (landing-agreement spec): its text is
+     * appended to the new pod's kickoff so the agent continues from it. Cloud only. */
+    agreementId?: string;
+    /** A deep-link create (/start?app=…): the same app again within 10 min opens the pod just made. */
+    dedupe?: boolean;
+    /** Admin only (multi-box-us): pin the pod to this box (provider name). Dropped for anyone else. */
+    box?: string;
   },
-): Promise<{ id: string } | { error: string }> {
-  // requireApprovedUser (NOT requireUser): a Server Action is a directly-invocable POST,
-  // so the /pending page-gate does NOT protect it — an unapproved-but-authenticated user
-  // could POST launchPod straight and provision pods, bypassing the invite gate (pre-Alpha
-  // security H2). This is the one mutating action that CREATES/spends; the rest operate on
-  // an owned pod, which an unapproved user has none of, so `owned(...)` already blocks them.
-  const user = await requireApprovedUser();
+): Promise<{ id: string; reused?: boolean } | { error: string }> {
+  // A Server Action is a directly-invocable POST, so it carries its own sign-in gate. Sign-up is
+  // open (owner, 2026-11-02); the free-pod and RAM limits below are what bound a new account.
+  const user = await requireUser();
   if (!isProvisioningEnabled()) {
     return { error: "Pod provisioning isn't enabled yet — check back soon." };
   }
   try {
+    // Duplicate guard, deep-link creates only: the same app again within 10 minutes opens the pod just made
+    // (one docs visitor made 4 in 3 min). A user who opens the catalog and starts a second pod on purpose
+    // still gets it.
+    if (config?.dedupe) {
+      const dup = recentDuplicate(await getPodService().listPods(user.id), environmentName, Date.now());
+      if (dup) return { id: dup.id, reused: true };
+    }
     // A BYO env is defined by the user's own repo — refuse to launch one without it (cloud clones
     // at boot from a launch-time token). Self-host is the exception: it has no launch-time GitHub
     // token (the in-pod `gh` login runs only once the pod exists), so an OSS BYO pod launches with
@@ -329,15 +363,20 @@ export async function launchPod(
     if (detail?.kind === "app" && editionOss()) {
       return { error: "Apps aren't available on the self-host edition — they need Docker, which the self-host pod model can't provide." };
     }
-    if (detail?.byoRepo && !config?.githubRepo && !editionOss()) {
-      return { error: "Pick the repository you want to work on before launching." };
+    // Any public GitHub project (public-project): the link is required and checked again here — the
+    // launch form's check is a convenience, this is the trust boundary. No GitHub account, no token.
+    let githubRepo = config?.githubRepo;
+    if (detail?.publicRepo) {
+      const checked = await checkPublicGithubRepo(githubRepo ?? "");
+      if ("error" in checked) return { error: checked.error };
+      githubRepo = checked.repo;
     }
     // BYO-repo: resolve the clone token from the user's encrypted connection here,
     // so it's passed straight to the provider (injected into the pod) and never
     // logged or written to the pod row. Missing token → surface a clear error
     // rather than launching a pod that can't clone.
     let githubToken: string | undefined;
-    if (config?.githubRepo) {
+    if (githubRepo && !detail?.publicRepo) {
       githubToken = (await getConnectionToken(user.id)) ?? undefined;
       if (!githubToken) return { error: "Your GitHub connection expired — reconnect and pick the repo again." };
     }
@@ -345,6 +384,9 @@ export async function launchPod(
     // from a fresh visit this session, else the account's durable first-touch ref, so every pod an
     // attributed account creates is tied back to a source, not just the very first one. Cloud only.
     const ref = editionOss() ? null : (sanitizeRef(config?.ref) ?? (await getAccountRef(user.id)));
+    if (await freePodTaken(user.id, user.email)) return { error: FREE_POD_TAKEN };
+    const agreementId = editionOss() ? null : agreementIdFrom(config?.agreementId);
+    const signed = agreementId ? await getLandingAgreement(agreementId).catch(() => null) : null;
     // Never log secret values — pass only the keys if we ever need to trace.
     const rec = await getPodService().launchPod(user.id, environmentName, {
       name: config?.name,
@@ -359,7 +401,7 @@ export async function launchPod(
       // Self-host only: honored for `local` pods, ignored for cloud tiers (service enforces).
       cpus: editionOss() ? config?.cpus : undefined,
       memoryMb: editionOss() ? config?.memoryMb : undefined,
-      githubRepo: config?.githubRepo,
+      githubRepo,
       agents: config?.agents as never,
       agentAuth: config?.agentAuth,
       agentApiKey: config?.agentApiKey,
@@ -367,7 +409,10 @@ export async function launchPod(
       // Account slot budget — admins are exempt (they run the fleet).
       ramCap: await accountRamCapGb(user.id, user.email),
       ref: ref ?? undefined,
+      brief: signed ? kickoffBrief(signed.prompt, signed.agreement) : undefined,
+      box: launchBoxFor(user, config?.box, incusBoxList()),
     });
+    if (agreementId && signed) await markAgreementSigned(agreementId, user.id, rec.id).catch(() => undefined);
     if (!editionOss()) await recordAttributedUserEvent(user.id, "pod_created", rec.id);
     await syncOwnerBilling(user.id); // new pod → a subscription item at its size price
     // Fire-and-forget, and NOT awaited inside this try. The pod exists by now: an
@@ -396,6 +441,10 @@ export async function launchPod(
  * owner-only. */
 export async function setPodPreviewPublic(slug: string, isPublic: boolean): Promise<ActionResult> {
   const user = await requireUser();
+  if (!isPublic && customDomainsProvisioned()) {
+    const attached = (await customDomainService().listForPod(slug).catch(() => [])).find((d) => !d.redirectTo);
+    if (attached) return { error: `Remove ${attached.hostname} first. A custom domain needs a public preview.` };
+  }
   try {
     await getPodService().setPreviewPublic(user.id, slug, isPublic);
   } catch (e) {
@@ -406,76 +455,12 @@ export async function setPodPreviewPublic(slug: string, isPublic: boolean): Prom
   revalidatePath(`/dashboard/pods/${slug}`);
 }
 
-/** Connect a pod to the T3 Code app (iOS/Android/desktop): provision `t3 serve`, flip the preview to
- * delegated-auth, and mint a pairing token + QR. The delegated-auth preview lets the T3 app reach
- * the pod without a podway cookie, gated by its own pairing token. */
-export type T3ConnectResult =
-  | { error: string }
-  | { backendUrl: string; pairUrl: string; token: string; qrDataUrl: string; appPairUrl: string };
-
-/** The pod's backend URL for T3 Code — edition-correct (self-host parity). Cloud derives it from
- * PODWAY_PREVIEW_BASE; self-host uses the same published address the browser preview uses
- * (`localPreviewUrl`). A plain loopback (127.0.0.1/localhost) is NOT reachable from a remote device,
- * so we return null there and the caller refuses honestly rather than mint a token against a dead URL. */
-async function t3BackendUrl(slug: string): Promise<string | null> {
-  if (editionOss()) {
-    const url = await localPreviewUrl(slug);
-    if (!url || /^https?:\/\/(127\.0\.0\.1|localhost)(:|\/|$)/.test(url)) return null;
-    return url;
-  }
-  const base = process.env.PODWAY_PREVIEW_BASE?.replace(/^\.+|\.+$/g, "");
-  return base ? `https://${slug}.${base}` : null;
-}
-
-function t3UnreachableMessage(): string {
-  return editionOss()
-    ? "This pod isn't reachable from a remote device yet — T3 Code needs a public deployment mode (a loopback preview can't be paired). See the self-host public-preview modes."
-    : "Preview base URL isn't configured on this deployment";
-}
-
-/** Kick off T3 Code control (async). Returns as soon as provisioning is marked in-flight; the cockpit
- * polls `t3Progress` and, once ready, calls `regenerateT3Pairing` to show the QR. */
-export async function enableT3Code(slug: string): Promise<ActionResult> {
-  if (!harnessEnabled("t3")) return T3_DISABLED;
-  const user = await requireUser();
-  const backendUrl = await t3BackendUrl(slug);
-  if (!backendUrl) return { error: t3UnreachableMessage() };
-  try {
-    await getPodService().startT3Enable(user.id, slug, backendUrl);
-  } catch (e) {
-    log.error("enable_t3_failed", { userId: user.id, podId: slug, err: e });
-    return { error: message(e) };
-  }
-  revalidatePath(`/dashboard/pods/${slug}`);
-}
-
-/** T3 enable/disable wizard progress (durable, refresh-safe) + whether T3 is currently in control. */
-export async function t3Progress(
-  slug: string,
-): Promise<{ active: boolean; stage: string | null; startedAt: string | null; inControl: boolean }> {
-  const user = await requireUser();
-  return getPodService().t3Progress(user.id, slug);
-}
-
-/** Turn OFF T3 Code control — hands the agents back to Podway (restores its RC, dev server, and the
- * hidden Open-in-Claude / Codex-pairing controls). Agents stay signed in. */
-export async function disableT3Code(slug: string): Promise<ActionResult> {
-  const user = await requireUser();
-  try {
-    await getPodService().disableT3Backend(user.id, slug);
-  } catch (e) {
-    log.error("disable_t3_failed", { userId: user.id, podId: slug, err: e });
-    return { error: message(e) };
-  }
-  revalidatePath(`/dashboard/pods/${slug}`);
-}
-
 /** Reconnect an agent whose sign-in expired — wipes the dead token + respawns it into /login so the
  * cockpit's existing sign-in UI can surface a fresh device-auth URL. */
-export async function reconnectAgent(slug: string, agent: string): Promise<ActionResult> {
+export async function reconnectAgent(slug: string, agent: string, codexLogin: "browser" | "device" = "browser"): Promise<ActionResult> {
   const user = await requireUser();
   try {
-    await getPodService().reconnectAgent(user.id, slug, agent);
+    await getPodService().reconnectAgent(user.id, slug, agent, codexLogin === "device" ? "device" : "browser");
   } catch (e) {
     log.error("reconnect_agent_failed", { userId: user.id, podId: slug, agent, err: e });
     return { error: message(e) };
@@ -505,75 +490,7 @@ export async function restoreRemoteControl(slug: string, agent: string): Promise
   return result;
 }
 
-/** Start `claude setup-token` on the pod and return the browser-approval URL (setup-token renew wizard,
- * agent-auth-lifecycle). The owner approves it, then calls completeSetupToken with the code. */
-export async function startSetupToken(slug: string): Promise<{ authUrl: string } | { error: string }> {
-  const user = await requireUser();
-  try {
-    return await getPodService().startSetupToken(user.id, slug);
-  } catch (e) {
-    log.error("setup_token_start_failed", { userId: user.id, podId: slug, err: e });
-    return { error: message(e) };
-  }
-}
-
-/** Finish the setup-token renewal: feed the approval code, store the 1-year token, switch to setup-token
- * auth, restart the agent. Never logs the token. */
-export async function completeSetupToken(
-  slug: string,
-  code: string,
-  opts: { enableT3?: boolean } = {},
-): Promise<ActionResult> {
-  const user = await requireUser();
-  try {
-    await getPodService().completeSetupToken(user.id, slug, code);
-  } catch (e) {
-    log.error("setup_token_complete_failed", { userId: user.id, podId: slug, err: e });
-    return { error: message(e) };
-  }
-  // Enable T3 HERE, server-side, only when the owner asked for it (the renew-then-T3 wizard) — never on
-  // a plain renewal: that silently turned T3 back on for an owner who had just switched it off (t3tt,
-  // agent-auth-state 3.3). Server-side so it never depends on a client hand-off, which once dropped and
-  // stranded pods on "token minted, T3 off". Best-effort: the token is already stored.
-  try {
-    const pod = await getPodService().getPod(user.id, slug);
-    if (opts.enableT3 && !pod.t3Control && harnessEnabled("t3")) {
-      const backendUrl = await t3BackendUrl(slug);
-      if (backendUrl) await getPodService().startT3Enable(user.id, slug, backendUrl);
-    }
-  } catch (e) {
-    log.error("auto_enable_t3_after_token_failed", { userId: user.id, podId: slug, err: e });
-  }
-  revalidatePath(`/dashboard/pods/${slug}`);
-}
-
-/** Start T3 Connect (t3-connect-account-wizard): `t3 connect login --headless` on the pod prints an
- * app.t3.codes/connect OAuth URL — sign into the owner's T3 account so the env syncs to their devices. */
-export async function startT3Connect(slug: string): Promise<{ authUrl: string } | { error: string }> {
-  if (!harnessEnabled("t3")) return T3_DISABLED;
-  const user = await requireUser();
-  try {
-    return await getPodService().startT3Connect(user.id, slug);
-  } catch (e) {
-    log.error("t3_connect_start_failed", { userId: user.id, podId: slug, err: e });
-    return { error: message(e) };
-  }
-}
-
-/** Finish T3 Connect: feed the code, then link this environment so it syncs to the owner's T3 devices. */
-export async function submitT3ConnectCode(slug: string, code: string): Promise<ActionResult> {
-  if (!harnessEnabled("t3")) return T3_DISABLED;
-  const user = await requireUser();
-  try {
-    await getPodService().completeT3Connect(user.id, slug, code);
-  } catch (e) {
-    log.error("t3_connect_complete_failed", { userId: user.id, podId: slug, err: e });
-    return { error: message(e) };
-  }
-  revalidatePath(`/dashboard/pods/${slug}`);
-}
-
-/** Return a setup-token pod to its subscription login (t3-unattended-integration 1.2): restore the
+/** Return a setup-token pod to its subscription login: restore the
  * backed-up credential, flip agentAuth back, and respawn Claude. For turning off unattended mode, or
  * un-sticking a setup-token pod left under Podway control (the inference token can't drive native RC). */
 export async function revertToSubscription(slug: string): Promise<ActionResult> {
@@ -584,27 +501,6 @@ export async function revertToSubscription(slug: string): Promise<ActionResult> 
     return { error: message(e) };
   }
   revalidatePath(`/dashboard/pods/${slug}`);
-}
-
-/** Fresh pairing code for an already-enabled T3 backend (the "regenerate" action). */
-export async function regenerateT3Pairing(slug: string): Promise<T3ConnectResult> {
-  if (!harnessEnabled("t3")) return T3_DISABLED;
-  const user = await requireUser();
-  const backendUrl = await t3BackendUrl(slug);
-  if (!backendUrl) return { error: t3UnreachableMessage() };
-  try {
-    const r = await getPodService().mintT3Pairing(user.id, slug, backendUrl);
-    const qrDataUrl = await QRCode.toDataURL(r.pairUrl, { margin: 2, width: 240 });
-    // One-tap "Open in T3" deep link (t3-unattended-integration 4.1). Documented T3 format:
-    // app.t3.codes/pair?host=<backendUrl>#token=<code> — the token rides the URL HASH so it's never sent
-    // to the hosted app's server (T3 docs). Host un-encoded per the doc's example. VERIFY live against
-    // the app before treating as done.
-    const appPairUrl = `https://app.t3.codes/pair?host=${r.backendUrl}#token=${r.token}`;
-    return { backendUrl: r.backendUrl, pairUrl: r.pairUrl, token: r.token, qrDataUrl, appPairUrl };
-  } catch (e) {
-    log.error("regen_t3_pairing_failed", { userId: user.id, podId: slug, err: e });
-    return { error: message(e) };
-  }
 }
 
 /** Record that the owner finished/skipped the post-create connect walkthrough, so it
@@ -656,6 +552,24 @@ export async function resetWalkthrough(): Promise<ActionResult> {
 /** Whether the pod has a working GitHub login (for private-repo clones), and the
  * login name. Also reports whether GitHub connect is configured at all so the
  * cockpit can hide the chip when no OAuth app client_id is set. */
+/** Install the owner's ACCOUNT GitHub token on this pod when the pod has none. The account connection
+ * is reused by every pod, but its token reaches a pod only on connect (fan-out to pods that existed
+ * then) or at launch with a repo picked — so a pod launched later without a repo had no git/gh
+ * credentials while the dashboard said "Connected" (bug c4a1a699, 2026-10-26). Cloud only: self-host
+ * logs in inside the pod. Best-effort: a failure leaves the pod as it was. */
+async function ensurePodGithubToken(userId: string, slug: string): Promise<boolean> {
+  if (editionOss()) return false;
+  const token = await getConnectionToken(userId);
+  if (!token) return false;
+  try {
+    await getPodService().setGithubToken(userId, slug, token);
+    return true;
+  } catch (e) {
+    log.warn("gh_pod_token_heal_failed", { userId, podId: slug, err: e });
+    return false;
+  }
+}
+
 export async function githubConnStatus(
   slug: string,
 ): Promise<{ configured: boolean; connected: boolean; login: string | null; workRepo?: string | null }> {
@@ -663,9 +577,12 @@ export async function githubConnStatus(
   // Self-host connects via an IN-POD `gh` device login (no podway OAuth app), so it's always
   // "configured" in OSS; cloud still requires the OAuth client_id.
   if (!githubConnectConfigured() && !editionOss()) return { configured: false, connected: false, login: null };
-  const s = await getPodService()
-    .githubStatus(user.id, slug)
-    .catch(() => ({ connected: false, login: null as string | null, workRepo: null as string | null }));
+  const read = () =>
+    getPodService()
+      .githubStatus(user.id, slug)
+      .catch(() => ({ connected: false, login: null as string | null, workRepo: null as string | null }));
+  let s = await read();
+  if (!s.connected && (await ensurePodGithubToken(user.id, slug))) s = await read();
   return { configured: true, ...s };
 }
 
@@ -783,6 +700,7 @@ export async function cloneRepoIntoPod(
 ): Promise<{ status: "cloned"; dest: string } | { status: "not-empty" } | { error: string }> {
   const user = await requireUser();
   try {
+    await ensurePodGithubToken(user.id, slug); // the pod may never have received the account token
     const r = await getPodService().cloneRepoIntoPod(user.id, slug, repo, force);
     if (r.ok) {
       revalidatePath(`/dashboard/pods/${slug}`);
@@ -941,6 +859,13 @@ export async function dismissSecretRequest(slug: string, key: string): Promise<A
   }
 }
 
+/** Activation funnel: the owner opened the pod's app from the dashboard. Owner-gated; recorded once per
+ * pod as an `app_opened` pod event. Fire-and-forget from the link's click: it never blocks opening the app. */
+export async function recordAppOpened(slug: string): Promise<void> {
+  const user = await requireUser();
+  await getPodService().recordAppOpened(user.id, slug).catch((e) => log.warn("record_app_opened_failed", { podId: slug, err: e }));
+}
+
 /** Dismiss a pod's incident banner (OOM/crash) DURABLY — server-side, so it stays
  * dismissed across devices and reloads, not just this browser. Owner-gated. */
 export async function dismissPodIncident(slug: string, eventId: string): Promise<ActionResult> {
@@ -1013,19 +938,18 @@ export async function clearPodSecret(slug: string, key: string): Promise<ActionR
 
 export async function destroyPod(slug: string): Promise<ActionResult> {
   const user = await requireUser();
-  // Teardown takes 10-20s (machine + volume detach retries). Start it, wait
-  // just long enough for the "destroying" status to persist, then return —
-  // the row renders as "Removing…" (server-side state, survives refreshes)
-  // and disappears once the background teardown deletes it.
+  // Start the teardown and wait up to 10 s: long enough for an Incus delete (~1-2 s) and destroy()'s one
+  // retry, so a failure comes back HERE as an error the page shows (QA 2026-11-23: a failed Delete was
+  // silent). A slower teardown keeps running; the row reads "Removing…" until it is gone.
   const teardown = getPodService().destroy(user.id, slug);
   teardown.catch((e) => log.error("destroy_failed", { userId: user.id, podId: slug, err: e }));
   const quick = await Promise.race([
     teardown.then(() => "done" as const, () => "failed" as const),
-    new Promise<"pending">((r) => setTimeout(() => r("pending"), 1500)),
+    new Promise<"pending">((r) => setTimeout(() => r("pending"), 10_000)),
   ]);
   await syncOwnerBilling(user.id); // pod gone → its subscription item is removed
   revalidatePath("/dashboard");
-  if (quick === "failed") return { error: "Couldn't remove the pod — it stays marked as removing; try again shortly." };
+  if (quick === "failed") return { error: "the teardown failed. It stays marked as removing — try Delete again in a moment." };
 }
 
 /**
@@ -1061,6 +985,15 @@ export async function updatePodImage(slug: string): Promise<ActionResult> {
     (editionOss() ? process.env.PODWAY_LOCAL_IMAGE || "ghcr.io/podway-cloud/pod-base:latest" : undefined);
   if (!image) return { error: "No pod image is configured" };
   try {
+    // One Update button, two paths (fast-ship-loop D4, owner 2026-11-02): when the IMAGE is current and
+    // only the app bundle is behind, a quick in-place switch; otherwise the image update. Decided HERE,
+    // server-side, from the same rule the cockpit row used — the client never picks the path.
+    const pod = await getPodService().getPod(user.id, slug);
+    const quick = !imageState(pod).behind ? await pendingBundleUpdate(pod).catch(() => null) : null;
+    if (quick) {
+      await getPodService().startPodBundleUpdate(user.id, slug, quick.delivery);
+      return;
+    }
     // Starts the update and returns — the recreate takes minutes and awaiting it
     // here held Next's server-action queue, freezing every link and tab in the
     // dashboard. Progress is polled via podUpdateProgress below.
@@ -1082,7 +1015,7 @@ export async function updatePodImage(slug: string): Promise<ActionResult> {
  */
 export async function setPodAgenticBehavior(
   slug: string,
-  next: { hold: boolean; wake: boolean; autopick: boolean },
+  next: { hold: boolean; wake: boolean; autopick: boolean; schedule?: unknown; questions?: unknown },
 ): Promise<ActionResult> {
   const user = await requireUser();
   try {
@@ -1104,6 +1037,29 @@ export async function setPodAppWatch(slug: string, on: boolean): Promise<ActionR
   }
 }
 
+/** Automatic app updates on/off for an app pod, from the pod Settings toggle. */
+export async function setPodAppAutoUpdate(slug: string, on: boolean): Promise<ActionResult> {
+  const user = await requireUser();
+  try {
+    await getPodService().setAppAutoUpdate(user.id, slug, on);
+    revalidatePath("/dashboard");
+  } catch (e) {
+    return { error: message(e) };
+  }
+}
+
+/** "Made with Podway" badge on the pod's public site, from the pod Settings toggle. Cloud only. */
+export async function setPodBadge(slug: string, on: boolean): Promise<ActionResult> {
+  const user = await requireUser();
+  if (editionOss()) return { error: "Not available in self-host." };
+  try {
+    await getPodService().setBadge(user.id, slug, on);
+    revalidatePath(`/dashboard/pods/${slug}`);
+  } catch (e) {
+    return { error: message(e) };
+  }
+}
+
 /** Fleet-updates (C): per-pod auto-update opt-out, from the pod Settings toggle. */
 export async function setPodAutoUpdate(slug: string, enabled: boolean): Promise<ActionResult> {
   const user = await requireUser();
@@ -1115,44 +1071,25 @@ export async function setPodAutoUpdate(slug: string, enabled: boolean): Promise<
   }
 }
 
-/** Fleet-updates (A): how many idle pods have an update available — drives the pods-list button's
- * visibility + count. Cloud-only (self-host updates are a host-level compose pull, not per-pod). */
-export async function getUpdatableIdleCount(): Promise<number> {
-  if (editionOss()) return 0;
-  const user = await requireUser();
-  const pin = process.env.PODWAY_INCUS_IMAGE_DIGEST ?? null;
-  try {
-    const ids = await getPodService().updatableIdlePods(user.id, pin, IDLE_UPDATE_DWELL_MS);
-    return ids.length;
-  } catch {
-    return 0;
-  }
-}
-
-/** Fleet-updates (A): start an image update on every eligible idle pod. Recomputes eligibility
- * server-side (never trusts the client). Cloud-only. */
+/** Fleet-updates (A): the bulk "Update N idle pods". The server decides from ONE plan (control-plane
+ * startBulkUpdate, fresh agent signals) and says what it did: the pods it started, and every pod it left
+ * with a plain reason. A pod left because it was busy updates by itself once idle. Cloud-only. */
 export async function updateIdlePods(): Promise<
-  { started: number; slugs: string[] } | { error: string }
+  { started: number; slugs: string[]; skipped: { id: string; name: string; reason: UpdateSkipReason }[] } | { error: string }
 > {
   if (editionOss()) return { error: "Bulk update is a cloud-only action." };
   const user = await requireUser();
   const pin = process.env.PODWAY_INCUS_IMAGE_DIGEST ?? null;
   const image = process.env.PODWAY_BASE_IMAGE;
-  if (!image) return { error: "No pod image is configured." };
+  // Full updates need the image; with no pin there are none (Quick updates only).
+  if (!image && pin) return { error: "No pod image is configured." };
   try {
-    const { started } = await getPodService().updateIdlePods(
-      user.id,
-      pin,
-      IDLE_UPDATE_DWELL_MS,
-      image,
-    );
+    // Each pod takes the same path as its own Update button: behind the image → a full update; only the
+    // bundle behind → a Quick update.
+    const quick = await bulkBundleTarget().catch(() => null);
+    const r = await getPodService().startBulkUpdate(user.id, pin, IDLE_UPDATE_DWELL_MS, image ?? "", { bundle: quick ?? undefined });
     revalidatePath("/dashboard");
-    // Return WHICH pods were claimed, not just how many. The control plane starts every eligible pod
-    // but recreates them `BULK_UPDATE_CONCURRENCY` at a time, and a pod's row flips to `updating` only
-    // when ITS recreate actually begins — so the ones still queued keep looking idle and eligible, and
-    // the button re-offers pods that are already spoken for (owner saw "Update idle pods (3)" reappear
-    // while the first 3 of 6 were mid-update, 2026-09-06). The caller needs the slugs to exclude them.
-    return { started: started.length, slugs: started };
+    return { started: r.started.length, slugs: r.started, skipped: r.skipped };
   } catch (e) {
     return { error: message(e) };
   }
@@ -1176,7 +1113,14 @@ export async function addPodAgent(slug: string, agent: string): Promise<ActionRe
 /** Poll target for the cockpit while an image update runs. */
 export async function podUpdateProgress(
   slug: string,
-): Promise<{ active: boolean; stage: string | null; startedAt: string | null; error: string | null }> {
+): Promise<{
+  active: boolean;
+  stage: string | null;
+  startedAt: string | null;
+  error: string | null;
+  operation?: import("@podway/shared/pod-operation").PodOperation | null;
+  oomLast24h?: number;
+}> {
   const user = await requireUser();
   try {
     return await getPodService().podUpdateProgress(user.id, slug);
@@ -1185,3 +1129,26 @@ export async function podUpdateProgress(
   }
 }
 
+
+/** Is this link a PUBLIC GitHub project? Used by the "Any public GitHub project" launch form (as the
+ * owner types) and again by launchPod (the trust boundary). Unauthenticated GitHub API: a rate limit
+ * or outage does not block — the pod's clone then decides. */
+export async function checkPublicGithubRepo(link: string): Promise<{ repo: string } | { error: string }> {
+  await requireUser();
+  const repo = parseGithubRepo(link);
+  if (!repo) return { error: "That doesn't look like a link to a GitHub project." };
+  try {
+    const r = await fetch(`https://api.github.com/repos/${repo}`, {
+      headers: { accept: "application/vnd.github+json", "user-agent": "podway" },
+      signal: AbortSignal.timeout(6000),
+      cache: "no-store",
+    });
+    if (r.status === 404) return { error: "No public GitHub project at that link." };
+    if (!r.ok) return { repo }; // rate-limited / GitHub down — let the clone decide
+    const j = (await r.json()) as { full_name?: string; private?: boolean };
+    if (j.private) return { error: "That project is private. Use “Your own project” for it." };
+    return { repo: j.full_name ?? repo };
+  } catch {
+    return { repo };
+  }
+}

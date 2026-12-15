@@ -10,7 +10,7 @@
 # These are the regressions this guards, in order of how they've actually bitten:
 #  1. www.<apex> must 308→apex with NO leaked internal port  (INVALID_ORIGIN bug)
 #  2. /signin must render
-#  3. the GitHub social endpoint must start OAuth, never INVALID_ORIGIN
+#  3. the social sign-in endpoint must pass the origin check, never INVALID_ORIGIN (and write no OAuth state)
 #  4. gated pages must redirect anonymous users to /signin
 set -uo pipefail
 
@@ -35,16 +35,23 @@ else bad "www/signin should 308 → $BASE/signin, got '${loc:-<none>}'"; fi
 code=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/signin")
 [ "$code" = 200 ] && pass "/signin = 200" || bad "/signin = $code (want 200)"
 
-# 3. GitHub social sign-in starts OAuth (never INVALID_ORIGIN).
+# 3. The social sign-in endpoint passes better-auth's origin check (never INVALID_ORIGIN) and accepts our
+#    canonical callback — WITHOUT starting a real OAuth flow. A real start writes a `verification` (OAuth
+#    state) row that the smoke never finishes, so every deploy used to log a fake "abandoned login"
+#    (2026-11-05: 6 rows = 6 releases). An untrusted errorCallbackURL makes the origin-check middleware
+#    refuse AFTER the origin + callbackURL pass and BEFORE any state is stored. better-auth checks Origin only
+#    when the request carries cookies (as a browser's does), so a dummy cookie makes the origin check run:
+#    verified on prod 2026-11-07 — Origin evil.example → INVALID_ORIGIN, podway.io → this code, 0 rows written.
+#    ponytail: this no longer proves the GitHub client id is set; a missing one fails the first real sign-in.
 body=$(curl -s -X POST "$BASE/api/auth/sign-in/social" \
-  -H 'Content-Type: application/json' \
-  -d '{"provider":"github","callbackURL":"/dashboard"}')
+  -H 'Content-Type: application/json' -H "Origin: $BASE" -H 'Cookie: smoke=1' \
+  -d '{"provider":"github","callbackURL":"/dashboard","errorCallbackURL":"https://smoke.invalid/"}')
 if printf '%s' "$body" | grep -qi 'INVALID_ORIGIN'; then
   bad "social sign-in returned INVALID_ORIGIN"
-elif printf '%s' "$body" | grep -q 'github.com/login/oauth/authorize'; then
-  pass "social sign-in → GitHub OAuth"
+elif printf '%s' "$body" | grep -q 'INVALID_ERROR_CALLBACK_URL'; then
+  pass "social sign-in passes the origin + callback check (no OAuth state written)"
 else
-  bad "social sign-in gave no GitHub URL: $(printf '%s' "$body" | head -c 120)"
+  bad "social sign-in gave an unexpected answer: $(printf '%s' "$body" | head -c 120)"
 fi
 
 # 4. Gated page redirects anonymous → /signin.

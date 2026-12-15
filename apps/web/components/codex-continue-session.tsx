@@ -58,18 +58,18 @@ function MobileSection({ podName }: { podName: string }) {
   return (
     <div className="flex flex-col gap-2">
       <p className="text-[12.5px] leading-relaxed text-muted-foreground">
-        Once paired, this pod appears automatically in <strong className="text-foreground">Remote</strong>.
+        Once paired, this pod appears automatically in <strong className="text-foreground">Codex</strong>.
       </p>
       <StepList>
         {[
           <>
             Open <strong className="text-foreground">ChatGPT</strong> → <Chip>☰</Chip> Menu →{" "}
-            <strong className="text-foreground">Remote</strong>.
+            <strong className="text-foreground">Codex</strong>.
           </>,
           <>
             Under <strong className="text-foreground">Projects</strong>, find{" "}
             <strong className="text-foreground">work</strong> with{" "}
-            <strong className="text-foreground">{podName}</strong> shown underneath.
+            <strong className="text-foreground">{podName}</strong> next to it.
           </>,
           <>Tap it, then start a new chat.</>,
         ]}

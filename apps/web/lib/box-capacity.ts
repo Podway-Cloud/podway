@@ -52,3 +52,15 @@ export function boxCapacity(box: BoxStats, gateGb: number | null): BoxCapacity {
     verdict,
   };
 }
+
+/**
+ * The Free RAM card's tone: low free RAM, or the box WAITING on memory (PSI avg60). Swap use alone is
+ * not a signal — a box keeps old idle pod pages in swap for weeks with 0 swap traffic (8.0 of 8.2 GB
+ * used, pressure 0, 21 GB free, 2026-11-04), and colouring that red was a false alarm.
+ */
+export function boxMemTone(freeMb: number, memPressure: number | undefined): "bad" | "warn" | undefined {
+  const psi = memPressure ?? 0;
+  if (freeMb < 12 * 1024 || psi >= 10) return "bad";
+  if (freeMb < 24 * 1024 || psi >= 1) return "warn";
+  return undefined;
+}

@@ -58,6 +58,10 @@ another status report.
 
 - **WHEN** the work register holds no actionable item and nothing is stranded
 - **THEN** the stop SHALL be allowed, because manufacturing work to appear busy is worse than idling
+- **UNLESS** the last message promises later work ("I report back when…", "next time I'm active…",
+  "let me know and I'll…", "Want me to…?") — that stop SHALL be held even with no register, because
+  nothing will wake the agent for that later (GTM pod, 2026-10-24: no register, so the hook allowed
+  every stop and never blocked once). While a background task runs, the same message is legal.
 
 #### Scenario: The wall can always be escaped
 
@@ -153,15 +157,48 @@ this whole capability keeps having. Saying so is cheaper than an owner discoveri
 - **WHEN** the per-pod settings are absent or unparseable
 - **THEN** both switches SHALL be treated as OFF
 
+#### Scenario: The dialog has a wake schedule screen and ONE unanswered-questions setting
+- **WHEN** an owner opens Agentic behavior
+- **THEN** it SHALL show Relentless, Wake to work (switch + a two-line schedule summary, e.g. "Mon–Fri ·
+  not 22:00–08:00 / 20 min → 1 h → 4 h, then every 4 h", + "Edit schedule…"), and "Unanswered questions"
+  with three choices: Wait for me; Move to my asks list after N; Pick the recommended option after P, and if
+  there is none, move to my asks list after N
+- **AND** "Edit schedule…" SHALL open a second screen in the same dialog (back arrow, Back/Done; Back drops
+  its edits) with quick picks (Steady = the old default back-off; Gentle = every day, quiet 22:00–08:00,
+  1 h → 2 h → 4 h then stop; Weekdays = Mon–Fri, quiet 22:00–08:00, 20 min → 1 h → 4 h, repeat), the step
+  list (add/remove, max 8, "after last": repeat or stop until I write), day chips, quiet hours (may cross
+  midnight), the owner's time zone (the browser's, saved with the schedule), a worked example computed by
+  the SAME code the pod-agent runs (`@podway/shared/wake-schedule`), and the "pauses after two wakes that
+  changed nothing" rule as one line
+- **AND** the row description SHALL name the questions choice alongside both switches
+- **AND** the setting SHALL be stored as `pods.relentless_settings` (`{ schedule, questions }`, migration
+  0092; NULL = never saved) and delivered in the spec's `relentless` block next to `hold`/`wake`/`autopick`;
+  `autopick` SHALL be written as `questions.mode === "pick"` so an older pod-agent (which reads only the
+  old switches) keeps picking; the server SHALL parse the input and never store garbage
+
 ### Requirement: An idle pod is woken like an owner typing "next?"
 
 When the pod's `relentless.wake` is on, the pod-agent (autopilot, every 30 s) SHALL type a "next?" wake
-into the agent only when: the agent is idle (not busy/shell) for at least 20 minutes, it is NOT waiting
-on its owner (no open question or dialog), at least 20 minutes have passed since the last wake, and fewer
-than 8 wakes happened that day. The agent judges what to do — no register is required (owner, 2026-10-11:
+into the agent only when: the agent is idle (not busy/shell) for at least the schedule's first step, it is
+NOT waiting on its owner (no open question or dialog), the wait for this wake has passed since the last
+one, the moment is not in quiet hours or on a day off (in the schedule's time zone), and fewer than 8
+wakes happened that day. Wake n (n = wakes since the owner last wrote) waits `steps[n]`; past the last step
+it repeats the last one, or stops until the owner writes. A wake that falls due in quiet hours or on a day
+off SHALL be sent at the next allowed minute. Without a saved schedule the steps are 20, 20, 40, 80, 160,
+240 minutes, repeat, every day, no quiet hours — exactly the old back-off (20, 40, 80, 160 minutes, then
+every 4 hours) — and an owner message resets it and the day's count (GTM pod,
+2026-10-24: 8 wakes 20 minutes apart used the whole day's budget by 02:27 UTC). The agent judges what to do — no register is required (owner, 2026-10-11:
 "next?" works because the agent finds work itself). Two wakes in a row after which nothing changed in
 `~/work` (git HEAD + dirty files, or the newest file times when `~/work` is not a repo) SHALL pause waking until the owner writes again. The pod rules tell the agent
 that when nothing is worth doing it asks ONE question with no "(Recommended)" option and stops.
+
+#### Scenario: Background tasks that only wait do not count as work
+- **GIVEN** the agent's turn has been quiet for 20 minutes and its status is `shell` (background tasks)
+- **WHEN** those background tasks (every descendant of the Claude process) used under 5 s of CPU in that
+  20-minute window
+- **THEN** the pod SHALL be woken with a note that waiting is not work (it is notified when a task
+  finishes); a background job that burns CPU (a crawl, a build) SHALL count as working
+(GTM pod, 2026-10-25: two "wait for the batch" tasks running 19 h and 8 h kept it unwakeable.)
 
 #### Scenario: A pod waiting on its owner is left alone
 - **WHEN** the agent has an open question or dialog
@@ -171,10 +208,31 @@ that when nothing is worth doing it asks ONE question with no "(Recommended)" op
 - **WHEN** two consecutive wakes leave `~/work` unchanged
 - **THEN** waking pauses until a new owner message appears in the transcript
 
+#### Scenario: Quiet hours and days off hold a wake
+- **GIVEN** a schedule Mon–Fri, quiet 22:00–08:00 (Europe/Paris), steps 20 min → 1 h → 4 h, repeat
+- **WHEN** the agent goes idle Friday 18:00 and the owner does not write
+- **THEN** "next?" SHALL be sent Fri 18:20 and 19:20, NOT at 23:20 (quiet hours) or over the weekend, then
+  Mon 08:00 and Mon 12:00; quiet hours follow local time across a DST change
+
+#### Scenario: An unanswered question does not freeze the pod
+- **GIVEN** the questions setting is "asks list after N" or "pick, else asks list after N" (or, with no
+  saved setting, `relentless.wake` is on and N = 20) and a question box has been open N minutes (after any
+  autopick try), unanswered
+- **THEN** the pod-agent SHALL close it ONCE with Esc (Claude Code: "User declined to answer
+  questions") and, only once the box is closed, type a note telling the agent to add the question to
+  the owner's asks list with its recommendation and continue with work that does not depend on it
+- **AND** the note SHALL name the owner's N; with "Wait for me" the box SHALL stay open for the owner
+- **AND** it SHALL never type into a box that is still open
+- **AND** idle "next?" wakes SHALL then pause until the owner writes, so the agent is never told to
+  ask again what it was just told to park (crypto sail club, 2026-11-07: defer → wake → re-ask loop)
+(GTM pod, 2026-10-24: a question in Claude Code blocks the session, so one unanswered owner decision
+stopped all work, all wakes and every scheduled job.)
+
 ### Requirement: "Always choose recommended" only answers safe questions
 
-When the pod's `relentless.autopick` is on (off by default, warned in the cockpit), the pod-agent SHALL
-answer an open AskUserQuestion only after it has waited 10 minutes with no reply, and only when EVERY
+When the questions setting is "pick" (or, with no saved setting, the pod's `relentless.autopick` is on;
+off by default, warned in the cockpit), the pod-agent SHALL answer an open AskUserQuestion only after it
+has waited the owner's P minutes (10 without a saved setting) with no reply, and only when EVERY
 question's FIRST option ends in "(Recommended)", no question is multi-select, and no question or option
 mentions a gated action (push, deploy, merge, delete, spend, publish, production, secrets…). It SHALL read
 the question box from the agent's SCREEN (Claude Code writes the question to the transcript only after it

@@ -24,7 +24,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends wireguard-tools
     && rm -rf /var/lib/apt/lists/*
 # Plain Node service (not bundled): bring the built workspace + linked node_modules.
 COPY --from=build /app /app
-COPY packages/gateway/wg-up.sh /usr/local/bin/wg-up.sh
+COPY packages/gateway/wg-up.sh packages/gateway/wg-narrow.sh /usr/local/bin/
 RUN chmod +x /usr/local/bin/wg-up.sh
 EXPOSE 8090
 CMD ["/usr/local/bin/wg-up.sh"]

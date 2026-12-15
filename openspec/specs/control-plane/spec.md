@@ -20,10 +20,13 @@ operator opens a drill-in. A pod that crashed keeps
 reading "running" and a pod that recovered keeps reading "suspended", and every consumer of status
 inherits that staleness: the control sockets and fleet health alike.
 
-The sweep SHALL cover the fleet in bounded slices rather than re-checking every pod each pass, because
-re-checking talks to the provider per pod and a large fleet would turn one timer into a burst. Coverage
-SHALL rotate so no pod is starved. A pod whose re-check fails SHALL NOT prevent the rest of the slice
-from being re-checked.
+There SHALL be exactly ONE timed reconcile pass per process (the gateway's, every 90 s by default,
+`PODWAY_RECONCILE_SWEEP_MS`; self-host's serve loop reconciles every 15 s and disables the gateway's).
+Each pass SHALL re-check every non-terminal pod, a bounded number (6) at a time, because re-checking
+talks to the provider per pod and a large fleet must not become one burst. Two passes SHALL NOT run at
+once: a tick that finds a pass still running is skipped. A pod whose re-check fails SHALL NOT prevent the
+rest of the pass. (Until 2026-12-04 a second, rotating 10-pods-a-minute sweep ran the same per-pod work
+on top of the full pass — about a fifth of the gateway's reconcile load for no extra coverage.)
 
 Terminal states SHALL be excluded — there is nothing to learn about a pod that is gone.
 
@@ -32,10 +35,11 @@ Terminal states SHALL be excluded — there is nothing to learn about a pod that
 - **WHEN** a running pod stops responding and nobody opens a dashboard
 - **THEN** a later sweep SHALL re-check it and correct its status
 
-#### Scenario: A fleet larger than one slice
+#### Scenario: A fleet larger than the concurrency bound
 
-- **WHEN** more pods exist than a single sweep re-checks
-- **THEN** successive sweeps SHALL continue through the fleet and wrap around
+- **WHEN** more pods exist than are re-checked at once
+- **THEN** one pass SHALL still re-check all of them, in batches, and a tick that lands while that pass
+  is running SHALL be skipped rather than start a second pass
 
 ### Requirement: Pod persistence via a store abstraction
 
@@ -181,9 +185,10 @@ is spent the same whether it is many small pods or one large one.
 The BOX has a ceiling too. Podway OVERCOMMITS by design — idle pods use far less than their size — so
 `PODWAY_BOX_RAM_GB` (cloud) is an overcommit ceiling well above the box's physical RAM (250 GB on the
 128 GB box = 2×, 2026-09-28), not a 1:1 cap. A launch, resume, or resize that would push the RAM
-promised across ALL active pods (provisioning, running, waking) past it SHALL be refused with
-`capacity_limit` — for every account, admins included. A resize down always fits. Unset (self-host)
-means no box gate. Overcommit only holds while idle pods return memory to the box (guest-memory-return).
+promised across the active pods (provisioning, running, waking) ON THAT POD'S BOX past the box's
+ceiling SHALL be refused with `capacity_limit` — for every account, admins included. A resize down
+always fits. Unset (self-host) means no box gate. Overcommit only holds while idle pods return memory
+to the box (guest-memory-return).
 
 A pod spends budget UNLESS it is **suspended** — a suspended pod has released its compute, so its RAM
 is free for another pod (and resuming it needs it back). error/gone pods hold none.
@@ -191,7 +196,7 @@ is free for another pod (and resuming it needs it back). error/gone pods hold no
 The budget SHALL depend on whether the account has a card on file, because a carded account pays per
 pod beyond its free credit and so must not be hard-blocked at the free-tier ceiling:
 
-- **No card** (or Stripe not configured): the free-tier budget (`ACCOUNT_RAM_GB`, code default 16 GB). **Cloud prod sets `PODWAY_ACCOUNT_RAM_GB=1`** (owner, 2026-10-07, with open sign-up): a no-card account can run ONE Mini; a card unlocks the carded budget. Without it, a stranger could run 16 GB free for the ~7-day dunning window. **Campaign-lead pass:** a no-card account whose first-touch `ref` starts with `email-` gets 2 GB (one Small) instead (`apps/web/lib/account-limits.ts`); the ref comes from a public link, so it is spoofable — owner accepted.
+- **No card** (or Stripe not configured): the free-tier budget (`ACCOUNT_RAM_GB`, code default 16 GB). **Cloud prod sets `PODWAY_ACCOUNT_RAM_GB=2`** (owner, 2026-10-18; was 1 since 2026-10-07): a no-card account can run ONE Small — the free first pod — and may hold only that one pod, running or suspended (web launch action, `freePodTaken`); a card or any credit unlocks the carded budget. Without a low cap, a stranger could run 16 GB free for the ~7-day dunning window. (The `email-*` campaign-lead pass to 2 GB is now the default for everyone.)
 - **Card on file:** the higher carded budget (`CARDED_RAM_GB`, default 64 GB) — a generous ceiling
   that still guards against a runaway bill from a mistake, not a hard product limit.
 - **Admin or self-host:** unbounded.
@@ -238,6 +243,90 @@ count against another's.
 - **WHEN** an exempt account launches, resumes, or resizes pods
 - **THEN** the RAM budget SHALL NOT limit it
 
+### Requirement: Pods are placed on and gated per Incus box
+
+Each Incus box SHALL be a provider: box 1 is `incus` (`PODWAY_INCUS_*`,
+`PODWAY_BOX_RAM_GB`), further boxes are listed in `PODWAY_INCUS_BOXES` and named `incus-<id>`
+(`PODWAY_INCUS_<ID>_URL`, optional `_CLIENT_CERT`/`_CLIENT_KEY`/`_REGION` falling back to box 1, and
+`_RAM_GB` = that box's ceiling). A pod's `provider` column is its box; a pod whose provider is unknown
+counts as box 1. Each box's gate counts only its own pods. Every box runs the same pinned image.
+A NEW pod lands on the first box with room under its ceiling among: the box of the owner's newest pod
+(an account's pods stay together), then the boxes in `PODWAY_NEW_POD_BOXES` order (box ids or provider
+names; an unknown one is ignored; unset means box 1). An account with no pods just walks that order. When
+no candidate has room the pod is refused with the capacity error. A suspended pod SHALL resume only on its
+own box; when that box is full the resume is refused with "This server is full right now; we're moving
+pods to a new server — try again later or contact support". "Room" is RAM only: promised vCPUs do NOT gate placement (owner, 2026-12-14: most pods are idle, and per-pod CPU weights on the box keep a busy pod from starving the rest). With one box configured, placement is always box 1
+and the gate counts every active pod — the pre-multi-box behaviour. Pods change box only through the admin
+move tool (below).
+
+#### Scenario: Two boxes are gated and filled separately
+
+- **WHEN** box 1 is at its ceiling, `PODWAY_NEW_POD_BOXES` lists box 1 then box 2, and a new account launches
+- **THEN** the pod SHALL land on box 2 (box 1's pods do not count against box 2's ceiling)
+- **AND** an account that already has pods on box 1 SHALL land on box 1 while it has room, and on box 2 once box 1 is full
+- **AND** with every box full the launch SHALL be refused with the capacity error
+
+#### Scenario: Resume on a full box
+
+- **WHEN** a suspended pod's box is at its ceiling and its owner resumes it
+- **THEN** the pod SHALL stay on its box and the resume SHALL be refused with the "This server is full right now" message
+
+### Requirement: Every Incus box serves its own image, bundles and health
+
+Every box SHALL hold the promoted pod-base image under the same fingerprint and alias: the promote step
+copies it to every box listed in `scripts/incus/boxes.txt` over SSH as `builder@<host>` (`incus image
+export` on box 1, `rsync`, `incus image import` there; a box already holding the fingerprint is skipped) and SHALL refuse to move `pod-base` anywhere
+unless the image is on every box; then `pod-base` moves on each. App bundles are uploaded to every box
+before they are recorded, and a box with `PODWAY_INCUS_<ID>_BUNDLE_URL` has its pods fetch bundles from
+that URL (else `PODWAY_BUNDLE_BASE_URL`). Image pruning applies the same keep rule on every box. The
+gateway probes every box's Incus API: losing box 1 restarts the gateway as before; losing any other box
+SHALL only alert ops. An admin MAY pin a new pod to a configured box at launch (the box gate still
+applies; anyone else's pick is ignored); admin pages show each pod's box once there is a second box.
+On the Fly side, a WireGuard config with more than one peer has box 1's `10.77.0.0/24` claim narrowed
+to `10.77.0.1/32`. `bootstrap-box.sh` finds its pool disks by content: OS on md RAID1 = a partition on
+both disks; OS on one plain disk = a partition after the OS mirrored with the whole other, empty disk.
+With an empty `boxes.txt` and no `PODWAY_INCUS_BOXES`, all of this is the one-box behaviour.
+
+#### Scenario: A second box is down
+
+- **WHEN** the gateway cannot reach box 2's Incus API for several checks in a row
+- **THEN** ops SHALL get one alert naming that box
+- **AND** the gateway SHALL NOT restart
+
+#### Scenario: The image did not reach every box
+
+- **WHEN** promote cannot find the new image on a box listed in `boxes.txt`
+- **THEN** promote SHALL fail and `pod-base` SHALL stay where it was on every box
+
+### Requirement: An admin can move a pod from box 1 to another box
+
+`scripts/incus/move-pod.sh <pod> <box> [--dry-run]` (logic: control-plane `pod-move.ts`) SHALL move one pod
+from box 1 to a box in `boxes.txt`, run by an operator, never by the app. Box 1 streams `zfs send` of the
+instance's datasets (config, root disk, every custom volume) over SSH to `zfs recv` on the target: a full
+send while the pod still runs (or earlier, `--presync-only`; pre-syncs wait under `podbay/movein` on the
+target, invisible to recover, so many pods can be pre-synced at once), then — with the row marked `updating`,
+`maintenanceKind = "move"` — stop, an incremental send of what changed, and `incus admin recover` on the
+target registers the pod from its own backup (its datasets renamed into place first, and only if every
+dataset holds the final snapshot) (same name, config, MAC; refused if recover would import
+anything else). `pods.provider` becomes the target, a running pod is started there and must pass the
+pod-agent and app health check; a suspended pod is copied and left stopped. The source is renamed `<pod>-moved-<yyyymmdd>`, stopped, with autostart off,
+and kept. Any failure before the target is healthy puts the pod back on box 1 (provider back, source
+started). `rollback` does the same later (writes made on the target are not carried back); `cleanup`
+deletes the kept source and its volumes, refused for 3 days unless forced. While a move holds the row,
+hung-update recovery, the dormant maintenance wake and any wake (owner or admin) SHALL leave the pod alone.
+The gateway needs no step: it resolves the pod's box from the row on every request.
+
+#### Scenario: The moved pod does not come up
+
+- **WHEN** a running pod's copy on the target fails its health check
+- **THEN** the target copy SHALL be stopped, `pods.provider` set back to box 1, the source started
+- **AND** the maintenance flags cleared and the source NOT renamed
+
+#### Scenario: Recovery sweeps during a move
+
+- **WHEN** a pod has been marked `move` for longer than the hung-update window
+- **THEN** the hung-update sweep SHALL NOT wake it, and a wake request SHALL be refused
+
 ### Requirement: Lifecycle policy selection
 
 A pod SHALL carry a lifecycle policy chosen at launch (defaulting to the environment's default).
@@ -272,6 +361,17 @@ the UI must keep showing it across refreshes), delegate teardown to the provider
 - **WHEN** provider teardown throws during destroy
 - **THEN** the record SHALL be left in `destroying` (not resurrected) so an idempotent retry can
   complete it
+- **AND** destroy SHALL retry the provider teardown once (after `DESTROY_RETRY_MS`) before giving up:
+  a teardown racing the pod's own stop/start can fail half-way (Incus destroyed the root disk but kept
+  the instance record, 2026-11-23), and a second delete of that half-deleted instance succeeds
+
+#### Scenario: Reconcile never overrides a pending destroy
+
+- **WHEN** a pod is `destroying` — including when a reconcile read the row as `waking`/`running`
+  BEFORE the Delete landed and then saw destroy's force-stopped VM
+- **THEN** reconcile SHALL NOT write any status (no `suspended`, no crash restart): it returns early on
+  a `destroying` row and re-reads the row right before writing a transition, so Delete always wins
+  (QA 2026-11-23: Delete 3 s after Resume came back `suspended`, for good)
 
 ### Requirement: Resize a pod's compute tier
 
@@ -290,6 +390,16 @@ A resize of a SUSPENDED pod SHALL do neither (no live agent, no reachable machin
 - **WHEN** an owner resizes a pod to a smaller tier
 - **THEN** the pod SHALL adopt the new size's CPU/RAM but retain the larger of its current and the
   new tier's disk, and a `resized` event SHALL be emitted
+
+#### Scenario: Same size grows a disk below its tier
+
+- **WHEN** a pod's disk is smaller than its own tier's disk (it was created before that tier's disk grew)
+  and the owner applies the SAME size
+- **THEN** the resize SHALL run and grow the disk to the tier's disk; the cockpit SHALL show the real
+  disk size, offer "Grow disk to N GB" in the resize dialog, and NOT label it "No change"
+- **AND** `startPodResize` (what the cockpit calls) SHALL treat it as a no-op only when the size is the same AND
+  the disk already has the tier's disk (2026-10-20: a same-size no-op swallowed "Grow disk" and ogo.co.il
+  prod stayed at 40 GB)
 
 #### Scenario: Resize is rejected mid-transition
 
@@ -336,6 +446,9 @@ fail the image update — the pod simply keeps its existing layer.
   leaving the pod stopped and the cockpit wedged on "Updating" indefinitely
 - **AND** an update still within the stale window SHALL NOT be disturbed, so a legitimately slow
   recreate is never interrupted
+- **AND** the sweep SHALL try one pod at most once a minute and never twice at once, and SHALL try its own
+  wake at most 3 times per pod; the gateway's maintenance sweeps SHALL NOT overlap. On 2026-12-01
+  overlapping sweeps woke one hung pod every few seconds while incusd was down
 
 #### Scenario: A pod waiting its turn in a batch update says so
 
@@ -354,8 +467,8 @@ fail the image update — the pod simply keeps its existing layer.
 
 ### Requirement: Machine recreates are bounded GLOBALLY, not per caller
 
-Every operation that recreates a pod's machine — an image update and a resize alike — SHALL pass
-through one admission gate shared by all callers, so the number running at once is bounded no
+Every operation that recreates a pod's machine — an image update, a resize and an app-bundle switch
+alike — SHALL pass through one admission gate shared by all callers, with a limit of TWO, so the number running at once is bounded no
 matter how many owners, batches, admin sweeps and one-off actions are in flight.
 
 A per-CALL cap does not achieve this and must not be mistaken for it. Two owners each running a
@@ -369,7 +482,8 @@ leaked slot is permanent and therefore worse than the contention the gate exists
 gate SHALL delay work, never drop it: every admitted recreate eventually runs.
 
 The bound is per PROCESS, which is global only while exactly one process performs recreates. That
-holds today (`podway-web` runs a single machine and owns every entry point). If more than one
+holds only per process today: `podway-gateway` (one machine) runs every AUTOMATIC update, `podway-web`
+(one machine) runs the owner's and admin's clicks — so the box can see two per process. If more than one
 process can recreate, the bound must move to a durable lease — raising the limit is not a fix.
 
 #### Scenario: Two owners run a bulk update at the same time
@@ -387,6 +501,35 @@ process can recreate, the bound must move to a durable lease — raising the lim
 
 - **WHEN** one owner's fleet sweep is queued ahead of another owner's single update
 - **THEN** waiters SHALL be admitted in arrival order, so the single update is not starved
+
+#### Scenario: The owner's own single Update click
+- **WHEN** the owner clicks Update (image or app bundle) on one pod while automatic work holds both slots
+- **THEN** it SHALL start at once (it bypasses the wait) but SHALL still hold a slot, so queued automatic
+  work waits for it
+
+### Requirement: Automatic updates wait for a healthy box and start staggered
+
+Every AUTOMATIC recreate or bundle switch — the night image run, the night bundle run, the update-when-idle
+and update-when-ready sweeps, and the same-night retry — SHALL hold a global admission slot for the whole
+update (handoff, recreate, bundle) and SHALL then take a turn: turns are granted one at a time, at least
+60 s apart, and only while the provider reports the box healthy — host MemAvailable at least 8 GB
+(`PODWAY_UPDATE_MIN_AVAIL_MB`) and the host API answering within 5 s. An unhealthy box is polled every
+30 s; still unhealthy after 20 min, that pod and every automatic update for the next 3 h SHALL be skipped
+with a quiet `update_deferred` event (meta `reason: "box_busy"`, `touched: false`): no banner, no
+same-night retry, and it SHALL NOT count toward the 3-night owner email. A provider with no host-health
+read (self-host `LocalProvider`) is only staggered. Rationale: on 2026-12-01 the night run recreated 8
+pods at once (per-owner lanes, owners in parallel); box load went 16 → 343, incusd timed out and was
+restarted, and every pod was unreachable for 15 min.
+
+#### Scenario: Eight owners' night runs at once
+- **WHEN** eight owners' night runs each start an idle update at the same time
+- **THEN** no more than two recreates SHALL run at once, starts SHALL be at least 60 s apart, and every
+  pod SHALL still be updated
+
+#### Scenario: Low memory on the box
+- **WHEN** the box reports less than 8 GB available for 20 minutes
+- **THEN** the pod SHALL NOT be touched, a `update_deferred` (reason `box_busy`) SHALL be recorded, and
+  the remaining automatic updates that night SHALL be deferred at once
 
 ### Requirement: Encrypted app-secret management
 
@@ -480,6 +623,23 @@ un-migrated or in-flight history still resolves correctly.
 - **WHEN** reconciliation detects a running or suspended transition it did not itself cause
 - **THEN** it SHALL emit the corresponding lifecycle event so the timeline reflects reality
 
+### Requirement: Previews and terminal connects never wait on a live provider check
+
+The gateway's hot paths — every preview request (slug and custom domain alike) and every terminal
+connect, including the brief wait for a waking pod — SHALL decide from the stored record (status,
+ownership) and the provider's cached pod address, and SHALL NEVER await a live provider
+verification. A pod the single-pod read would reconcile (a `waking` pod, or a `running` pod still
+onboarding with no session URL) SHALL instead be reconciled in the background, at most one
+reconcile per pod in flight however many requests ask. Until 2026-12-13 every request to an
+onboarding pod (most app pods) re-verified the pod against Incus inline: ~0.1 s on box 1, 7-12 s on
+the Phoenix box (several ~150 ms round trips per request).
+
+#### Scenario: A slow box does not slow a preview
+
+- **WHEN** a running pod has no session URL yet and its box answers slowly
+- **THEN** its preview and terminal connect SHALL answer from the stored status without waiting for
+  the box, and one background reconcile SHALL refresh the record
+
 ### Requirement: Automatic config-drift reconciliation
 
 The control plane SHALL keep a running pod's config layer in sync with its environment's CURRENT
@@ -500,6 +660,11 @@ The delivery SHALL be best-effort and MUST NOT fail reconciliation; an env that 
 SHALL be skipped (nothing delivered, nothing recorded). A pod whose refresh keeps failing SHALL be
 rate-limited so it is not re-attempted on every sweep. This behavior replaces any manual "sync
 config" action.
+
+The sweep MAY reuse a resolved layer per (environment, relentless hold) for up to 10 minutes instead of
+re-reading the env's `.claude` tree for every pod on every pass: the env tree ships in the gateway image,
+so in production it only changes with a deploy (a new process starts with nothing cached). An explicit
+refresh SHALL resolve from disk and update the reused layer.
 
 #### Scenario: Fresh pod is baselined without a delivery
 
@@ -526,8 +691,13 @@ config" action.
 
 ### Requirement: Interrupting lifecycle actions request a handoff first
 
-Update and suspend SHALL, after the owner confirms and before the provider recreates or stops the
-instance, make a best-effort request for a handoff note from each live agent window. The request
+Update (image AND quick/bundle — the bundle switch restarts the pod-agent, which ends the agent's
+background tasks; owner, 2026-11-11) and suspend SHALL, after the owner confirms and before the provider
+recreates, stops the instance or switches the bundle, make a best-effort request for a handoff note from
+each live agent window. The request SHALL ask the agent to list its running background tasks and restart
+them afterwards, and to move any always-on server into `podway startup`. The night idle-update SHALL treat a
+`shell` status whose session file has been quiet for the whole dwell as idle (an older pod-agent's idle
+Claude with a background task). The request
 SHALL be bounded by a timeout and SHALL be isolated from the lifecycle action: any failure, timeout,
 or absence of a running agent SHALL be logged and ignored, and the action SHALL proceed exactly as
 it does without this feature.
@@ -612,20 +782,46 @@ stayed broken (2026-09-07).
 ### Requirement: A frozen pod becomes a visible, alerted event
 
 When a pod's VM is running but its agent has not answered for 10 minutes, the control plane SHALL record
-a `pod_unresponsive` event on the pod's timeline and SHALL send an ops alert, once per episode; when the
-agent answers again it SHALL record `pod_responsive_again` and alert the recovery. Rationale: on
-2026-09-29 three frozen guests showed "resuming…" for hours with no error and no alert.
+a `pod_unresponsive` event on the pod's timeline, once per episode; when the agent answers again it SHALL
+record `pod_responsive_again`. Ops is alerted at once only where the provider cannot force-restart (self-host);
+elsewhere the restart below decides (ops-alert-noise, 2026-12-02: "FROZEN" then "answers again" a minute later
+was noise). A recovery line is sent only after an alert went out for that freeze and it lasted over 30 minutes.
+Rationale: on 2026-09-29 three frozen guests showed "resuming…" for hours with no error and no alert.
 
 #### Scenario: A frozen guest
 - **GIVEN** a pod whose VM runs and whose agent never answers
 - **WHEN** 10 minutes pass
-- **THEN** exactly one `pod_unresponsive` event and one ops alert SHALL be produced
+- **THEN** exactly one `pod_unresponsive` event SHALL be recorded, and an ops alert only without a forced restart
+
+### Requirement: A frozen pod is restarted once, then the owner is told
+
+A pod frozen for 10 minutes (VM running, agent silent) SHALL be force-restarted ONCE through the provider
+(`incus restart --force`) — inside the global admission gate, only when the box-health read is healthy,
+and at most once per pod per 2 hours — and a `pod_auto_restarted` event SHALL be recorded; it is NOT
+alerted on its own but listed in the 08:00 UTC daily digest. When 3 or more pods are frozen at once the box
+itself is sick (an incusd outage): nothing SHALL be restarted; the box watchdog owns that. Whenever Podway does
+NOT restart a frozen pod (box sick or unhealthy, or frozen again within 2 hours of its restart) ops SHALL be
+alerted once per freeze with the reason. If the pod still does not answer 10 minutes after the restart, a
+`pod_still_unresponsive` event SHALL be recorded, ops alerted, and the owner emailed ("<pod> stopped
+answering"; Open the pod), at most once per pod per 24 hours. A provider without a forced restart
+(self-host) only reports. Rationale: on 2026-12-01 a pod stayed frozen on "Resuming…" after the overload
+until ops restarted it by hand an hour later.
+
+#### Scenario: Frozen on a healthy box
+- **GIVEN** one pod frozen for 10 minutes and a healthy box
+- **THEN** it SHALL be force-restarted exactly once; still frozen 10 minutes later, the owner SHALL be
+  told once and no second restart SHALL happen within 2 hours
+
+#### Scenario: Many pods frozen, or the box unhealthy
+- **WHEN** 3 or more pods are frozen at once, or the box-health read is unhealthy
+- **THEN** no pod SHALL be restarted, and ops SHALL be told once per freeze why not
 
 ### Requirement: Possible-abuse usage alerts
 
 For each running pod, the reconcile loop SHALL sample the host-measured CPU time and the bytes the VM
-sent. It SHALL send an ops alert (and record a `pod_usage_alert` event) when CPU use is at least 90% of
-the pod's vCPUs over 2 hours (e.g. mining), or when the pod sent at least 5 GiB in 1 hour (e.g. spam).
+sent. It SHALL send an ops alert naming the pod (and record a `pod_usage_alert` event) when CPU use is at
+least 80% of the pod's vCPUs over 30 minutes (mining, or a pod hogging the box's CPU; it was 90% over 2 hours
+before box CPU isolation, 2026-12-14), or when the pod sent at least 5 GiB in 1 hour (e.g. spam).
 Each pod and kind SHALL alert at most once per 24 hours. It SHALL only alert, never throttle or suspend:
 the owner decides. A counter reset (VM restart) SHALL NOT produce an alert.
 
@@ -643,8 +839,10 @@ down), no container is restarting/dead/paused/crashed, and the home disk is unde
 in a row SHALL trigger the safe fix (unpause, start missing, restart the stack; data volumes kept), a
 re-check, ONE email to the owner (what broke, what was done, back or not), and a message that wakes the
 agent to find the root cause. A restart that did not fix it SHALL send one "back up" email on recovery.
-A full disk SHALL warn (email + agent message) at most once a day and never restart. Incident state is in
-memory (a gateway restart during an outage may repeat one email).
+A full disk SHALL warn (email + agent message) at most once a day and never restart. An open incident
+(`pods.app_down_since`, cleared on recovery) and the last disk warning (`pods.app_disk_warned_at`, claimed
+with a conditional update before the email) are durable, so a gateway deploy during an outage SHALL NOT
+restart the app again or repeat the "down" or disk email; only the failed-check count is in memory.
 
 #### Scenario: A hung app is restarted and the owner is emailed
 
@@ -652,16 +850,166 @@ memory (a gateway restart during an outage may repeat one email).
 - **THEN** Podway restarts the app, re-checks, emails the owner "<App> was down — Podway restarted it",
   and messages the agent to find the cause; no further email while it stays healthy
 
+#### Scenario: A gateway deploy during a long outage
+
+- **WHEN** an app is still down after Podway's restart (incident open) and the gateway is redeployed
+- **THEN** the new gateway does not restart the app or email "down" again; the owner gets one "back up"
+  email when it recovers
+
+### Requirement: Automatic app updates — Podway applies a SAFE app version weekly, without the agent
+
+The gateway SHALL, once a week per running app pod whose `app_auto_update` is on (default on; the owner
+switches it per pod in Settings → Automatic app updates, next to Watch app), in the owner's 01:00–02:00
+local hour (`night_update_tz`, UTC when unknown — clear of the 03:00–05:00 pod-image night update), run
+the app engine's `check-upgrade` in the pod as `dev` (`~/work/bin/app-admin.sh`). Only on `ADVICE: SAFE`
+SHALL it run `safe-upgrade <image:tag>` with the image the advice names (a plain image reference only);
+RISKY, WAIT, REVIEW, UNKNOWN and UP TO DATE SHALL be logged and nothing else. It SHALL NOT run while the
+pod is not running, is updating, resizing or queued for an update, or while the app is down (app watch
+counts a failed check, or a fresh health check fails). The last check time is stored on the pod
+(`app_update_checked_at`) and written BEFORE the upgrade, so a gateway restart never repeats it that week.
+While the upgrade runs, app watch skips the pod. Per result: upgraded (exit 0) → one email "<App> updated
+<old> → <new>"; rolled back healthy (3) → one email "<App> update to <new> failed its health check —
+rolled back to <old>, nothing lost" and an agent message; pull failed (2) → log only; rollback unhealthy
+(4) → email, ops alert and agent message; any other result (e.g. the 30-minute wait ran out) → ops alert
+only. Each upgraded / rolled-back / failed result SHALL record an `app_auto_update` pod event (meta
+`result`, `from`, `to`) shown on the activity timeline. Cloud only: app envs do not exist on self-host,
+and the self-host `serve` daemon runs no app watch or auto-update timer (the row only renders for app pods).
+
+#### Scenario: A settled patch release is applied at night
+- **WHEN** an app pod's weekly check says `ADVICE: SAFE` for 5.38.0 while it runs 5.37.0
+- **THEN** Podway runs `safe-upgrade` (snapshot first), the app passes its health check, and the owner gets
+  one email "Gatus updated v5.37.0 → v5.38.0"; the same night's later passes do nothing
+
+#### Scenario: A new major version waits for the owner
+- **WHEN** the check says `ADVICE: RISKY` (or WAIT / REVIEW)
+- **THEN** nothing is upgraded and no email is sent; the agent's weekly report still covers it
+
+#### Scenario: The new version fails its health check
+- **WHEN** the upgraded app does not come up healthy and the engine rolls back (exit 3)
+- **THEN** the app runs the old version with its data, and the owner gets one "rolled back … nothing lost" email;
+  the email mentions the AI admin (and Podway messages it) only when an agent is signed in on the pod
+- **AND** Podway SHALL NOT try that version on that pod again (it waits for a newer SAFE version)
+
 ### Requirement: Custom-domain certificate watch
 
 The gateway SHALL, daily, complete a real TLS handshake with every active custom domain and email the
 owner (at most once a day per domain) when the certificate is invalid, expired, or has under 14 days left
-(Fly renews ~30 days ahead, so this means renewal failed).
+(Fly renews ~30 days ahead, so this means renewal failed). The last warning is durable
+(`custom_domains.cert_warned_at`, claimed with a conditional update before the email, cleared when the
+certificate is fine), so a gateway deploy SHALL NOT re-send it within the day.
 
 #### Scenario: Renewal failed
 
 - **WHEN** an active custom domain's certificate has 3 days left
-- **THEN** the owner gets one email that day naming the domain and what to do; none once it renews
+- **THEN** the owner gets one email that day naming the domain and what to do — also across gateway
+  deploys that day; none once it renews
+
+### Requirement: Custom-domain uptime — Podway opens each live domain from outside
+
+The gateway (cloud only) SHALL, every 5 minutes (`PODWAY_DOMAIN_UPTIME_MS`, 0 = off), GET
+`https://<domain><path>` for every `active` main custom domain (no `redirect_to`) of a `running` pod, with a
+10 s budget for the whole answer (headers and body), redirects not followed. `<path>` is the owner's
+cockpit setting (`custom_domains.uptime_path`, default `/`); `uptime_expect_status`, when set, is the only
+healthy status. A check is unhealthy on no answer in 10 s, a status outside 2xx/3xx (or not the expected
+one), or an answer slower than 5 s. Checks run at most 4 at a time and a round still running when the next
+is due is skipped, never stacked. Per-domain state (last check, failure run, open incident, 24 h history)
+is `custom_domains.uptime`, so a deploy continues it.
+
+- 2 unhealthy checks in a row SHALL open an incident: an `uptime_down` pod event (a cockpit banner until a
+  later `uptime_up`) and one owner email — at most one per pod per 24 h, gated on an emailed `uptime_down`
+  in `pod_events` (durable across deploys). Email: what failed, since when (owner's timezone), one action.
+- The first healthy check SHALL close it with an `uptime_up` event, and a "back up" email only when the
+  owner was emailed about it and it lasted over 10 minutes.
+- When >= 3 checked domains, or >= 2 that are at least half of those checked, fail in the same round, it is
+  a platform problem: that round SHALL NOT open or close any incident or email any owner, and ONE ops alert
+  (`opsText`, with a "What to do:" line) goes out per episode, plus a resolved line when it lasted > 30 min.
+- The cockpit Settings tab SHALL show an "Uptime" row under a live custom domain: last check status and
+  response time, 24 h uptime %, when it was checked, an open incident, and the checked address; "Check
+  path…" sets the path and expected status (validated: starts with `/`, no spaces; status 100–599).
+
+#### Scenario: The site is down
+
+- **WHEN** dedistock.com answers in 7.1 s on two checks in a row while other domains are fine
+- **THEN** the owner gets one "dedistock.com is down" email, the cockpit shows a banner and a red "Down"
+  tag; a second incident the same day is on the timeline with no email
+
+#### Scenario: The gateway is the problem
+
+- **WHEN** 4 of 6 domains fail the same round (2026-12-03 05:00–06:45Z: the gateway was CPU-throttled)
+- **THEN** no owner is emailed, no incident opens, and ops gets one alert naming the gateway
+
+### Requirement: Certificate failures are logged, and DNS is re-checked while verifying
+
+Certificate calls to the edge (issue, state) SHALL never fail a domain on a transient error, but SHALL
+log every failure (`custom_domain_cert_issue_failed` / `_state_failed` with the host and the error); "no
+certificate yet" is not a failure. The poller SHALL re-check DNS for a `verifying` domain on every pass,
+so records changed back (e.g. an A record pointed at the old host) turn it into an `error` with the reason,
+instead of "Verifying" forever. The web and gateway apps' `FLY_API_TOKEN` SHALL be a token that can manage
+certificates on the edge app (`PODWAY_DOMAIN_EDGE_APP`, default `podway-gateway`). (2026-10-18: a token
+that could not see the gateway app left every domain on "Verifying" for weeks, with no error shown.)
+
+#### Scenario: A token that cannot see the edge app
+- **WHEN** the edge answers "Could not find App"
+- **THEN** the gateway log shows `custom_domain_cert_state_failed` with that message, and the domain stays
+  verifying (not an owner-facing error)
+
+### Requirement: A new domain waits for DNS before it is an error
+
+When a DNS check finds a custom domain's records missing or not pointing at the edge, `verify` SHALL keep the
+domain `pending` (no error) while it is under 60 minutes old (`DNS_WAIT_MS`) and has never verified. Only
+after that, or once it had verified and its records then broke, SHALL it become `error`, with an error that
+names the record and how to fix it (e.g. "Your CNAME isn't pointing to us. Check that the CNAME below is
+saved with this exact Name and Target. On Cloudflare, set it to DNS only."). A certificate failure is an
+`error` at once. The gateway poller re-checks `pending` domains every minute, the open wizard every 15 s.
+(2026-12-13: a creator saw a red "CNAME isn't pointing to us yet" on video; it went live 2 minutes later.)
+
+#### Scenario: Records not there yet, then still not there an hour later
+- **WHEN** the owner adds `pod.example.com` and the first checks find no CNAME
+- **THEN** the domain stays `pending` with no error; checked again 61 minutes after it was added, it is
+  `error` with the CNAME reason and fix
+
+### Requirement: Custom-domain DNS is read from the authoritative nameservers
+
+Domain verification SHALL query the zone's authoritative nameservers directly (the zone is the first name,
+walking up from the queried one, that has NS records; cached in memory for 5 minutes), not the host's
+caching resolver, and SHALL fall back to the system resolver when that path fails (no zone, no nameserver
+address, timeout, refusal). An authoritative "no such record" is the answer, not a reason to fall back.
+(2026-10-28: the first check ran before the owner made the records, the caching resolver kept that
+"not found" for the zone's 30-minute negative TTL, and a correctly set-up domain sat unverified.)
+
+#### Scenario: Records created after the first check
+- **WHEN** the owner adds a domain, Podway checks it at once (nothing there yet), and the owner then creates the records
+- **THEN** the next poller pass sees them, regardless of any cached negative answer
+
+### Requirement: Owner and agent are told when a domain goes live
+
+When the background poller moves a custom domain to `active`, the gateway SHALL email the owner once
+("<host> is live": it serves <pod name> over HTTPS, with a link to the pod's domain page) and send the
+pod's agent one platform message that the domain is live and nothing more is needed. Both are
+best-effort and independent; neither can change the domain. A domain the owner activates with Re-check in
+the wizard sends neither (they are watching it). Cloud-only: the poller runs only where the edge is configured.
+
+#### Scenario: A domain goes live with nobody watching
+- **WHEN** the poller finds the certificate issued for a verifying domain
+- **THEN** the owner gets one email and the pod's agent one message; the next pass sends nothing
+
+### Requirement: Every custom-domain removal is recorded
+
+Every removal of a custom domain (`CustomDomainService.remove`, which `removeForPod` also uses when a pod
+is deleted) that actually deletes a row SHALL write a `pod_events` row of type `domain_removed` with meta
+`{ hostname, by, at }` (`by` = the removing user's id, or `pod_deleted`), log a structured
+`domain_removed` line, and send an ops alert "Custom domain removed: <hostname> from pod <name> (<slug>)
+by <owner name | pod deleted>". The event shows in the pod's Activity tab. Recording is best-effort: a
+failure is logged and never undoes or blocks the removal. (2026-11-29: school.mgorsky.net's domain and
+certificate disappeared with no record of who or when.)
+
+#### Scenario: The owner removes a domain
+- **WHEN** the owner removes app.acme.com from their pod
+- **THEN** the pod's events gain `domain_removed` with that hostname and the owner's id, and ops gets one alert naming the owner
+
+#### Scenario: A pod is deleted
+- **WHEN** a pod with a custom domain is deleted
+- **THEN** the event's `by` is `pod_deleted` and the alert ends "by pod deleted"
 
 ### Requirement: App admin log, weekly upkeep and report
 
@@ -669,9 +1017,27 @@ Every app pod's engine (`app-admin.sh`) SHALL keep `~/work/admin-log.md`: each d
 (and rollback), restore, upkeep, and each change the agent logs with `app-admin.sh log`, with time, why
 and how to undo it. `upkeep` SHALL reclaim only rebuildable space (dangling images, build cache,
 snapshots past the newest 10 and older than 14 days) and VACUUM ANALYZE Postgres; `report` SHALL print
-health, version, snapshots, disk and the week's changes. First deploy SHALL register a durable
-`podway schedule` job, "Weekly app report" (Mondays 09:00 UTC), that runs upkeep + report and sends the
-owner one short report with upgrade advice; it never upgrades.
+health, version, snapshots, disk and the week's changes. `upkeep` runs unattended: no prompts, each
+step best-effort (a failed VACUUM is logged, not fatal), exit 0 unless the app dir has no `app.manifest`.
+First deploy SHALL register two durable `podway schedule` jobs, each only when missing (a re-run never
+doubles them): "App upkeep" (id `app-upkeep`, Mondays 04:00 UTC), an EXEC job running
+`APP_ADMIN_DIR=~/work ~/work/bin/app-admin.sh upkeep` that the pod-agent runs itself, so upkeep happens on
+every app pod with or without a signed-in agent and alerts only on failure; and "Weekly app report"
+(Mondays 09:00 UTC), a CHAT job that runs report + check-upgrade (NOT upkeep) and sends the owner one
+short report with upgrade advice; it never upgrades. App pods launched before the split get the same
+state on their next boot or bundle switch: init.sh's `pb_ensure_app_upkeep` (refresh-common.sh) adds
+"App upkeep" when no job has its id or name and removes the upkeep step from an unedited old report job.
+
+#### Scenario: Upkeep runs on an app pod with no signed-in agent
+
+- **WHEN** an app pod has no AI agent signed in and Monday 04:00 UTC passes
+- **THEN** the pod-agent runs the "App upkeep" script job, and the owner hears nothing unless it fails
+
+#### Scenario: An app pod launched before the split restarts on a new bundle
+
+- **WHEN** its jobs file has only the old "Weekly app report" (with its upkeep step) and the pod-agent restarts
+- **THEN** the jobs file gains one "App upkeep" exec job and the report job no longer runs upkeep; a second
+  restart changes nothing
 
 #### Scenario: A change is recorded with its undo
 
@@ -684,13 +1050,34 @@ owner one short report with upgrade advice; it never upgrades.
 version, the newer stable releases with their age, and ONE advice line: UP TO DATE; RISKY (a new major —
 ask the owner); WAIT (nothing settled yet: a release settles at 7 days, a patch at 2); REVIEW (open
 upgrade/regression issues name the candidate — listed); or SAFE (with the exact `safe-upgrade` command).
-It never changes anything. App kickoffs SHALL run it before any upgrade and explain the decision to the
-owner; the weekly app report SHALL include it.
+Releases GitHub flags as prereleases are skipped, except in an app whose `app.manifest` sets
+`APP_PLAIN_TAG_IS_STABLE=1` (LibreChat, which flags every release prerelease, stable ones too): there a
+plain `vX.Y.Z` tag counts as stable, while a tag with a suffix (`-rc1`, `-beta`) never does. The major,
+settling and issue rules apply the same. An app whose `app.manifest` sets `UPGRADE_MINOR_STEP=1`
+(Headscale, which must be upgraded "without skipping minor versions") is upgraded one minor at a time:
+the candidates are the newer patches of the CURRENT minor while any exist (waiting for them to settle
+rather than jumping ahead), else only the releases of the LOWEST newer minor (for `0.x` the second number
+is the minor), and every advice line ends "(next step: X.Y.x — one minor at a time)". Apps without the
+flag are unchanged. It never changes anything. App kickoffs SHALL run it before any
+upgrade and explain the decision to the owner; the weekly app report SHALL include it.
 
 #### Scenario: A brand-new release
 
 - **WHEN** the newest release of the app is 0 days old
 - **THEN** the advice is WAIT, and the admin tells the owner it waits for a fix release
+
+#### Scenario: Headscale steps one minor at a time
+
+- **WHEN** Headscale (`UPGRADE_MINOR_STEP=1`) runs `0.29.8` and `0.29.9`, `0.30.1` and `0.31.2` are all settled
+- **THEN** the advice is SAFE to `0.29.9`; once on `0.29.9` it is SAFE to `0.30.1`; it never offers `0.31.2`
+  until the pod runs `0.30.x`
+
+#### Scenario: LibreChat's stable release is flagged prerelease on GitHub
+
+- **WHEN** LibreChat runs `v0.8.8` and GitHub lists `v0.8.9` (flagged prerelease, 10 days old) and
+  `v0.8.10-rc1`
+- **THEN** the advice is SAFE for `v0.8.9`; `v0.8.10-rc1` is ignored, a `v1.0.0` would be RISKY, and an
+  app without the opt-in still skips every prerelease-flagged release
 
 ### Requirement: Fast, quiet restarts — no handoff for an idle agent, a pod-agent that stops at once
 

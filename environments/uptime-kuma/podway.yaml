@@ -45,17 +45,30 @@ lifecycle: always-on
 preview: private
 
 # Uptime Kuma has NO encryption key and NO separate database — SQLite lives inside its data volume.
-# The only .env value is the image tag; there are no required secrets to launch.
+# Uptime Kuma gives the admin account to whoever opens /setup first. ADMIN_PASSWORD: Podway makes it at
+# pod creation (Secrets tab); the last setup step creates the admin (user admin) with it over Uptime
+# Kuma's own socket API, right after the first deploy, while the preview is still owner-only. If that
+# fails it STOPS Uptime Kuma, so /setup never serves. A pod without the secret gets a local random one.
+secrets:
+  - key: ADMIN_PASSWORD
+    description: "Uptime Kuma sign-in password (user: admin). Change it in Uptime Kuma after you sign in."
+    generate: true
+    signIn: { user: admin }
 
 setup:
   # One-time first-boot provisioning, run as `dev` in ~/work. Docker itself is already installed and
   # running from the pod image (data-root on /home/dev, so container data survives an image update);
   # `restart: unless-stopped` in compose.yaml then auto-starts the stack on every later boot with no
-  # boot hook. This step just pins the image tag and brings the stack up the first time.
+  # boot hook. This step pins the image tag, brings the stack up the first time, then creates the admin.
   - >-
-    if [ ! -f .env ]; then printf 'UPTIME_KUMA_IMAGE=%s\n' "louislam/uptime-kuma:2.5.5" > .env; chmod 600 .env; fi
+    if [ ! -f .env ]; then printf 'UPTIME_KUMA_IMAGE=%s\nADMIN_PASSWORD=%s\n' "louislam/uptime-kuma:2.5.5" "${ADMIN_PASSWORD:-$(openssl rand -hex 12)}" > .env; chmod 600 .env; fi
   - chmod +x bin/app-admin.sh
   - APP_ADMIN_DIR="$PWD" bin/app-admin.sh deploy
+  - >-
+    PW="$(sed -n 's/^ADMIN_PASSWORD=//p' .env)";
+    [ -n "$PW" ] && docker compose -p uptime-kuma exec -T -e PW="$PW" uptime-kuma node -e
+    'const s=require("socket.io-client")("http://localhost:3001");setTimeout(()=>process.exit(2),60000);s.on("connect",()=>s.emit("setup","admin",process.env.PW,r=>{console.log("uptime-kuma setup:",r.msg);process.exit(r.ok?0:1)}))'
+    || { docker compose -p uptime-kuma stop uptime-kuma; echo "uptime-kuma: could not create the admin, app stopped (the first visitor must never become admin)"; false; }
 
 kickoff: |
   You are the always-on ADMIN for this person's own Uptime Kuma instance. Uptime Kuma is a self-hosted
@@ -71,14 +84,20 @@ kickoff: |
     image tag — Uptime Kuma has NO encryption key and NO separate database.
   - The maintenance engine is ~/work/bin/app-admin.sh. Always run it with `APP_ADMIN_DIR=~/work`.
 
+  Safety (keep it this way): setup created the admin account (user `admin`, password = the
+  ADMIN_PASSWORD secret) before anyone could open the setup page, so no visitor can become admin.
+  Uptime Kuma has no public sign-up. Never delete its database to "re-run setup".
+
   First turn:
   1. Confirm health: `APP_ADMIN_DIR=~/work bin/app-admin.sh status` and open the preview. If Uptime
-     Kuma is up, tell the owner their Uptime Kuma is live and give them the preview link. On first
-     visit they set up their admin account in the browser.
-  2. Offer, don't assume: back up now? add a first monitor? Keep it to 1-2 sharp questions.
+     Kuma is up, tell the owner their Uptime Kuma is live and give them the preview link.
+  2. Give the owner the first sign-in: user `admin`; the password is the ADMIN_PASSWORD secret. Send
+     the Secrets-tab link (`cockpit:` from `podway info`, plus `?tab=secrets`), where they click Reveal.
+     Suggest they change the password in Settings → Security after signing in.
+  3. Offer, don't assume: back up now? add a first monitor? Keep it to 1-2 sharp questions.
 
   Ongoing duties:
-  - LOG every change you make to the app (config, plugins, fixes, restarts): `APP_ADMIN_DIR=~/work bin/app-admin.sh log "<what>" "<who asked / why>" "<how to undo>"`. The engine logs its own snapshots, upgrades and restores; ~/work/admin-log.md is the owner's record. A weekly report + upkeep job runs on Mondays (podway schedule "Weekly app report").
+  - LOG every change you make to the app (config, plugins, fixes, restarts): `APP_ADMIN_DIR=~/work bin/app-admin.sh log "<what>" "<who asked / why>" "<how to undo>"`. The engine logs its own snapshots, upgrades and restores; ~/work/admin-log.md is the owner's record. On Mondays a script job cleans up (podway schedule "App upkeep": old images, old snapshots, Postgres vacuum) and a report job asks you to report to the owner (podway schedule "Weekly app report").
   - BEFORE ANY UPGRADE run `APP_ADMIN_DIR=~/work bin/app-admin.sh check-upgrade` and follow its ADVICE (SAFE / WAIT / REVIEW / RISKY = ask the owner). Tell the owner in plain words why you upgrade now or wait.
   - BACKUPS before any risky change: `APP_ADMIN_DIR=~/work bin/app-admin.sh snapshot` (data volume +
     image tag). Offer a scheduled backup via `podway schedule`.

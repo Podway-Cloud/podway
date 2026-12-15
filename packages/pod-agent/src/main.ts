@@ -1,3 +1,4 @@
+import { normalizeSchedule, normalizeQuestions } from "@podway/shared/wake-schedule";
 import { execFile, execFileSync } from "node:child_process";
 import { readFileSync, existsSync, mkdirSync, renameSync, chownSync } from "node:fs";
 import path from "node:path";
@@ -5,10 +6,11 @@ import { createLogger } from "@podway/shared/log";
 import { AgentServer } from "./server.js";
 import { startScheduler } from "./scheduler.js";
 import { autopilotTick, sh } from "./autopilot.js";
-import { sessionStateFromDisk, lastAgentActivityMs, newestClaudeTranscript, agentWindowTarget } from "./signals.js";
+import { credentialState, sessionStateFromDisk, lastAgentActivityMs, newestClaudeTranscript, agentWindowTarget, readTail, claudeSessionPids, descendantsCpuMs, noteShellPane } from "./signals.js";
 import { startCacheTrim } from "./cache-trim.js";
 import {
   bootCommandForAgent,
+  type CodexLogin,
   headlessCommandForAgent,
   credentialsPathForAgent,
   sanitizeSessionName,
@@ -21,6 +23,7 @@ import {
 } from "./boot.js";
 import { parseOomKills } from "./oom.js";
 import { attributeRestartToOom, composeResumeNudge, openInboxCount, withUnreadMessages } from "./incident-nudge.js";
+import { healOwnership } from "./owned-fs.js";
 
 const log = createLogger("pod-agent");
 
@@ -94,6 +97,12 @@ async function main(): Promise<void> {
       HOME: home,
       USER: "dev",
       PATH: `${home}/.npm-global/bin:${process.env.PATH ?? "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}`,
+      // Claude's scratchpad + task output live on the home volume, not /tmp: a restart or update
+      // rebuilds the pod and erases everything outside ~ (the afisha crawler lost its work, 2026-10-19).
+      // init.sh creates it (dev, 0700) and prunes old files.
+      CLAUDE_CODE_TMPDIR: `${home}/.cache/claude-tmp`,
+      // Every other temp file too: /tmp is on the small root disk, which test caches filled (2026-11-13).
+      TMPDIR: `${home}/.cache/tmp`,
     },
     uid: isRoot ? 1000 : undefined,
     gid: isRoot ? 1000 : undefined,
@@ -102,7 +111,7 @@ async function main(): Promise<void> {
     // Adding an agent to a LIVE pod (slice 3): main.ts owns the pod-spec, so it
     // builds the command. The ADDED agent joins a worked-in pod, so this is the
     // boot (resume) path — never the first-run kickoff, which would re-greet.
-    agentCommandFor: (a: string) => bootCommandForAgent(a, mode, readAgentAuth()),
+    agentCommandFor: (a: string, codexLogin?: CodexLogin) => bootCommandForAgent(a, mode, readAgentAuth(), codexLogin),
     // The declared shape the watchdog repairs toward.
     declaredAgents: readAgents(),
     // Same name Claude uses for its RC session title, so the Codex app, the Claude
@@ -141,6 +150,7 @@ async function main(): Promise<void> {
             resumeTrigger: resumeNudge(),
           }
         : undefined,
+    agentAuth: () => readAgentAuth(),
     host: process.env.PODWAY_AGENT_HOST ?? "::",
     port: Number(process.env.PODWAY_AGENT_PORT ?? 8080),
   });
@@ -177,7 +187,12 @@ async function main(): Promise<void> {
   const opsDir = path.join(home, ".podway");
   try {
     mkdirSync(opsDir, { recursive: true });
-    if (isRoot) chownSync(opsDir, 1000, 1000);
+    if (isRoot) {
+      chownSync(opsDir, 1000, 1000);
+      // Self-heal root-owned leftovers (older pod-agents created ~/.podway/jobs etc. as root, 2026-11-23).
+      const healed = healOwnership(opsDir, 1000, 1000);
+      if (healed > 0) log.info("podway_dir_ownership_healed", { entries: healed });
+    }
     const oldOpsDir = path.join(home, "work", ".podway");
     for (const f of ["ops-jobs.json", "ops-state.json", "ops-runs.jsonl"]) {
       const from = path.join(oldOpsDir, f);
@@ -195,6 +210,18 @@ async function main(): Promise<void> {
     execFile("podway", ["__prune-codex-releases"], { uid: isRoot ? 1000 : undefined, gid: isRoot ? 1000 : undefined, timeout: 60_000, env: { ...process.env, HOME: home } }, () => undefined);
   setTimeout(pruneCodex, 5 * 60_000).unref();
   setInterval(pruneCodex, 6 * 3_600_000).unref();
+  // Bundle gc (old releases, CLI parts, the previous release once its rollback window ends) ran only after a
+  // successful apply; an apply cut off after its switch never ran it and left ~1.3 GB on a 9.6 GB root disk
+  // (4 pods at 92-94%, 2026-12-01). Root: the releases are root's. Absent on images without bundles.
+  const bundleGc = "/usr/local/bin/podway-bundle-apply";
+  if (isRoot && existsSync(bundleGc)) {
+    const runGc = () =>
+      execFile(bundleGc, ["gc"], { timeout: 300_000 }, (e, out, err) =>
+        e ? log.warn("bundle_gc_failed", { err: String(err || e).slice(0, 300) }) : out.trim() && log.info("bundle_gc", { out: out.trim().slice(0, 300) }),
+      );
+    setTimeout(runGc, 15 * 60_000).unref();
+    setInterval(runGc, 6 * 3_600_000).unref();
+  }
   startScheduler({
     sessionName: "main",
     jobsPath: path.join(opsDir, "ops-jobs.json"),
@@ -203,6 +230,8 @@ async function main(): Promise<void> {
     uid: isRoot ? 1000 : undefined,
     gid: isRoot ? 1000 : undefined,
     home,
+    // Chat jobs park while the main agent is not signed in (a token-mode pod carries its token in the env).
+    agentSignedIn: () => readAgentAuth() !== "subscription" || credentialState(agent, credentialsPathForAgent(agent)).authed,
     // Scheduled agent jobs run headless with the pod's own agent + auth (schedule-job-kinds).
     agentCommand: () => headlessCommandForAgent(agent, mode, readAgentAuth()),
   });
@@ -218,18 +247,27 @@ async function main(): Promise<void> {
     void autopilotTick({
       now: Date.now,
       spec: () => {
-        const r = (readSpec().relentless ?? {}) as { wake?: unknown; autopick?: unknown };
-        return { wake: r.wake === true, autopick: r.autopick === true };
+        const r = (readSpec().relentless ?? {}) as { wake?: unknown; autopick?: unknown; schedule?: unknown; questions?: unknown };
+        return {
+          wake: r.wake === true,
+          autopick: r.autopick === true,
+          schedule: normalizeSchedule(r.schedule),
+          questions: normalizeQuestions(r.questions),
+        };
       },
-      status: sessionStateFromDisk,
+      // The RAW status: autopilot judges a background shell by its CPU itself (autopilot.ts), so it must
+      // still see "shell" where everything else sees the refined "idle".
+      status: () => {
+        const st = sessionStateFromDisk();
+        return { ...st, status: st.rawStatus };
+      },
       idleMs: () => lastAgentActivityMs(),
+      // Only the END of the transcript (the autopilot reads its last 400 lines): the whole file was 475 MB
+      // on a long-lived pod and every 30 s read pushed the pod-agent to 2.75 GB (afisha crawler, 2026-10-25).
+      bgCpuMs: () => descendantsCpuMs(claudeSessionPids()),
       transcript: () => {
         const f = newestClaudeTranscript(path.join(home, "work"));
-        try {
-          return f ? readFileSync(f, "utf8") : "";
-        } catch {
-          return "";
-        }
+        return f ? readTail(f) : "";
       },
       screen: async () => sh("tmux", ["capture-pane", "-p", "-t", await tmuxTarget()], asDev),
       // Did a wake lead to work? git HEAD + dirty files; for a ~/work that is not a git repo (many app
@@ -247,6 +285,7 @@ async function main(): Promise<void> {
         await sh("tmux", ["send-keys", "-t", t, "Enter"], asDev);
       },
       enter: async () => void (await sh("tmux", ["send-keys", "-t", await tmuxTarget(), "Enter"], asDev)),
+      escape: async () => void (await sh("tmux", ["send-keys", "-t", await tmuxTarget(), "Escape"], asDev)),
       sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
       statePath: path.join(home, ".podway", "autopilot.json"),
     })
@@ -255,6 +294,16 @@ async function main(): Promise<void> {
         ticking = false;
       });
   }, 30_000).unref();
+
+  // "shell" = a turn running a command OR an idle Claude with a background task (signals.ts readShellPane).
+  // Read the agent pane only while the file says "shell", so the idle case is not treated as busy.
+  setInterval(() => {
+    if (sessionStateFromDisk().rawStatus !== "shell") return;
+    void tmuxTarget()
+      .then((t) => sh("tmux", ["capture-pane", "-p", "-t", t], asDev))
+      .then((text) => text && noteShellPane(text))
+      .catch(() => undefined);
+  }, 15_000).unref();
 
   // Stop FAST. server.close() alone waits for every open connection to end — an open web terminal
   // (WebSocket) or a keep-alive client never does — so systemd waited out its 90 s stop timeout

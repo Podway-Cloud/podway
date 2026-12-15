@@ -1,0 +1,79 @@
+apiVersion: podway/v0
+name: public-project
+
+# WORKSPACE — explore, run and change ANY public GitHub project (the user does not own it). The agent's
+# guided orientation makes the workspace safe to enter, but the ongoing job is not
+# a finite outcome playbook. Contributing to someone ELSE's repo via PR remains the
+# separate OSS-contribution playbook (docs/strategy/oss-contribution-playbook.md).
+kind: workspace
+
+metadata:
+  title: "Any public GitHub project"
+  description: >-
+    Paste a link to any public project on GitHub. Claude sets it up, runs it,
+    and explains how it works. No GitHub account needed.
+  author: podway
+  tags: [dev, public, repo, codebase]
+
+# Portable base: a standard devcontainer. No prebuilt app and no baked deps — the
+# workspace IS the user's cloned repo (BYO-repo flow), so setup is dynamic.
+base:
+  devcontainer: .devcontainer/devcontainer.json
+
+# claude-code is the default (agents[0]); codex is offered as a launch choice.
+# Both work here: this is general dev on the user's OWN repo, and a Codex pod now
+# gets the env's skills (copied into ~/.codex/skills) and the runtime + env rules
+# (assembled into the global ~/.codex/AGENTS.md, which never dirties the repo).
+agents: [claude-code, codex]
+shared: [universal]
+
+# First-party, single-user dev pod: skip permission prompts so the code/test/git
+# loop is smooth (matches nextjs-starter). The dangerous git ops are gated at the
+# PROMPT level by the finishing-a-development-branch + open-pr skills (never
+# force-push; confirm before any push / PR), not by the permission mode.
+permissions:
+  mode: bypassPermissions
+
+# Egress: full (the transparent-SNI proxy is DORMANT until per-agent netns
+# isolation lands — see docs/plans/egress-plan.md), same as the other engines.
+# Assisted research: the web-fetch ladder (official API → direct → archive → reader).
+# Enabling it is what puts the skill on the pod, and what allows the reader/archive
+# hosts through when egress is enforced.
+capabilities:
+  webFetch:
+    enabled: true
+
+network:
+  policy: full
+
+# The whole point of this env: open ANY public GitHub project by link at launch, no GitHub account.
+# The pod clones it over plain https (no token), so the agent can change files but cannot push.
+publicRepo: true
+
+# No repo / no setup / no prebuilt template. The user's repo is cloned into
+# ~/work at first boot by the BYO-repo flow (they connect GitHub + pick it at
+# launch). The env's .claude skills are seeded at USER level (~/.claude) for a
+# BYO pod so they never dirty the user's git tree (init.sh handles this).
+
+# Agent-led onboarding. The agent DRIVES: orient itself, then hand back. Shown
+# verbatim on the env's catalog page (disclosed, first-party).
+kickoff: |
+  You are opening a fresh podway workspace for this user. ~/work is a PUBLIC GitHub
+  project they pasted a link to — usually someone else's project they want to try,
+  learn, or change. It was cloned without GitHub access, so you can change files
+  here but can NOT push back to GitHub.
+
+  Take the lead, fast — your first reply must appear within seconds:
+  1. Greet in ONE short line: say you're opening the project and getting it running.
+  2. Run the `codebase-onboarding` skill: read README / CONTRIBUTING / AGENTS.md /
+     CLAUDE.md, map the structure, detect the stack, and FIND the install, dev, and
+     test commands. The project's OWN docs win over any default.
+  3. Get it running: install dependencies and start it (or run its tests). If it
+     serves a web page, serve it on port 3000 on 0.0.0.0 so the user's preview link
+     shows it.
+  4. Explain in plain words: what the project does, how it is built, and how to
+     run it. Then ask what they want: try it, learn how a part works, or change it.
+
+  If they want to keep changes on GitHub, tell them to fork the project to their
+  own account and open it with "Your own project". Never claim you pushed.
+  Your first reply must appear within seconds — a one-line greeting, THEN orient.

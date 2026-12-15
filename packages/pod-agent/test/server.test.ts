@@ -19,6 +19,9 @@ async function startServer(
     host: "127.0.0.1",
     port: 0,
     tickMs: 500,
+    // The watchdog exits the process for a restart when it thinks the tmux session died (slow CI box);
+    // in a test that kills vitest with "process.exit unexpectedly called" (flaked 2026-11-17).
+    exitForRestart: () => {},
     ...extra,
   });
   servers.push(server);
@@ -154,6 +157,19 @@ describe("AgentServer (real PTY over WebSocket)", () => {
       const body = await res.json();
       const claude = body.agents.find((a: { id: string }) => a.id === "claude-code");
       expect(claude.rcCapable).toBe(true);
+    });
+
+    it("is false for an ADDED Claude on a setup-token when Codex is the main agent (no greeter; test:2, 2026-11-04)", async () => {
+      const { url } = await startServer({
+        declaredAgents: ["codex", "claude-code"],
+        credential: { agent: "claude-code", path: "/tmp/pbsrv-nonexistent-creds.json" },
+        agentAuth: () => "setup-token",
+      });
+      const res = await fetch(url.replace("ws://", "http://") + "/healthz");
+      const body = await res.json();
+      const claude = body.agents.find((a: { id: string }) => a.id === "claude-code");
+      expect(claude.rcCapable).toBe(false);
+      expect(typeof claude.rcStateSince).toBe("number");
     });
 
     it("is always true for codex, regardless of the pod's Claude auth mode", async () => {

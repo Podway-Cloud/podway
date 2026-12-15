@@ -137,6 +137,41 @@ pod's `pod-agent`, preserving the wire protocol frames in both directions.
 - **WHEN** the `pod-agent` connection closes
 - **THEN** the gateway SHALL close the client connection cleanly
 
+### Requirement: Previews survive a stalled Incus API
+
+The gateway SHALL resolve a pod's address (preview, custom domain, terminal) from a short-lived cache
+(15 s). Past that TTL a known address SHALL still answer at once while ONE background refresh per pod
+asks Incus; only a pod with no known address waits for Incus. A refresh that finds no address drops the
+cached one. A gateway watchdog SHALL probe Incus (`GET /1.0`, 10 s deadline) every minute
+(`PODWAY_INCUS_WATCHDOG_MS`, 0 = off); each failure gives the Incus client a fresh connection pool
+(in-flight calls are left alone). Five failures in a row in a process that has reached Incus before
+SHALL send one ops alert and exit the process so Fly restarts the machine; the same run in a process
+that never reached Incus (box or tunnel down) SHALL alert once and keep running. Ops alert sends time
+out after 10 s so a hung alert cannot stall its caller. (Incident 2026-12-11: every Incus call hung
+30 s for ~20 min, all previews and custom domains went dark, nothing alerted, a manual restart fixed it.)
+
+#### Scenario: Incus hangs while the pod is fine
+
+- **WHEN** a pod's address was resolved before and Incus now never answers
+- **THEN** preview requests SHALL keep reaching the pod at its last known address without waiting
+
+#### Scenario: The gateway is wedged on Incus
+
+- **WHEN** the watchdog probe fails 5 times in a row after an earlier success in this process
+- **THEN** the gateway SHALL send one ops alert and exit non-zero so Fly restarts it
+
+### Requirement: A dropped preview connection frees its pod socket
+
+When either side of a proxied preview connection (HTTP response, badge-buffered page, or raw upgrade
+pipe) closes, errors or resets before the exchange finishes, the gateway SHALL destroy the other side
+at once. (Incident 2026-12-14: pod sockets left unread after the browser left held ~100 KB each in
+Recv-Q until TCP memory passed the kernel's pressure mark and every preview slowed to ~35 KB/s.)
+
+#### Scenario: Browser leaves mid-download
+
+- **WHEN** the client closes while the pod is still sending a response
+- **THEN** the gateway SHALL destroy its connection to the pod
+
 ### Requirement: No credential handling
 
 The gateway SHALL proxy only the terminal byte stream and SHALL NOT read, store, or transmit model
@@ -147,3 +182,31 @@ credentials.
 - **WHEN** the gateway proxies a terminal
 - **THEN** it SHALL not access the pod's model-auth credentials in any way
 
+### Requirement: A box edge serves its own pods' previews without Fly in the data path
+
+An Incus box MAY run the gateway's preview proxy in edge mode behind a TLS terminator on the box. It
+SHALL serve `<slug>.<preview base>` and custom domains only for pods on THAT box, with the same access
+rules, handshake, sliding preview session, start wait, badge, framing and forwarded headers as the Fly
+gateway; terminals, relays and background sweeps SHALL stay on the Fly gateway. The box SHALL hold no
+database credential and no `BETTER_AUTH_SECRET`: it asks the Fly gateway (`/edge/route`, `/edge/token`)
+with a bearer derived per box from the secret, and the gateway SHALL answer only about pods whose
+provider is that box. A pod's name SHALL resolve to its box only while the box is listed in
+`PODWAY_EDGE_BOXES` (an A record kept by the gateway's DNS sync, touching only records it created);
+otherwise the `*.<preview base>` wildcard keeps routing it to the Fly gateway. The sync SHALL publish a pod's name only while the box serves, for that name, a publicly trusted certificate valid for 7+ more days (checked by a TLS handshake every pass), and SHALL delete a published name that fails the check. The edge SHALL request a
+certificate for a custom domain only when the authority routes that host to a pod on the box.
+
+#### Scenario: A box only learns about its own pods
+- **WHEN** the Phoenix edge asks for the route of a pod on box 1, or presents a token for one
+- **THEN** the gateway SHALL answer as if the pod did not exist
+
+#### Scenario: Owner-only preview on the box
+- **WHEN** a signed-out browser opens an owner-only preview served by a box edge
+- **THEN** it SHALL be redirected to the app's preview-auth, and after the handshake its `pw_preview` cookie SHALL be accepted only for that pod
+
+#### Scenario: No name moves to a box without a good certificate
+- **WHEN** a box is listed but serves no certificate, a staging one, or one about to expire for a pod's name
+- **THEN** that name SHALL keep (or get back) no A record and stay on the Fly gateway
+
+#### Scenario: Rollback
+- **WHEN** a box is removed from `PODWAY_EDGE_BOXES`
+- **THEN** the next DNS sync SHALL delete that box's records and its pods SHALL be served by the Fly gateway again

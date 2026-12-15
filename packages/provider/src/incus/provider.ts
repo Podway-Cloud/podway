@@ -1,5 +1,5 @@
 import { createLogger } from "@podway/shared/log";
-import type { PodResources, MetricsSnapshot, BoxStats, BoxPod, PodAgentState , PodIssue } from "@podway/shared";
+import type { PodResources, MetricsSnapshot, BoxStats, BoxPod, PodAgentState , PodIssue, PodUsageNow } from "@podway/shared";
 import { swapReserveGb } from "@podway/shared";
 import type {
   BaseImage,
@@ -14,7 +14,7 @@ import type { SandboxProvider, CodexPairing, DoctorReport, DoctorMode, PodHealth
   DiagnosticReport, GithubRepo, CloneResult,
 } from "../provider.js"
 import { narrowSnapshot } from "../provider.js";
-import type { FetchReport } from "../provider.js";;
+import type { FetchReport, BundleDelivery, BundleApplyResult } from "../provider.js";
 import { buildInitFiles, toEnvFile } from "../pod-init.js";
 import { HOME_SNAPSHOTS, IncusApi, type IncusInstance } from "./http-client.js";
 
@@ -76,6 +76,21 @@ export interface IncusConfig {
   cpus: number;
   memoryGb: number;
   homeVolumeGb: number;
+  /** Root disk (OS + image) size, GiB. Default 20. Set explicitly on the instance's `root` device:
+   * left to the box's `default` profile it is Incus's built-in 10 GiB, which the OS alone fills to 60–90 %. */
+  rootDiskGb?: number;
+  /** Where THIS box's pods fetch app bundles (multi-box-us D6: a box-2 pod must not cross the Atlantic for
+   * every update). Unset (box 1) ⇒ the delivery's own baseUrl (PODWAY_BUNDLE_BASE_URL). */
+  bundleBaseUrl?: string;
+}
+
+const SIZE_UNITS: Record<string, number> = {
+  "": 1, b: 1, kb: 1e3, mb: 1e6, gb: 1e9, tb: 1e12, kib: 1024, mib: 1024 ** 2, gib: 1024 ** 3, tib: 1024 ** 4,
+};
+/** An Incus size string ("20GiB", "10GB", "21474836480") in bytes; 0 when absent or unparseable. */
+export function incusSizeBytes(size: string | undefined): number {
+  const m = /^\s*(\d+(?:\.\d+)?)\s*([kmgt]i?b|b)?\s*$/i.exec(size ?? "");
+  return m ? Number(m[1]) * (SIZE_UNITS[(m[2] ?? "").toLowerCase()] ?? 0) : 0;
 }
 
 /** Incus status → our PodStatus. Frozen/Stopped both read as "suspended" because
@@ -107,7 +122,7 @@ export function refreshSpecPermissions(
   permissions: unknown,
   name?: string | null,
   agentAuth?: string | null,
-  relentless?: { hold: boolean; wake: boolean },
+  relentless?: { hold: boolean; wake: boolean; autopick?: boolean; schedule?: unknown; questions?: unknown },
 ): string {
   try {
     const spec = JSON.parse(specJson) as unknown;
@@ -264,6 +279,21 @@ function cleanAt(s: unknown): string {
   const d = new Date(typeof s === "string" ? s.slice(0, 40) : "");
   return Number.isNaN(d.getTime()) ? "" : d.toISOString();
 }
+const MAX_DISK_MB = 1024 * 1024 * 1024; // 1 PB — far past any pod volume
+function cleanUsage(u: unknown): PodUsageNow | null {
+  const o = u as Partial<PodUsageNow> | null;
+  if (!o || typeof o !== "object" || typeof o.cpuPct !== "number" || !Number.isFinite(o.cpuPct)) return null;
+  const opt = (n: unknown) => (typeof n === "number" && Number.isFinite(n) ? cleanNum(n, MAX_DISK_MB) : null);
+  return {
+    cpuPct: Math.min(100, Math.max(0, Math.round(o.cpuPct))),
+    homeUsedMb: cleanNum(o.homeUsedMb, MAX_DISK_MB),
+    homeTotalMb: cleanNum(o.homeTotalMb, MAX_DISK_MB),
+    rootUsedMb: opt(o.rootUsedMb),
+    rootTotalMb: opt(o.rootTotalMb),
+    memUsedMb: opt(o.memUsedMb),
+    memTotalMb: opt(o.memTotalMb),
+  };
+}
 export function sanitizePodHealth(h: PodHealth): PodHealth {
   const arr = <T,>(x: T[] | undefined): T[] => (Array.isArray(x) ? x.slice(0, MAX_HEALTH_ITEMS) : []);
   return {
@@ -291,21 +321,42 @@ export function sanitizePodHealth(h: PodHealth): PodHealth {
       : null,
     codexStatus: ["busy", "idle"].includes(h.codexStatus as string) ? (h.codexStatus as string) : null,
     agentWaitingFor: typeof h.agentWaitingFor === "string" ? cleanStr(h.agentWaitingFor) : null,
+    agentBackgroundTasks: cleanNum(h.agentBackgroundTasks, 99),
+    // Pod-controlled: only a well-formed bundle ID passes (it is compared and stored as identity).
+    bundleId: typeof h.bundleId === "string" && /^([0-9a-f]{16}|image)$/.test(h.bundleId) ? h.bundleId : null,
     // The env's own deploy-progress marker (add-deploy-progress) — same free-string treatment
     // as agentWaitingFor: pod-controlled, so cap+strip at this trust boundary; anything that
     // isn't a live string (absent, done, wrong type) normalizes to null.
     setupProgress: typeof h.setupProgress === "string" ? cleanStr(h.setupProgress) : null,
+    // Pod-controlled numbers → bounded here (a hostile pod must not put 1e300% CPU in the admin list).
+    // memPressurePct used to be DROPPED by this allowlist, so the "under memory pressure" badge never
+    // fired on cloud pods (found 2026-11-04 while adding usage).
+    ...(typeof h.memPressurePct === "number" && Number.isFinite(h.memPressurePct)
+      ? { memPressurePct: Math.min(100, Math.max(0, h.memPressurePct)) }
+      : {}),
+    ...(h.usage !== undefined ? { usage: cleanUsage(h.usage) } : {}),
+    // Absent = an older pod-agent (callers treat that as UNKNOWN, never zero) — so only pass a real count.
+    ...(typeof h.secretRequests === "number" && Number.isFinite(h.secretRequests)
+      ? { secretRequests: cleanNum(h.secretRequests, MAX_HEALTH_ITEMS) }
+      : {}),
     // Pod-controlled → bound it: a finite, non-negative number or null (unknown).
     idleMs: typeof h.idleMs === "number" && Number.isFinite(h.idleMs) && h.idleMs >= 0 ? h.idleMs : null,
     lastActivityMs:
       typeof h.lastActivityMs === "number" && Number.isFinite(h.lastActivityMs) && h.lastActivityMs >= 0
         ? h.lastActivityMs
         : null,
+    firstOwnerTurnMs:
+      typeof h.firstOwnerTurnMs === "number" && Number.isFinite(h.firstOwnerTurnMs) && h.firstOwnerTurnMs >= 0
+        ? h.firstOwnerTurnMs
+        : null,
     ...(typeof h.appListening === "boolean" ? { appListening: h.appListening } : {}),
     ...(typeof h.jobsOverdueMs === "number" && Number.isFinite(h.jobsOverdueMs) && h.jobsOverdueMs >= 0
       ? { jobsOverdueMs: h.jobsOverdueMs }
       : {}),
     ...(typeof h.reachable === "boolean" ? { reachable: h.reachable } : {}),
+    ...(Array.isArray(h.updateHolds)
+      ? { updateHolds: arr(h.updateHolds).map((x) => ({ reason: cleanStr(x?.reason), since: cleanAt(x?.since), until: cleanAt(x?.until) })) }
+      : {}),
   };
 }
 
@@ -313,7 +364,7 @@ export function sanitizePodHealth(h: PodHealth): PodHealth {
  * `user.podway.hostmem`) on Incus's view. Incus counts guest RAM — a memfd — as reclaimable cache, so it
  * showed 81 GB free on a box with 28 GB available (2026-10-01). Stale (>5 min) or bad data is ignored. */
 export function withHostMemory(stats: BoxStats, raw: string | undefined, nowMs: number): BoxStats {
-  let h: { t?: number; totalMb?: number; availMb?: number; arcMb?: number; ksmMb?: number; pods?: Record<string, number> };
+  let h: { t?: number; totalMb?: number; availMb?: number; swapTotalMb?: number; swapFreeMb?: number; psi60?: number; arcMb?: number; ksmMb?: number; pods?: Record<string, number> };
   try {
     h = JSON.parse(raw ?? "");
   } catch {
@@ -328,9 +379,15 @@ export function withHostMemory(stats: BoxStats, raw: string | undefined, nowMs: 
     ramUsedMb: h.totalMb - h.availMb,
     cacheMb: h.arcMb,
     ksmSavedMb: h.ksmMb,
+    ...(h.swapTotalMb != null && h.swapFreeMb != null
+      ? { swapTotalMb: h.swapTotalMb, swapUsedMb: Math.max(0, h.swapTotalMb - h.swapFreeMb) }
+      : {}),
+    ...(typeof h.psi60 === "number" ? { memPressure: h.psi60 } : {}),
     pods: stats.pods.map((p) => (hp[p.id] != null ? { ...p, ramUsedMb: hp[p.id] } : p)),
   };
 }
+
+const ADDR_TTL_MS = 15_000;
 
 export class IncusProvider implements SandboxProvider {
   constructor(
@@ -363,6 +420,16 @@ export class IncusProvider implements SandboxProvider {
     const vol = await this.incus.getVolume(this.config.pool, this.homeVolume(id));
     const base = { type: "disk", pool: this.config.pool, source: this.homeVolume(id) };
     return vol?.content_type === "filesystem" ? { ...base, path: "/home/dev" } : base;
+  }
+
+  /** The root device, sized explicitly. Grow-only: a pod whose root is already bigger (a manual
+   * `incus config device override … root size=…`) keeps its size — Incus cannot shrink a block volume
+   * and would fail the recreate. Without this an update re-clones root at the profile's 10 GiB. */
+  private rootDevice(current?: Record<string, string>): Record<string, string> {
+    const want = `${this.config.rootDiskGb ?? 20}GiB`;
+    const cur = current?.size;
+    const size = cur && incusSizeBytes(cur) > incusSizeBytes(want) ? cur : want;
+    return { ...current, type: "disk", path: "/", pool: current?.pool ?? this.config.pool, size };
   }
 
   async createPod(input: CreatePodInput): Promise<PodInfo> {
@@ -399,6 +466,7 @@ export class IncusProvider implements SandboxProvider {
           ...this.guestMemoryConfig(home),
         },
         devices: {
+          root: this.rootDevice(),
           // Block volume — NO `path` (Incus forbids a path on a block custom
           // volume). It attaches as a raw device; podway-home-mount.service in the
           // guest formats ext4 (first boot) + mounts it at /home/dev before the
@@ -514,8 +582,8 @@ export class IncusProvider implements SandboxProvider {
     return (await this.incus.listInstances()).map((i) => this.toPodInfo(i));
   }
 
-  async exec(id: string, command: string[]): Promise<ExecResult> {
-    return this.incus.exec(id, command);
+  async exec(id: string, command: string[], opts?: { timeoutSecs?: number }): Promise<ExecResult> {
+    return this.incus.exec(id, command, opts?.timeoutSecs);
   }
 
   /** The EXPLICIT user "suspend" verb (never an idle sweep). A PLAIN stop, not
@@ -598,13 +666,18 @@ export class IncusProvider implements SandboxProvider {
     }
   }
 
-  async resize(id: string, resources: PodResources): Promise<PodInfo> {
+  async resize(id: string, resources: PodResources, onStage?: (stage: string) => void): Promise<PodInfo> {
+    const stage = (s: string) => { try { onStage?.(s); } catch { /* progress is best-effort */ } };
     const inst = await this.incus.getInstance(id);
     if (!inst) throw new ProviderError(`pod ${id} not found`, "not_found");
     const wasRunning = inst.status === "Running";
 
     await this.protectHome(id, "resize");
-    if (wasRunning) await this.stopForMaintenance(id, "resize");
+    if (wasRunning) {
+      stage("stopping");
+      await this.stopForMaintenance(id, "resize");
+    }
+    stage("resizing");
     await this.incus.patchInstance(id, {
       config: {
         "limits.cpu": String(resources.cpus),
@@ -619,7 +692,14 @@ export class IncusProvider implements SandboxProvider {
     const vol = await this.incus.getVolume(this.config.pool, this.homeVolume(id));
     const currentGb = Number.parseInt(vol?.config?.size ?? "", 10) || 0; // "60GiB" -> 60
     await this.incus.resizeVolume(this.config.pool, this.homeVolume(id), Math.max(wantGb, currentGb));
-    if (wasRunning) await this.incus.setState(id, "start");
+    if (wasRunning) {
+      stage("starting");
+      await this.incus.setState(id, "start");
+      // Done means the agent is back (honest-pod-progress): returning right after `start` let the
+      // cockpit leave the progress screen 1.5 min before the pod was usable (2026-11-04).
+      stage("waiting for agent");
+      await this.waitAgentReady(id);
+    }
     log.info("pod_resized", { podId: id, ...resources, wasRunning });
     return this.getPod(id);
   }
@@ -706,7 +786,7 @@ export class IncusProvider implements SandboxProvider {
       name?: string | null;
       /** DB `pods.agentAuth`. Refreshed into the preserved spec — see refreshSpecPermissions. */
       agentAuth?: string | null;
-      relentless?: { hold: boolean; wake: boolean };
+      relentless?: { hold: boolean; wake: boolean; autopick?: boolean; schedule?: unknown; questions?: unknown };
     },
   ): Promise<PodInfo> {
     const stage = (s: string) => { try { onStage?.(s); } catch { /* progress is best-effort */ } };
@@ -775,7 +855,9 @@ export class IncusProvider implements SandboxProvider {
         },
         // Same home volume, re-attached. homeDevice() picks block (no path) vs a
         // legacy filesystem volume (path) so recreating an OLD pod still works.
-        devices: { home },
+        // Root sized explicitly (grow-only, from the OLD instance's local root device; a profile-inherited
+        // root has none, i.e. 10 GiB) so the recreate never resets it to the profile default.
+        devices: { root: this.rootDevice(inst.devices?.root), home },
       });
       if (wasRunning) {
         stage("starting");
@@ -928,6 +1010,85 @@ export class IncusProvider implements SandboxProvider {
     }
   }
 
+  /** App bundle update (fast-ship-loop D4) — see SandboxProvider.applyBundle. The big archives travel from
+   * the build box to the pod over the box LAN (`curl` in the pod); only the SHA256SUMS cross the trusted
+   * Incus channel, and the pod's apply script refuses anything that does not match them. The bundle's OWN
+   * `podway-bundle-apply` runs (taken from its checked core), so an image without the script can take
+   * its first bundle. pod-agent restarts (sessions resume with --continue, design D5 option A). */
+  async applyBundle(id: string, delivery: BundleDelivery, opts: { waitMs?: number } = {}): Promise<BundleApplyResult> {
+    const b = this.config.bundleBaseUrl ? { ...delivery, baseUrl: this.config.bundleBaseUrl } : delivery;
+    // Every field reaches a shell or a URL: allow only the shapes the manifest can produce.
+    if (!/^[0-9a-f]{16}$/.test(b.id) || !/^[0-9a-f]{64}$/.test(b.coreSha256) || !/^https?:\/\/[\w.:-]+(\/[\w./-]*)?$/.test(b.baseUrl))
+      return { ok: false, reason: "refused", detail: "malformed bundle delivery" };
+    for (const p of b.parts)
+      if (!/^[a-z0-9-]+-[0-9][0-9a-z.-]*$/.test(p.name) || !/^[0-9a-f]{64}$/.test(p.sha256))
+        return { ok: false, reason: "refused", detail: `malformed part ${p.name}` };
+    const dir = `/var/tmp/podway-bundle/${b.id}`;
+    const tool = `${dir}/core/bin/podway-bundle-apply`;
+    const base = b.baseUrl.replace(/\/$/, "");
+    const fetchTo = (file: string, url: string) =>
+      this.incus.exec(id, ["curl", "-fsS", "--retry", "3", "--max-time", "1800", "-o", `${dir}/${file}`, url], 1900);
+    // A refusal leaves nothing behind: the staged archives are ~530 MB on the root disk (test:2 kept a refused
+    // 0.8.142's until the next attempt, 2026-11-30).
+    const refuse = async (detail: string): Promise<BundleApplyResult> => {
+      await this.incus.exec(id, ["rm", "-rf", "/var/tmp/podway-bundle"]).catch(() => null);
+      return { ok: false, reason: "refused", detail };
+    };
+    const sums = (files: { sha: string; file: string }[]) =>
+      this.incus.pushFile(id, `${dir}/SHA256SUMS`, Buffer.from(files.map((f) => `${f.sha}  ${f.file}\n`).join(""), "utf8"));
+    try {
+      // Wipe ALL older staging dirs, not just this id's: a run that stopped after the switch left ~260 MB
+      // each in /var/tmp/podway-bundle (519 MB on ogo.co.il dev, root disk 89%, 2026-11-26).
+      const mk = await this.incus.exec(id, ["sh", "-c", `rm -rf /var/tmp/podway-bundle && mkdir -p ${dir}/parts ${dir}/core`]);
+      if (mk.exitCode !== 0) return { ok: false, reason: "unreachable", detail: mk.stderr.slice(0, 200) };
+      // 1. The core, checked BEFORE its apply script is trusted.
+      const core = { sha: b.coreSha256, file: "core.tar.gz" };
+      if ((await fetchTo(core.file, `${base}/${b.id}/core.tar.gz`)).exitCode !== 0)
+        return refuse("could not download the bundle core");
+      await sums([core]);
+      const chk = await this.incus.exec(id, ["sh", "-c", `cd ${dir} && sha256sum --quiet -c SHA256SUMS && tar -xzf core.tar.gz -C core`]);
+      if (chk.exitCode !== 0) return refuse("bundle core checksum mismatch");
+      // 2. Only the CLI parts the pod does not have yet (a pod-agent-only bundle pushes none).
+      const have = new Set((await this.incus.exec(id, [tool, "parts"])).stdout.split("\n").map((l) => l.trim()).filter(Boolean));
+      const missing = b.parts.filter((p) => !have.has(p.name));
+      for (const p of missing)
+        if ((await fetchTo(`parts/${p.name}.tar.gz`, `${base}/parts/${p.name}.tar.gz`)).exitCode !== 0)
+          return refuse(`could not download part ${p.name}`);
+      await sums([core, ...missing.map((p) => ({ sha: p.sha256, file: `parts/${p.name}.tar.gz` }))]);
+      // 3. Switch (refuses on checksum / disk / missing part, changing nothing).
+      const inst = await this.incus.exec(id, [tool, "install", dir], 600);
+      if (inst.exitCode !== 0) return refuse(inst.stderr.trim().slice(0, 300));
+      await this.incus.exec(id, ["podway-refresh"]).catch(() => null); // rules + hooks; older images lack it
+      await this.incus.exec(id, ["systemctl", "restart", "podway-agent"]);
+      // 4. pod-agent must come back on the new bundle, or the pod goes back to the previous one.
+      if (await this.waitForBundle(id, b.id, opts.waitMs ?? 60_000)) {
+        await this.incus.exec(id, ["sh", "-c", `${tool} gc; rm -rf ${dir}`]).catch(() => null);
+        log.info("bundle_applied", { podId: id, bundle: b.id, pushedParts: missing.length });
+        return { ok: true, bundleId: b.id, pushedParts: missing.map((p) => p.name) };
+      }
+      const back = await this.incus.exec(id, [tool, "rollback"]);
+      await this.incus.exec(id, ["systemctl", "restart", "podway-agent"]);
+      log.warn("bundle_rolled_back", { podId: id, bundle: b.id, rollbackExit: back.exitCode });
+      return back.exitCode === 0
+        ? { ok: false, reason: "rolled_back", detail: "pod-agent did not come back on the new bundle; switched back" }
+        : { ok: false, reason: "failed", detail: `switch-back failed: ${back.stderr.trim().slice(0, 200)}` };
+    } catch (e) {
+      log.warn("bundle_apply_failed", { podId: id, bundle: b.id, err: String(e) });
+      return { ok: false, reason: "failed", detail: String(e).slice(0, 200) };
+    }
+  }
+
+  /** Poll /healthz until it reports `bundleId` (true) or `waitMs` runs out (false). */
+  private async waitForBundle(id: string, bundleId: string, waitMs: number): Promise<boolean> {
+    const until = Date.now() + waitMs;
+    for (;;) {
+      const h = (await this.fetchHealth(id).catch(() => null)) as { bundleId?: unknown } | null;
+      if (h?.bundleId === bundleId) return true;
+      if (Date.now() >= until) return false;
+      await new Promise((r) => setTimeout(r, Math.min(2000, Math.max(50, waitMs / 20))));
+    }
+  }
+
   /** Live config-refresh: deliver the CURRENT env `.claude` layer + refreshed spec permissions into
    * the running instance and re-apply them via `/usr/local/bin/podway-refresh` — WITHOUT recreating the
    * instance or restarting the agent (contrast updateImage, which recreates + `systemctl restart
@@ -937,7 +1098,7 @@ export class IncusProvider implements SandboxProvider {
    * throws. */
   async refreshConfig(
     id: string,
-    opts: { claudeFiles?: { guest_path: string; raw_value: string }[]; permissions?: unknown; relentless?: { hold: boolean; wake: boolean } },
+    opts: { claudeFiles?: { guest_path: string; raw_value: string }[]; permissions?: unknown; relentless?: { hold: boolean; wake: boolean; autopick?: boolean; schedule?: unknown; questions?: unknown } },
   ): Promise<{ refreshed: boolean; note?: string }> {
     try {
       // Refresh the permission preset in the live spec (same freshening as updateImage).
@@ -977,10 +1138,42 @@ export class IncusProvider implements SandboxProvider {
     return this.podAddress(id, this.config.agentPort);
   }
 
+  /** Every preview request and WS upgrade lands here, so a fresh Incus state fetch per call was a
+   * WireGuard round-trip + a large JSON parse on the gateway's hot path (2026-12-04 CPU profile).
+   * A running pod keeps its bridge IP, so a short TTL is safe; a miss/no-address is never cached.
+   * Past the TTL a KNOWN IP still answers at once while one refresh per pod runs in the background:
+   * on 2026-12-11 every Incus /state call hung 30 s for ~20 min and, because the preview awaited the
+   * refresh, every preview and custom domain went dark with it although the pods were fine.
+   * ponytail: no invalidation on restart — a changed IP costs one failed request, then the refresh lands. */
+  private readonly addrCache = new Map<string, { ip: string; at: number }>();
+  private readonly addrRefresh = new Map<string, Promise<string | null>>();
   async podAddress(id: string, port: number): Promise<string> {
-    const ip = await this.instanceIp(id);
+    const hit = this.addrCache.get(id);
+    if (hit && Date.now() - hit.at < ADDR_TTL_MS) return `http://${hit.ip}:${port}`;
+    const refresh = this.refreshAddr(id);
+    if (hit) {
+      refresh.catch(() => undefined); // keep serving the last known IP; the next call retries
+      return `http://${hit.ip}:${port}`;
+    }
+    const ip = await refresh;
     if (!ip) throw new ProviderError(`pod ${id} has no address (not running?)`, "transient");
     return `http://${ip}:${port}`;
+  }
+
+  /** One in-flight state fetch per pod, however many requests are waiting on it. */
+  private refreshAddr(id: string): Promise<string | null> {
+    let p = this.addrRefresh.get(id);
+    if (!p) {
+      p = this.instanceIp(id)
+        .then((ip) => {
+          if (ip) this.addrCache.set(id, { ip, at: Date.now() });
+          else this.addrCache.delete(id);
+          return ip;
+        })
+        .finally(() => this.addrRefresh.delete(id));
+      this.addrRefresh.set(id, p);
+    }
+    return p;
   }
 
   async agentReady(id: string): Promise<boolean> {
@@ -1035,12 +1228,18 @@ export class IncusProvider implements SandboxProvider {
       agentStatus: h?.agentStatus ?? null,
       codexStatus: h?.codexStatus ?? null,
       agentWaitingFor: h?.agentWaitingFor ?? null,
+      agentBackgroundTasks: typeof h?.agentBackgroundTasks === "number" ? h.agentBackgroundTasks : 0,
       memPressurePct: typeof h?.memPressurePct === "number" ? h.memPressurePct : undefined,
       idleMs: h?.idleMs ?? null,
       lastActivityMs: h?.lastActivityMs ?? null,
+      firstOwnerTurnMs: h?.firstOwnerTurnMs ?? null,
       appListening: h?.appListening,
       setupProgress: h?.setupProgress ?? null,
       jobsOverdueMs: h?.jobsOverdueMs,
+      updateHolds: h?.updateHolds,
+      bundleId: h?.bundleId ?? null,
+      ...(h?.usage !== undefined ? { usage: h.usage } : {}),
+      ...(typeof h?.secretRequests === "number" ? { secretRequests: h.secretRequests } : {}),
       reachable: h != null,
     });
   }
@@ -1209,6 +1408,18 @@ export class IncusProvider implements SandboxProvider {
   /** Host-level box stats for the backoffice (docs/plans/box-observability-plan.md):
    * CPU/RAM/disk from the Incus API + each instance's live RAM usage. Pod display
    * names are filled by the control plane (this knows only instance ids). */
+  async hostHealth(): Promise<{ availMb: number | null }> {
+    // One GET /1.0: its own latency is the "is incusd slow" signal; the caller times it.
+    const raw = (await this.incus.serverConfig())["user.podway.hostmem"];
+    const s = withHostMemory({ ramTotalMb: 0, ramUsedMb: 0, pods: [] } as unknown as BoxStats, raw, Date.now());
+    return { availMb: s.hostMeasured ? s.ramTotalMb - s.ramUsedMb : null };
+  }
+
+  async forceRestart(id: string): Promise<void> {
+    // A frozen guest cannot sync or shut down; force is the only way out (what ops did by hand, 2026-12-01).
+    await this.incus.setState(id, "restart", { force: true });
+  }
+
   async boxStats(): Promise<BoxStats> {
     const MB = 1024 * 1024;
     const unreachable: BoxStats = {

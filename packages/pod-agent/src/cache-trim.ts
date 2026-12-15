@@ -42,6 +42,25 @@ export function trimNow(): number {
   return before - cachedMb();
 }
 
+/** Free-page reporting hands memory back only in blocks of 2^order pages. The kernel default (9 = 2 MB) kept
+ * most free memory on the box: afisha crawler used 1.9 GB but held 12.6 GB (2026-11-10). Order 5 (128 KB)
+ * returned 394 MB of 1.4 GB free on test:2 within 30 s, but 12.6 GB box-wide still sat in smaller free pieces
+ * (2026-12-07), so order 3 (32 KB): on test:2 it returned a further 110 MB within a minute at no measurable
+ * extra qemu CPU. Lowers only, never raises an operator's value. */
+export const REPORTING_ORDER = 3;
+export function lowerReportingOrder(file = "/sys/module/page_reporting/parameters/page_reporting_order"): boolean {
+  if (!existsSync(file)) return false;
+  if (Number(readFileSync(file, "utf8").trim()) <= REPORTING_ORDER) return false;
+  writeFileSync(file, String(REPORTING_ORDER));
+  return true;
+}
+
+/** Busy pods are never idle, so the idle trim never ran on a 24/7 pod. Compact alone (no cache drop, so no
+ * slowdown) every MIN_GAP_MS whatever the load: it joins small free pieces into reportable blocks. */
+export function shouldCompact(lastCompactAt: number, now: number): boolean {
+  return now - lastCompactAt >= MIN_GAP_MS;
+}
+
 /** Only inside a VM with a virtio balloon (an Incus pod). In a container (self-host) drop_caches would hit
  * the whole HOST — or fail — so never trim there. */
 export function inBalloonVm(dir = "/sys/bus/virtio/drivers/virtio_balloon"): boolean {
@@ -50,12 +69,25 @@ export function inBalloonVm(dir = "/sys/bus/virtio/drivers/virtio_balloon"): boo
 
 export function startCacheTrim(log: Logger, everyMs = 60_000): NodeJS.Timeout | undefined {
   if (!inBalloonVm()) return undefined;
+  try {
+    if (lowerReportingOrder()) log.info("page_reporting_order_lowered", { order: REPORTING_ORDER });
+  } catch (e) {
+    log.warn("page_reporting_order_failed", { err: (e as Error).message });
+  }
   const s: TrimState = { lastBusyAt: Date.now(), lastTrimAt: 0 };
+  let lastCompactAt = 0;
   return setInterval(() => {
     try {
       const busy = sessionStateFromDisk().status === "busy";
-      if (!shouldTrim(s, Date.now(), busy, os.loadavg()[0] ?? 0)) return;
-      s.lastTrimAt = Date.now();
+      const now = Date.now();
+      if (!shouldTrim(s, now, busy, os.loadavg()[0] ?? 0)) {
+        if (shouldCompact(lastCompactAt, now)) {
+          lastCompactAt = now;
+          writeFileSync("/proc/sys/vm/compact_memory", "1");
+        }
+        return;
+      }
+      s.lastTrimAt = lastCompactAt = now;
       log.info("guest_cache_trimmed", { cacheDroppedMb: trimNow() });
     } catch (e) {
       log.warn("guest_cache_trim_failed", { err: (e as Error).message });

@@ -77,7 +77,7 @@ test.describe("Claude RC lifecycle on the cockpit (simulated)", () => {
     await expect(page.getByRole("link", { name: /open in claude/i })).toHaveCount(0);
   });
 
-  test("unknown: honest 'couldn't be verified' copy — never a spinner, never a success-looking state", async ({
+  test("unknown at rest: a calm 'Ready · checking remote control' — never a spinner, no Open in Claude", async ({
     page,
   }) => {
     await login(page, "approved");
@@ -85,7 +85,8 @@ test.describe("Claude RC lifecycle on the cockpit (simulated)", () => {
     await scriptPodHealth(slug, { rcState: "unknown" });
     await page.goto(`/dashboard/pods/${slug}`);
 
-    const desc = page.getByText(/remote control status couldn.t be verified/i);
+    // Owner, 2026-11-12: the long "couldn't be verified — not a failure, but not confirmed on either" became one calm line.
+    const desc = page.getByText("Ready · checking remote control");
     await expect(desc).toBeVisible({ timeout: 25_000 });
     await expect(desc.locator("..").locator(".animate-spin")).toHaveCount(0);
 

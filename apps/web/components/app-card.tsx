@@ -2,18 +2,15 @@
 
 import Link from "next/link";
 import Image from "next/image";
-import { ArrowUpRight, Code2, FolderGit2 } from "lucide-react";
+import { ArrowUpRight, Code2, GitFork, Globe } from "lucide-react";
 import type { CatalogEntry } from "@/lib/environments";
-import { categoriesFor, formatStars, formatUpdated } from "@/lib/catalog-tags";
+import { DARK_LOGOS, categoriesFor, formatStars, formatUpdated } from "@/lib/catalog-tags";
 // Import from the `./tiers` subpath, NOT the package root: the root barrel pulls in server-only
 // modules (node:fs) and breaks the client bundle. tiers.ts is pure/client-safe.
-import { priceForSize, DEFAULT_POD_SIZE } from "@podway/shared/tiers";
+import { priceForSize, DEFAULT_POD_SIZE, POD_TIERS } from "@podway/shared/tiers";
+import { FREE_POD_LABEL } from "@/lib/pricing-catalog";
 
 export type CardEntry = CatalogEntry & { stars: number | null; updatedAt: string | null };
-
-// Brand marks that are solid monochrome BLACK (no colored variant exists) — they need a light tile
-// to be visible on the dark card. Keyed by the logo filename set in each env's podway.yaml.
-const DARK_LOGOS = new Set(["ghost.png", "umami.png", "vaultwarden.png"]);
 
 // GitHub mark — lucide dropped its brand icons, so a repo link needs this small inline glyph.
 function GithubMark({ className }: { className?: string }) {
@@ -49,17 +46,18 @@ export default function AppCard({
   entry: e,
   enabled,
   variant,
-  publicRef,
-}: {
+  publicRef, freeGb = null}: {
   entry: CardEntry;
   enabled: boolean;
   variant: "workspace" | "app";
   /** Signed-out catalog (`/start?tab=apps`): the card opens the signed-out wizard, keeping the ref. */
   publicRef?: string;
+  /** Free-path viewer's free GB (create-wizard-v1): no price; "Free" when the app's smallest pod fits. */
+  freeGb?: number | null;
 }) {
   const isApp = variant === "app";
   const categories = categoriesFor(e, variant);
-  const TileIcon = e.name === "byo-project" ? FolderGit2 : Code2;
+  const TileIcon = e.name === "byo-project" ? GitFork : e.name === "public-project" ? Globe : Code2;
   const href =
     publicRef != null
       ? `/start?app=${encodeURIComponent(e.name)}${publicRef ? `&ref=${encodeURIComponent(publicRef)}` : ""}`
@@ -83,7 +81,7 @@ export default function AppCard({
       {/* HEADER: big logo left, name + one-line description right (selfh.st layout). */}
       <div className="flex items-start gap-4">
         {isApp ? (
-          // A few brand marks are solid monochrome BLACK (Ghost, Umami, Vaultwarden), so they vanish
+          // A few brand marks are solid monochrome BLACK or dark grey (Ghost, Umami, Vaultwarden, Kroki), so they vanish
           // on the default dark tile — give those a light tile so the logo is visible. Colored/white
           // logos keep the dark tile (a white logo would disappear on a light one).
           <span
@@ -162,13 +160,16 @@ export default function AppCard({
               <span className="truncate">{categories.join(" · ")}</span>
             </span>
           )}
-          {isApp && (
+          {isApp && freeGb == null && (
             <span
               className="ml-auto shrink-0 font-medium text-foreground"
               title="Runs on the smallest pod that fits this app; billed while it runs"
             >
               from ${cost}/mo
             </span>
+          )}
+          {isApp && freeGb != null && POD_TIERS[e.minSize ?? DEFAULT_POD_SIZE].memoryGb <= freeGb && (
+            <span className="ml-auto shrink-0 font-medium text-success">{FREE_POD_LABEL}</span>
           )}
         </div>
       )}

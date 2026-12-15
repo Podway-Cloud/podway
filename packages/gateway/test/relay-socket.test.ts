@@ -179,6 +179,35 @@ describe("relay socket", () => {
     ws.close();
   });
 
+  it("stores the relay's health report frame", async () => {
+    authority.put("C6", "owner-a");
+    const ws = await open("/relay?code=C6");
+    await nextMessage(ws); // relay-hello
+    const report = { type: "relay-health", version: "0.2.8", rssMb: 80, uptimeSec: 5, restarts: 1, lastExitReason: "no gateway link" };
+    ws.send(report);
+    await new Promise((r) => setTimeout(r, 40));
+    expect(authority.health.get("owner-a")).toEqual(report);
+    ws.close();
+  });
+
+  it("the owner's Disconnect closes the live link with 4401 (the relay stops, not reconnects)", async () => {
+    process.env.ADMIN_API_TOKEN = "adm";
+    try {
+      authority.put("C7", "owner-a");
+      const ws = await open("/relay?code=C7");
+      await nextMessage(ws);
+      const http = url.replace(/^ws/, "http");
+      expect((await fetch(`${http}/relay-revoke?owner=owner-a`, { method: "POST" })).status).toBe(401);
+      const closed = new Promise<number>((r) => ws.ws.once("close", (c) => r(c)));
+      const res = await fetch(`${http}/relay-revoke?owner=owner-a`, { method: "POST", headers: { authorization: "Bearer adm" } });
+      expect(await res.json()).toEqual({ closed: true });
+      expect(await closed).toBe(4401);
+      expect(relays.state("owner-a").connected).toBe(false);
+    } finally {
+      delete process.env.ADMIN_API_TOKEN;
+    }
+  });
+
   it("survives a garbage frame from the relay", async () => {
     authority.put("C4", "owner-a");
     const ws = await open("/relay?code=C4");

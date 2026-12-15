@@ -5,7 +5,7 @@ import { priceForRamGb } from "@/lib/pricing-catalog";
 import { cn } from "@/lib/utils";
 
 /**
- * The three compute tiers as selectable cards — used at launch and in the
+ * The compute tiers as selectable cards — used at launch and in the
  * cockpit's resize dialog. `disabledSizes` greys out choices that aren't
  * offered in context (e.g. the current size, or tiers whose disk would shrink).
  */
@@ -22,12 +22,15 @@ export default function SizePicker({
   note?: (s: PodSize) => string | null;
 }) {
   return (
-    <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5">
+    // Columns follow the space the picker HAS, not the screen: in the narrow resize dialog on a wide
+    // screen, viewport breakpoints squeezed 5 cards into one row and the labels overlapped (2026-10-15).
+    <div className="grid grid-cols-[repeat(auto-fill,minmax(8.5rem,1fr))] gap-2">
       {POD_SIZES.map((s) => {
         const t = POD_TIERS[s];
         const disabled = disabledSizes.includes(s);
         const active = value === s;
         const footnote = note?.(s);
+        // Every card shows its monthly price, the free path too (QA F15: a "Free" note with no price read as a trick).
         const price = priceForRamGb(t.memoryGb);
         return (
           <button

@@ -1,4 +1,4 @@
-import { describe, expect, it, beforeEach } from "vitest";
+import { describe, expect, it, beforeEach, vi } from "vitest";
 import path from "node:path";
 import os from "node:os";
 import { promises as fs } from "node:fs";
@@ -77,5 +77,51 @@ describe("resize: handoff + new-params note", () => {
     expect(noteWrite()).toBeUndefined();
     // …but the resize itself still happens.
     expect(provider.resized.at(-1)).toMatchObject({ cpus: 4, memoryGb: 8 });
+  });
+
+  it("records the resize as an ordered step log that never goes backwards (honest-pod-progress, 2026-11-04)", async () => {
+    const s = svc();
+    const pod = await s.launchPod("u1", "plain", { size: "s" });
+    await s.provisionPending();
+    await store.update(pod.id, { status: "running" });
+    const seen: string[] = [];
+    const orig = store.update.bind(store);
+    store.update = async (id, patch) => {
+      if (id === pod.id && typeof patch.updateStage === "string") seen.push(patch.updateStage);
+      return orig(id, patch);
+    };
+
+    await s.resizePod("u1", pod.id, "l");
+
+    const op = (await store.get(pod.id))!.operation!;
+    expect(op).toMatchObject({ kind: "resize", outcome: "ok" });
+    expect(op.steps.map((x) => x.key)).toEqual(["handoff", "stop", "resize", "boot", "agent"]);
+    // The mock pod has no agent window: the hand-off is recorded as skipped, with the reason.
+    expect(op.steps[0]).toMatchObject({ state: "skipped", reason: "Handoff skipped: no agent window was open" });
+    // The stage the old surfaces read only moves forward (it used to go stopping → handoff).
+    const order = ["handoff", "stop", "resize", "boot", "agent"];
+    expect(seen.map((k) => order.indexOf(k))).toEqual([...seen.map((k) => order.indexOf(k))].sort((a, b) => a - b));
+    expect(seen[0]).toBe("handoff");
+    expect((await store.get(pod.id))!.updatingSince).toBeNull();
+  });
+
+  it("an image update's step log starts with the hand-off (it used to write 'starting' first) and ends ok", async () => {
+    const s = svc();
+    const pod = await s.launchPod("u1", "plain", { size: "s" });
+    await s.provisionPending();
+    await store.update(pod.id, { status: "running" });
+    const firstStage: string[] = [];
+    const orig = store.update.bind(store);
+    store.update = async (id, patch) => {
+      if (id === pod.id && typeof patch.updateStage === "string" && firstStage.length === 0) firstStage.push(patch.updateStage);
+      return orig(id, patch);
+    };
+
+    await s.startPodImageUpdate("u1", pod.id, "pod-base");
+    await vi.waitFor(async () => expect((await store.get(pod.id))!.operation?.outcome).toBe("ok"));
+
+    expect(firstStage[0]).toBe("handoff");
+    const op = (await store.get(pod.id))!.operation!;
+    expect(op.steps.map((x) => x.key)).toEqual(["handoff", "recreate"]); // the mock reports only "recreating"
   });
 });

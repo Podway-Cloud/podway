@@ -1,8 +1,7 @@
 import { notFound } from "next/navigation";
-import { requireApprovedUser } from "@/lib/access";
 import { getPodService } from "@/lib/pod-service";
 import { githubConnectConfigured } from "@/lib/github-device";
-import { editionOss } from "@/lib/session";
+import { editionOss, requireUser } from "@/lib/session";
 import { ControlError } from "@podway/control-plane";
 import DashboardPage from "@/components/dashboard-page";
 import GithubWizard from "@/components/github-wizard";
@@ -23,7 +22,7 @@ export default async function GithubConnectPage({
   params: Promise<{ slug: string }>;
   searchParams: Promise<{ from?: string }>;
 }) {
-  const user = await requireApprovedUser();
+  const user = await requireUser();
   const { slug } = await params;
   // Return to the tab the wizard was opened from (e.g. Settings), not the cockpit default.
   const { from } = await searchParams;

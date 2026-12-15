@@ -27,7 +27,7 @@ export default function LandingDemoFrame({ className }: { className?: string }) 
     <iframe
       ref={ref}
       className={className}
-      src="/landing/commute-demo.html"
+      src="/landing/commute-demo.html?theme=light"
       title="Podway demo: start at your desk, continue from your phone"
       loading="lazy"
     />

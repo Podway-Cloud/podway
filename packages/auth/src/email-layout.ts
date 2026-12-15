@@ -28,12 +28,18 @@ const esc = (s: string): string =>
   s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 
 const BLUE = "#2F6BFF";
+/** `**x**` → bold in HTML (applied AFTER escaping, so it can't inject markup); plain `x` in text. */
+// A zero-width non-joiner after each dot stops mail apps turning a pod named "ogo.co.il growth" into a link
+// (Gmail did, 2026-10-17); it is invisible and the text reads the same.
+const bold = (escaped: string): string =>
+  escaped.replace(/\*\*(.+?)\*\*/g, (_m, inner: string) => `<strong>${inner.replace(/\./g, ".&zwnj;")}</strong>`);
+const plain = (s: string): string => s.replace(/\*\*(.+?)\*\*/g, "$1");
 
 export function renderEmail(c: EmailContent): { text: string; html: string } {
   const name = (c.name ?? "").trim() || "there";
   const signoff = c.signoff ?? "— The Podway team";
 
-  const textBody = c.paragraphs.map((p) => (typeof p === "string" ? p : `${p.label}:\n${p.url}`));
+  const textBody = c.paragraphs.map((p) => (typeof p === "string" ? plain(p) : `${p.label}:\n${p.url}`));
   const text = [
     `Hi ${name},`,
     ...textBody,
@@ -47,7 +53,7 @@ export function renderEmail(c: EmailContent): { text: string; html: string } {
   const htmlBody = c.paragraphs
     .map((p) =>
       typeof p === "string"
-        ? para(esc(p))
+        ? para(bold(esc(p)))
         : para(`<a href="${esc(p.url)}" style="color:${BLUE};text-decoration:underline">${esc(p.label)}</a>`),
     )
     .join("");

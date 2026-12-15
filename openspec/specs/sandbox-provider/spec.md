@@ -217,6 +217,38 @@ grow-only, so an existing pod keeps its current volume; the new sizes apply to n
 - **WHEN** a pod is resized to less RAM (a smaller swap reserve) while its disk high-water is unchanged
 - **THEN** the home volume SHALL stay at its current size rather than attempt a shrink Incus would reject
 
+### Requirement: Incus pod root disk is an explicit, grow-only 20 GiB
+
+The Incus provider SHALL give every pod's instance an explicit local `root` disk device with a `size`
+(default 20 GiB, `PODWAY_INCUS_POD_ROOT_GB`, never below 10) on create AND on the update recreate, rather
+than inheriting the box `default` profile's root, which has no size and so is Incus's built-in 10 GiB (the
+OS alone filled it to 56–90 %). On an update the size SHALL be the larger of the configured size and the
+old instance's own `root` device size, so a root grown by hand is never shrunk (Incus cannot shrink a
+block volume and would fail the recreate). The size is NOT set on the `default` profile: that would resize
+every instance at once. The root zvol is a thin ZFS clone, so the larger size costs box disk only as a pod
+fills it. Inside the guest, `pb_grow_root` (refresh-common.sh, run by init.sh every boot) grows the root
+partition and ext4 to the disk, finding the disk by the `/` mount — some pods have home on `sda` and root on
+`sdb`, where the image's `incus-growpart.service` (hard-coded `/dev/sda`) fails. A pod that is not
+recreated keeps its 10 GiB root until an update or a manual `incus config device override … root size=…`
+plus restart (a live override does not reach the running guest). Self-host (`LocalProvider`): not
+applicable — a Docker pod's root is the host's overlay storage with no per-pod size; `pb_grow_root` skips
+a non-block root.
+
+#### Scenario: New pod
+
+- **WHEN** an Incus pod is created
+- **THEN** its instance SHALL carry `root: {type: disk, path: /, pool, size: 20GiB}`
+
+#### Scenario: Update of a 10 GiB pod
+
+- **WHEN** a pod whose root is inherited from the profile is updated
+- **THEN** the new instance's root SHALL be 20 GiB and the guest SHALL grow `/` to it at boot
+
+#### Scenario: Update never shrinks
+
+- **WHEN** a pod whose root device was grown to more than the configured size is updated
+- **THEN** the new instance SHALL keep that larger size
+
 ### Requirement: Persistent filesystem across suspend and instance replacement
 
 A pod's home volume SHALL persist its contents across suspend/resume and across instance
@@ -406,6 +438,46 @@ The provider SHALL enable free-page reporting on the pod VM's balloon device on 
 image update, so memory the guest frees is released to the host. Measured 2026-09-28: a 1.2 GB guest
 allocation freed returned to the host within 40 seconds.
 
+Inside the pod, the pod-agent SHALL lower the guest's free-page reporting block size from the kernel
+default (order 9, 2 MB) to order 3 (32 KB), never raising a lower value, and SHALL compact guest memory
+every hour even while the pod is busy, so fragmented free memory is also returned. Measured 2026-11-10:
+afisha crawler used 1.9 GB but the host held 12.6 GB for it; on test:2 order 5 returned 461 MB of
+1.4 GB free within a minute. Order 5 still left 12.6 GB box-wide in smaller free pieces (2026-12-07);
+order 3 returned a further 110 MB on test:2 within a minute with no measurable extra qemu CPU.
+
+On every box (box 1 and each box in `scripts/incus/boxes.txt`, installed by `scripts/incus/box/install.sh`),
+`podway-cpu-share` SHALL run every minute and move each pod's qemu process (all its threads) out of the shared
+`incus.service` cgroup into its own transient systemd scope `podway-<pod>.scope` under `podway.slice`
+(CPUWeight 1000 against system.slice's 100), with CPUWeight = 100 x the pod's vCPUs (a quarter of that for the
+pods in the service's `LOW` list), once that qemu is at least `MIN_AGE_S` (300 s) old, so a booting pod is
+never moved. Without it the kernel shared CPU per THREAD, so a pod with 8 busy vCPUs starved a pod with one
+busy thread whatever its size. There is NO CPUQuota: the vCPU count already caps the guest, and a quota
+(first shipped at vCPUs x 100%) only throttled whole qemus whose I/O threads added to a busy boot (a booting
+Uptime Kuma pod: 8 s throttled in 28 min), so the script clears any quota it finds. Scopes are ordered before
+`incus-startup.service`, so a host shutdown still stops VMs through Incus first. When qemu exits (stop,
+restart, move) the empty scope is dropped and the next run adopts the new process; it SHALL NOT restart,
+pause or resize a pod.
+Proof on box 1 (2026-12-14), two scratch VMs pinned to the same 2 host cores, a 4-vCPU VM running 4 busy
+loops: a 2-vCPU VM's single busy thread ran at 51% of its uncontended speed with the shared cgroup and 94-98%
+with per-pod scopes; restart, stop and start re-adopted the new qemu. On Phoenix, a scratch VM adopted 12 s
+into boot booted in the same 43 s as one left alone.
+
+On the box, `podway-mem-pressure` SHALL reclaim guest page cache only when host MemAvailable is below
+6 GiB (stopping at 10 GiB), SHALL skip pods whose guest MemFree is above 20% of their RAM, and SHALL
+compact the guest after each reclaim so the freed pages can be reported back.
+Every such reclaim SHALL be file-only: guest kernel 6.8 has no `swappiness=` argument to
+`memory.reclaim`, so the script SHALL set the guest's `vm.swappiness` to 0 for the write and restore it.
+
+With `CAP_PCT` set (0 = off, the default), the script SHALL also cap file cache on pods of at least
+`CAP_MIN_RAM_GB` (8) when the box is NOT under pressure: a pod whose cache is above `CAP_PCT` of its RAM
+SHALL be asked for the excess, at most `STEP_GB` per `COOLDOWN_S`, never below `MIN_CACHE_GB`, and SHALL
+be skipped while its evicted cache comes back (`workingset_refault_file`) faster than `REFAULT_MB` per
+minute, because that cache is a working set.
+Pilot 2026-12-08 on test:2 (4 GB, cap 15%, 1 GB cold read every 20 min, 200 MB hot file re-read every
+30 s): each cold read was reclaimed within a minute (618/580/888 MB asked, host RSS −0.5/−0.65/−0.85 GB),
+steady host RSS 3.0 GB vs 3.5–3.8 GB uncapped, zero swap-out from the capped reclaims (pswpout flat), I/O
+PSI some avg60 ≤ 1.8% (mostly < 0.6%); a cap below the hot set refaulted 10–40 MB/min, hence `REFAULT_MB`.
+
 #### Scenario: A new or updated pod
 - **WHEN** the provider creates, resizes or recreates a pod VM whose home is a block volume
 - **THEN** the VM's guest RAM SHALL be anonymous, private and mergeable
@@ -420,6 +492,11 @@ allocation freed returned to the host within 40 seconds.
 - **GIVEN** a pod VM started with the private backing
 - **WHEN** the guest has touched N GiB of RAM
 - **THEN** the host memory held for that VM SHALL be about N GiB or less, never about 2N
+
+#### Scenario: A busy pod with fragmented free memory
+- **GIVEN** a pod VM that is never idle, with GBs free inside it in pieces smaller than 2 MB
+- **WHEN** the pod-agent has started and an hour has passed
+- **THEN** the host memory held for that VM SHALL drop to about what the guest uses plus its cache
 
 #### Scenario: A guest frees memory
 - **GIVEN** a running pod VM with free-page reporting on
@@ -483,3 +560,60 @@ when the stats are not host-measured and SHALL NOT claim spare capacity from Inc
 - **GIVEN** the box has not published for more than five minutes
 - **WHEN** the admin box page loads
 - **THEN** it SHALL show a warning that the RAM numbers overstate free memory
+
+### Requirement: A provider can switch a running pod to an app bundle (fast-ship-loop, in progress)
+
+`SandboxProvider.applyBundle(id, bundle)` SHALL switch a running pod to an app bundle without recreating
+it. On Incus the pod SHALL download the archives from the build box (`<baseUrl>/<id>/core.tar.gz`,
+`<baseUrl>/parts/<name>.tar.gz`) and only the CLI parts it lacks; the SHA256SUMS it checks against SHALL
+arrive over the Incus API (the trusted channel), and the bundle's own `podway-bundle-apply` SHALL run only
+after its core passed that check. After the switch the provider SHALL run `podway-refresh`, restart
+pod-agent and wait (60 s by default) for `/healthz` to report the new `bundleId`; otherwise it SHALL roll
+back and restart again. Every field of the delivery SHALL be validated before it reaches a shell or a URL.
+The result is `ok`, or `refused` (nothing changed), `rolled_back`, `failed`, `unreachable` or
+`unsupported`. The self-host `LocalProvider` SHALL answer `unsupported` (edition difference: bundle
+updates are cloud-only for now; self-host updates by image). `PodService.applyPodBundle` SHALL store the
+pod's new `bundleId` only on `ok`, and SHALL record `bundle_applied` or `bundle_failed`.
+
+Disk (the pod's root disk is ~9.6 GB and the CLI parts unpack there): `podway-bundle-apply install` SHALL
+first delete CLI parts that neither the current release, a stable path, nor the incoming bundle uses (never
+the current release's — a rollback returns to them), then require free space for the UNPACKED size of only
+the parts the pod lacks (each archive's gzip size field) plus 100 MB, counting a staged archive on the same
+disk only until it is unpacked: each archive SHALL be deleted right after it unpacks, biggest first. Staging
+stays on the root disk (`/var/tmp/podway-bundle`), not the owner's home volume: root runs the bundle's
+apply script from there, and a directory the `dev` user owns could be swapped under it. A refused apply
+SHALL leave no staged archives behind. Install, rollback and gc SHALL run one at a time (a lock); under it, install SHALL
+first delete what an earlier, cut-off apply left — half-unpacked parts (`cli/*.tmp`), an unpacked core
+(`releases/.incoming`) and every other staging dir under `/var/tmp/podway-bundle` — BEFORE measuring free
+space, so those leftovers never refuse the retry (2026-12-01: an overload cut off night applies on 4 pods,
+each kept ~870 MB and hit 92–94% disk). Measured 2026-11-30 (0.8.142, Claude 2.1.332 + Codex 0.172.0,
+~1.3 GB unpacked): the old "3x the archives + 200 MB" asked 1793 MB and refused test:2 at 1156 MB free;
+the new check asks ~1050 MB and the switch left 370 MB, 1663 MB after gc.
+
+Rollback window + periodic gc: `podway-bundle-apply gc` SHALL delete every release but the current and the
+previous, every CLI part neither of them (nor a stable path) uses, and staging dirs under
+`/var/tmp/podway-bundle` older than 6 h. The previous release, with its CLI parts, SHALL stay a rollback target
+only while the current release is under 24 h old (the `current` link's mtime is the switch time) AND the root
+disk has at least 1.5 GB free; past either, gc SHALL delete it, its parts and the `previous` record, and a later
+`rollback` SHALL refuse ("no previous release") changing nothing. gc SHALL never drop it within 10 min of a
+switch (applyBundle's health check may still roll back). A rollback to a previous release whose parts are gone
+SHALL keep the newer CLI's links instead of dangling. gc SHALL run after every successful apply, from pod-agent
+(as root) 15 min after start and every 6 h, and from `podway doctor --fix` on a low root disk — the post-apply
+run alone left ~1.3 GB of old parts on pods whose apply was cut off (inevitable-mollusk, 0.8.145, 93% full,
+2026-12-01).
+
+#### Scenario: pod-agent does not come back on the new bundle
+- **WHEN** `/healthz` does not report the new bundle within the wait
+- **THEN** the pod is switched back to its previous release, pod-agent restarts, and the result is `rolled_back`
+
+#### Scenario: The rollback window ends
+- **WHEN** gc runs and the current release is 24 h old, or the root disk has under 1.5 GB free (and the switch was over 10 min ago)
+- **THEN** the previous release, its CLI parts and the `previous` record are deleted, and `rollback` refuses without changing anything
+
+#### Scenario: A pod-agent-only bundle
+- **WHEN** the pod already has every CLI part the bundle names
+- **THEN** only the core archive is downloaded
+
+#### Scenario: A bundle that brings new CLI versions on a pod with ~1.2 GB free
+- **WHEN** the new parts unpack to less than the free space minus 100 MB, with their archives staged on the root disk
+- **THEN** the install SHALL proceed, deleting each archive once unpacked, and SHALL NOT delete the current release's parts before the switch

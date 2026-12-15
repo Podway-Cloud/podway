@@ -12,8 +12,8 @@ describe("sign-in free setup note", () => {
     expect(await freeSetupNote("/start?app=uptime-kuma&ref=selfhost-lineup")).toMatch(/^You're setting up Uptime Kuma — free during early access/);
   });
   it("a Small app is free only for an email-* lead", async () => {
-    expect(await freeSetupNote("/start?app=n8n&ref=selfhost-lineup")).toBeUndefined();
-    expect(await freeSetupNote("/start?app=n8n&ref=email-batch-a")).toMatch(/n8n — free during early access/);
+    expect(await freeSetupNote("/start?app=baserow&ref=selfhost-lineup")).toBeUndefined();
+    expect(await freeSetupNote("/start?app=baserow&ref=email-batch-a")).toMatch(/Baserow — free during early access/);
   });
   it("no line for other targets or unknown apps", async () => {
     expect(await freeSetupNote("/dashboard")).toBeUndefined();

@@ -93,3 +93,11 @@ export function setKeysIn(envPath: string): Set<string> {
   }
   return keys;
 }
+
+/** Requests still waiting on the owner: asked for and not yet set. The healthz count and the
+ * /secret-requests list both use this, so the dashboard's "waiting on you" marker clears the
+ * moment a secret is filled (it used to count filled ones too). */
+export function openRequests(requestsPath: string, envPath: string): SecretRequest[] {
+  const satisfied = setKeysIn(envPath);
+  return readRequests(requestsPath).filter((r) => !satisfied.has(r.key));
+}

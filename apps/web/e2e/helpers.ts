@@ -1,4 +1,4 @@
-import type { Page } from "@playwright/test";
+import { expect, type Locator, type Page } from "@playwright/test";
 import { USERS, DB } from "./users";
 import { WEB_PORT } from "./ports";
 
@@ -48,6 +48,23 @@ export async function agePod(slug: string, hours: number): Promise<void> {
   }
 }
 
+/** A pod's custom domain as the gateway's poller leaves it an hour after a failed DNS check: old + in
+ *  `error` with the reason (the e2e stack runs no poller; the transition itself is a control-plane test). */
+export async function failPodDomain(slug: string, error: string): Promise<void> {
+  const { Client } = await import("pg");
+  const { readFileSync } = await import("node:fs");
+  const path = await import("node:path");
+  const state = JSON.parse(readFileSync(path.join(process.cwd(), ".e2e-state.json"), "utf8")) as { dbUrl?: string };
+  if (!state.dbUrl) throw new Error("e2e state has no dbUrl — is global-setup current?");
+  const c = new Client({ connectionString: state.dbUrl });
+  await c.connect();
+  try {
+    await c.query(`UPDATE custom_domains SET status = 'error', error = $2, created_at = now() - interval '2 hours' WHERE pod_id = $1`, [slug, error]);
+  } finally {
+    await c.end();
+  }
+}
+
 /**
  * Seed a DURABLE account-level GitHub connection for a user (global-github-connection): the cockpit
  * add-repo wizard and Settings card read this. The token is encrypted with the e2e's fixed
@@ -74,6 +91,29 @@ export async function connectGithubAccount(email: string): Promise<void> {
       `INSERT INTO github_connections (user_id, token_enc, login, connected_at, expires_at) VALUES ($1,$2,$3,now(),NULL)`,
       [userId, encryptSecret("e2e-token", key), "octocat"],
     );
+  } finally {
+    await c.end();
+  }
+}
+
+/** Seed a stored Cloudflare connection for a test user (cloudflare-stay-connected) — the real OAuth consent
+ * can't run headless. The token is fake; DNS calls go to e2e/fake-cloudflare.ts. */
+export async function connectCloudflareAccount(email: string): Promise<void> {
+  const { Client } = await import("pg");
+  const { encryptSecret } = await import("@podway/shared/crypto");
+  const { readFileSync } = await import("node:fs");
+  const path = await import("node:path");
+  const state = JSON.parse(readFileSync(path.join(process.cwd(), ".e2e-state.json"), "utf8")) as { dbUrl?: string };
+  if (!state.dbUrl) throw new Error("e2e state has no dbUrl — is global-setup current?");
+  const key = Buffer.from("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "base64"); // the e2e PODWAY_CRED_KEY
+  const c = new Client({ connectionString: state.dbUrl });
+  await c.connect();
+  try {
+    const u = await c.query(`SELECT id FROM "user" WHERE email = $1`, [email]);
+    const userId = u.rows[0]?.id as string | undefined;
+    if (!userId) throw new Error(`connectCloudflareAccount: no user ${email}`);
+    await c.query(`DELETE FROM cloudflare_connections WHERE user_id = $1`, [userId]);
+    await c.query(`INSERT INTO cloudflare_connections (user_id, access_enc) VALUES ($1,$2)`, [userId, encryptSecret("e2e-cf-token", key)]);
   } finally {
     await c.end();
   }
@@ -106,18 +146,30 @@ export async function acceptCookies(page: Page): Promise<void> {
  * the page's request context so the session cookie lands in the browser. Signs
  * up on first use, signs in if the account already exists.
  */
+/** One retry on a dropped connection: the CI dev server resets sockets under load (`read ECONNRESET` on
+ * the very first sign-up POST, launch-config 2026-11-05). An HTTP error status is NOT retried. */
+async function postOnce(page: Page, url: string, opts: Parameters<Page["request"]["post"]>[1]) {
+  try {
+    return await page.request.post(url, opts);
+  } catch (e) {
+    if (!/ECONNRESET|socket hang up|ECONNREFUSED/.test(String(e))) throw e;
+    await new Promise((r) => setTimeout(r, 1_000));
+    return page.request.post(url, opts);
+  }
+}
+
 export async function login(page: Page, key: UserKey): Promise<void> {
   const u = USERS[key];
   // Send Origin like a browser does: a page that already set a cookie (the landing A/B or the first-touch
   // ref cookie) makes these calls "credentialed", and better-auth's CSRF check then needs Origin.
   const headers = { Origin: `http://localhost:${WEB_PORT}` };
-  const signup = await page.request.post("/api/auth/sign-up/email", {
+  const signup = await postOnce(page, "/api/auth/sign-up/email", {
     data: { email: u.email, password: u.password, name: u.name },
     headers,
     failOnStatusCode: false,
   });
   if (!signup.ok()) {
-    const signin = await page.request.post("/api/auth/sign-in/email", {
+    const signin = await postOnce(page, "/api/auth/sign-in/email", {
       data: { email: u.email, password: u.password },
       headers,
       failOnStatusCode: false,
@@ -138,16 +190,10 @@ export async function login(page: Page, key: UserKey): Promise<void> {
  * "Launch" on a tile links to /dashboard/pods/new?env=…; the wizard's "Launch
  * pod" creates it and then renders a /pods/<slug> web-terminal link.
  */
-/** The EXACT labels the Agents toggles render (launch-configure.tsx's AGENT_LABELS). Anchored so
- * they can't match a longer heading on the same step — and kept as named constants because getting
- * "Claude" vs "Claude Code" wrong is precisely what made this helper fail silently before. */
-const CLAUDE_LABEL = /^claude code$/i;
-const CODEX_LABEL = /^codex$/i;
-
-/** The Agents multi-select toggle for one agent (launch-configure.tsx renders each as a
- * `<button aria-pressed>` carrying the agent's logo + label). */
-function agentToggle(page: Page, label: RegExp) {
-  return page.getByRole("button", { name: label }).first();
+/** Open the Name it screen's "More options" (size + agents) if it is closed. */
+export async function openMoreOptions(page: import("@playwright/test").Page): Promise<void> {
+  const more = page.locator("details", { has: page.getByText("More options", { exact: true }) });
+  if ((await more.getAttribute("open")) === null) await more.locator("summary").click();
 }
 
 export async function launchPod(
@@ -156,7 +202,6 @@ export async function launchPod(
   opts: { name?: string; agent?: string } = {},
 ): Promise<string> {
   const podName = opts.name ?? "e2e-pod";
-  let agentPicked = false;
   // Launch a NAMED environment. This used to click the first "Launch" link in the
   // catalog, which silently became `byo-project` once that env existed — and a BYO
   // env REQUIRES a repository, so "Create pod" stays disabled and every test that
@@ -164,64 +209,16 @@ export async function launchPod(
   // Docker (fixed 2026-07-29); a helper that depends on catalog ORDER is fragile by
   // construction, so it now asks for what it wants.
   await page.goto(`/dashboard/pods/new?env=${env}`);
-  // Walk the launch wizard (Basics → [GitHub] → Agents → [Secrets] → Review): on each step
-  // fill any secret fields (so a required one doesn't keep the step gated), then
-  // advance — clicking "Create pod" as soon as the Review step offers it. Non-BYO
-  // envs only, so there's no GitHub repo gate to satisfy here.
-  for (let guard = 0; guard < 6; guard++) {
-    // Basics requires a name before Next enables — fill it when the field is present.
-    const nameInput = page.locator("#pod-name");
-    // Set it whenever it differs: every create path now opens with a default "my <app>" name.
-    if ((await nameInput.count()) > 0 && (await nameInput.inputValue()) !== podName) {
-      await nameInput.fill(podName);
-    }
-    const secretInputs = page.locator('input[type="password"]');
-    for (let i = 0; i < (await secretInputs.count()); i++) {
-      await secretInputs.nth(i).fill("e2e-placeholder");
-    }
-    // Pick a non-default agent when asked. The Agents control is a MULTI-SELECT of
-    // `<button aria-pressed>` toggles ("pick one or more", launch-configure.tsx) and lives on the
-    // AGENTS step — it used to be a radio-group, so `getByRole("radio")` matched nothing and the
-    // old `if (count > 0)` guard silently skipped, launching every `agent: "codex"` pod as CLAUDE.
-    // onboarding.spec.ts's Codex test then failed against a page behaving perfectly correctly.
-    // Tolerant per step (we pass through Basics first, where no toggle exists) but asserted AFTER
-    // the loop — a selector that silently no-ops is exactly how this rotted unnoticed.
-    if (opts.agent && !agentPicked) {
-      const wantCodex = /codex/i.test(opts.agent);
-      const toggle = agentToggle(page, wantCodex ? CODEX_LABEL : CLAUDE_LABEL);
-      if ((await toggle.count()) > 0) {
-        if ((await toggle.getAttribute("aria-pressed")) !== "true") await toggle.click();
-        // Drop the other agent so the requested one is the pod's PRIMARY — `agents:` is sent as an
-        // ordered list, so leaving BOTH on makes claude-code primary and the pod renders the Claude
-        // sign-in regardless of what the test asked for. Assert the de-select actually happened:
-        // my first version matched /^claude$/ against a button labelled "Claude Code", so it
-        // silently didn't fire — the very failure mode this block exists to fix.
-        const other = agentToggle(page, wantCodex ? CLAUDE_LABEL : CODEX_LABEL);
-        if ((await other.count()) > 0 && (await other.getAttribute("aria-pressed")) === "true") {
-          await other.click();
-          if ((await other.getAttribute("aria-pressed")) === "true") {
-            throw new Error(
-              `launchPod: could not de-select the other agent, so "${opts.agent}" would not be primary`,
-            );
-          }
-        }
-        agentPicked = true;
-      }
-    }
-    const create = page.getByRole("button", { name: /^create pod$/i });
-    if ((await create.count()) > 0) {
-      await create.click();
-      break;
-    }
-    await page.getByRole("button", { name: /^next$/i }).click();
+  // The "Name it" screen (create-wizard-v1): one screen — name, the env's secrets, a closed "More
+  // options" (size + agents), and "Create my pod". Non-BYO envs only, so there's no repo gate here.
+  const nameInput = page.locator("#pod-name");
+  // Every create path opens with a default name; set ours.
+  await nameInput.fill(podName);
+  const secretInputs = page.locator('input[data-secret-masked]');
+  for (let i = 0; i < (await secretInputs.count()); i++) {
+    await secretInputs.nth(i).fill("e2e-placeholder");
   }
-  if (opts.agent && !agentPicked) {
-    throw new Error(
-      `launchPod: asked for agent "${opts.agent}" but never found its toggle in the wizard — the ` +
-        `Agents control changed shape again. Failing loudly on purpose: the previous version skipped ` +
-        `silently and launched Claude pods for every codex test.`,
-    );
-  }
+  await page.getByRole("button", { name: /^create my pod$/i }).click();
   // Once the pod exists we navigate to its durable setup page — the slug is in
   // the URL, so state survives refresh/close/reopen. Wait for a REAL slug (not
   // the /new configure route it starts on).
@@ -233,6 +230,15 @@ export async function launchPod(
   );
   const slug = new URL(page.url()).pathname.split("/").pop();
   if (!slug) throw new Error(`no pod slug in setup URL: ${page.url()}`);
+  // Set-up offers Claude only (owner, 2026-11-10), so a Codex-primary pod comes from the e2e-only switch.
+  if (opts.agent && opts.agent !== "claude-code") {
+    // Adding an agent needs the pod running, so retry while it provisions.
+    await expect(async () => {
+      const r = await page.request.post("/api/e2e/switch-agent", { data: { slug, agent: opts.agent } });
+      expect(r.ok(), `switch to ${opts.agent}: ${r.status()}`).toBe(true);
+    }).toPass({ timeout: 60_000 });
+    await page.reload();
+  }
   return slug;
 }
 
@@ -280,6 +286,24 @@ export async function scriptPodHealth(
      * fake-provider.ts's exec()) — lets a test prove the Restore-remote-control button's
      * click-through without a real broker to restore against. */
     rcRestoreTo?: "active" | "recovering" | "down" | "login-required" | "unknown";
+    /** Claude's live activity (busy | shell | idle | waiting) and an idle Claude's background tasks. */
+    agentStatus?: string;
+    agentBackgroundTasks?: number;
+    /** Is anything answering on the app port (the preview card's "starting" vs live states). */
+    appListening?: boolean;
+    /** Codex: signed in, its live sign-in value, remote control on (fake-provider.ts). */
+    codexAuthed?: boolean;
+    codexAuthUrl?: string | null;
+    codexRcActive?: boolean;
+    /** The link the fake pod prints once a Codex relogin reaches it (fake-provider exec). */
+    codexAuthUrlOnRelogin?: string;
+    codexDeviceCodeOnRelogin?: string;
+    /** Codex's classified sign-in state, verbatim (a relogin clears it). */
+    codexAuthState?: { state: string; reason?: string };
+    /** Claude's classified sign-in state, verbatim (fake-provider.ts): signed in after a paste, an ended login… */
+    claudeAuthState?: { state: string; reason?: string };
+    /** The fake teardown fails, so Delete's error path can be driven. */
+    destroyFails?: boolean;
   } | null,
 ): Promise<void> {
   const { readFileSync, writeFileSync } = await import("node:fs");
@@ -327,6 +351,15 @@ export async function scriptPodGithub(
   writeFileSync(file, JSON.stringify(all));
 }
 
+/** Script a pod's CPU/disk on /healthz (same per-pod sidecar). `null` = a pod-agent that does not report
+ * it yet (older bundle) → the admin list shows "—". */
+export async function scriptPodUsage(
+  slug: string,
+  usage: { cpuPct: number; homeUsedMb: number; homeTotalMb: number; rootUsedMb: number | null; rootTotalMb: number | null } | null,
+): Promise<void> {
+  await scriptPodGithub(slug, { usage } as never); // same merge-into-sidecar write
+}
+
 /**
  * Script the secrets an agent has "asked for" from inside a pod (same per-pod sidecar),
  * so the cockpit's agent-request callout can be exercised without a real running agent.
@@ -357,15 +390,140 @@ export async function seedReport(fp: string, summary: string, area = "cli", coun
   }
 }
 
-/** Pin this browser context to one homepage A/B arm (landing-computer-vs-selfhost-2026-10), for tests
+/** Pin this browser context to one homepage A/B arm (landing-computer-default-2026-11), for tests
  * that assert one landing's content; arm-neutral tests should NOT pin, so they cover both arms. */
 export async function pinLandingArm(
   context: import("@playwright/test").BrowserContext,
   baseURL: string,
-  arm: "agent-computer" | "selfhost",
+  arm: "agent-computer" | "selfhost" | "business",
 ): Promise<void> {
   await context.addCookies([
-    { name: "pb_landing_computer_vs_selfhost_variant", value: arm, url: baseURL },
+    { name: "pb_landing_computer_default_variant", value: arm, url: baseURL },
     { name: "pb_landing_visitor", value: "visitor_e2e0000000000000", url: baseURL },
   ]);
+}
+
+/** Set a pod's recorded disk size (e.g. an older pod created before its tier's disk grew). */
+export async function setPodDiskGb(slug: string, gb: number): Promise<void> {
+  const { Client } = await import("pg");
+  const { readFileSync } = await import("node:fs");
+  const path = await import("node:path");
+  const state = JSON.parse(readFileSync(path.join(process.cwd(), ".e2e-state.json"), "utf8")) as { dbUrl?: string };
+  if (!state.dbUrl) throw new Error("e2e state has no dbUrl — is global-setup current?");
+  const c = new Client({ connectionString: state.dbUrl });
+  await c.connect();
+  try {
+    await c.query(`UPDATE pods SET disk_gb = $2 WHERE id = $1`, [slug, gb]);
+  } finally {
+    await c.end();
+  }
+}
+
+/**
+ * React's DEV-only hydration warning when the ONLY difference is a React useId value (`_R_…`) on an id/aria
+ * attribute — a Radix menu/tab id. Measured 2026-11-05: the SERVER renders the same id on every load (75/75),
+ * only the browser's first render sometimes differs (~4% of `next dev --turbopack` loads, 0/60 on `next start`).
+ * It is a dev-server/React hydration race, not app code; any OTHER mismatch (text, class, element) still fails.
+ */
+export function isDevUseIdRace(text: string): boolean {
+  if (!text.startsWith("A tree hydrated but some attributes of the server rendered HTML didn't match")) return false;
+  // React's diff lines are "+" / "-" then deep indentation; the warning's own bullets are "- " + text.
+  const diff = text.split("\n").filter((l) => /^[+-]\s{2,}\S/.test(l));
+  return diff.length > 0 && diff.every((l) => /^[+-]\s+(id|aria-controls|aria-labelledby|aria-describedby|htmlFor|for)="[^"]*_R_[^"]*"$/.test(l));
+}
+
+/** Every page error and console error on `page` (all URLs), minus the dev-only useId race above. Assert with
+ * `expect(errors, errors.join("\n")).toEqual([])` — this replaces counting the dev overlay's "N Issues", which
+ * also counts that race and so flaked. */
+export function trackPageErrors(page: Page, label = ""): string[] {
+  const errors: string[] = [];
+  page.on("pageerror", (e) => errors.push(`${label}pageerror: ${e.message}`));
+  page.on("console", (m) => {
+    if (m.type() === "error" && !isDevUseIdRace(m.text())) errors.push(`${label}console@${page.url()}: ${m.text()}`);
+  });
+  return errors;
+}
+
+/**
+ * Wait until React has hydrated `locator`'s element, so an event sent to it reaches a handler.
+ *
+ * Under `next dev` on a loaded CI box the server HTML can sit on screen for seconds before React hydrates.
+ * Playwright's actionability checks pass on that HTML (visible, enabled, stable), so a click or a dispatched
+ * event in that window lands on an element with no handler and is silently lost: the fleet-update switch
+ * stayed checked and the secrets paste staged nothing (CI, 2026-11-10/17). React stamps every hydrated host
+ * element with a `__reactProps$…` key; its presence is the condition, not a guessed sleep.
+ */
+export async function waitForHydrated(locator: Locator, timeout = 30_000): Promise<void> {
+  await expect
+    .poll(() => locator.evaluate((el) => Object.keys(el).some((k) => k.startsWith("__reactProps$"))), { timeout })
+    .toBe(true);
+}
+
+/** A connected GitHub account for `email` (mock token; repos come from the e2e GitHub stub). */
+export async function seedGithubConnection(email: string): Promise<void> {
+  const { readFileSync } = await import("node:fs");
+  const path = await import("node:path");
+  const { Client } = await import("pg");
+  const { encryptSecret } = await import("@podway/shared/crypto");
+  const state = JSON.parse(
+    readFileSync(path.join(process.cwd(), ".e2e-state.json"), "utf8"),
+  ) as { dbUrl?: string };
+  if (!state.dbUrl) throw new Error("e2e state has no dbUrl — is global-setup current?");
+
+  const client = new Client({ connectionString: state.dbUrl });
+  await client.connect();
+  try {
+    const user = await client.query<{ id: string }>(`SELECT id FROM "user" WHERE email = $1`, [email]);
+    if (!user.rows[0]) throw new Error(`no e2e user for ${email}`);
+    await client.query(
+      `INSERT INTO github_connections (user_id, token_enc, login, expires_at)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (user_id) DO UPDATE
+       SET token_enc = EXCLUDED.token_enc, login = EXCLUDED.login, expires_at = EXCLUDED.expires_at`,
+      [
+        user.rows[0].id,
+        encryptSecret("e2e-github-token", Buffer.alloc(32)),
+        "octocat",
+        new Date(Date.now() + 60 * 60 * 1000),
+      ],
+    );
+  } finally {
+    await client.end();
+  }
+}
+
+/** Seed a CONNECTED relay (fresh heartbeat) with a health report and a reconnect token for a test user —
+ * a real relay can't run in the e2e. Returns a query helper and a cleanup that removes the rows. */
+export async function seedRelayConnection(
+  email: string,
+  health: { version: string; rssMb: number; uptimeSec: number; restarts: number; lastExitReason: string | null },
+): Promise<{ tokens: () => Promise<number>; cleanup: () => Promise<void> }> {
+  const { Client } = await import("pg");
+  const { readFileSync } = await import("node:fs");
+  const path = await import("node:path");
+  const state = JSON.parse(readFileSync(path.join(process.cwd(), ".e2e-state.json"), "utf8")) as { dbUrl?: string };
+  if (!state.dbUrl) throw new Error("e2e state has no dbUrl — is global-setup current?");
+  const run = async <T>(fn: (c: InstanceType<typeof Client>) => Promise<T>): Promise<T> => {
+    const c = new Client({ connectionString: state.dbUrl });
+    await c.connect();
+    try { return await fn(c); } finally { await c.end(); }
+  };
+  const userId = await run(async (c) => (await c.query(`SELECT id FROM "user" WHERE email = $1`, [email])).rows[0]?.id as string);
+  if (!userId) throw new Error(`seedRelayConnection: no user ${email}`);
+  const cleanup = () => run(async (c) => {
+    await c.query(`DELETE FROM relay_connections WHERE owner_id = $1`, [userId]);
+    await c.query(`DELETE FROM relay_tokens WHERE owner_id = $1`, [userId]);
+  });
+  await cleanup();
+  await run(async (c) => {
+    await c.query(
+      `INSERT INTO relay_connections (owner_id, connected_at, last_seen_at, login_domains, health) VALUES ($1, now(), now() + interval '10 minutes', '[]', $2)`,
+      [userId, JSON.stringify({ ...health, at: new Date().toISOString() })],
+    );
+    await c.query(`INSERT INTO relay_tokens (token, owner_id, created_at, expires_at, last_used_at) VALUES ($1, $2, now(), now() + interval '30 days', now())`, [`e2e-${userId}`, userId]);
+  });
+  return {
+    tokens: () => run(async (c) => Number((await c.query(`SELECT count(*) FROM relay_tokens WHERE owner_id = $1`, [userId])).rows[0].count)),
+    cleanup,
+  };
 }

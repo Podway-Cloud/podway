@@ -1,20 +1,28 @@
 /* Self-hosted AI admin landing — compact, card-led (adopted from the owner's lineup artifact, 2026-10-06).
-   Dark-only, like the rest of the marketing site. Tokens are local to .landing. */
+   Two themes like the agent-computer landing: white by default, the original dark look on
+   data-theme="dark" (the header toggle, LANDING_THEME_SCRIPT). The chat scene stays dark in both: it
+   mimics the Claude app. Tokens are local to .landing. */
 .landing {
-  --ground: #0b1220;
-  --panel: #121c2e;
-  --panel-2: #1a2740;
-  --ink: #eef2f8;
-  --muted: #93a1b8;
-  --faint: #61708c;
-  --line: #24324a;
-  --line-2: #2e3e5c;
-  --accent: #2f6bff;
-  --accent-hover: #4d82ff;
-  --accent-light: #7aaaf9;
-  --ok: #7ce3a4;
-  --alert: #e0736b;
-  --shadow: 0 1px 2px rgb(0 0 0 / 45%), 0 18px 44px rgb(0 0 0 / 40%);
+  --ground: #ffffff;
+  --panel: #f6f8fa;
+  --panel-2: #eef2f5;
+  --ink: #0f1419;
+  --muted: #4b5860;
+  --faint: #6b7780;
+  --line: #dfe5ea;
+  --line-2: #b9c3cb;
+  --accent: #2f63e6;
+  --accent-hover: #2552c7;
+  --accent-light: #2a55d0;
+  --ok: #136c3e;
+  --alert: #b3261e;
+  --shadow: 0 1px 2px rgb(15 20 25 / 6%), 0 14px 36px rgb(15 20 25 / 8%);
+  /* names the shared LandingThemeToggle reads */
+  --text: var(--ink);
+  --lp-muted: var(--muted);
+  --line-hover: var(--line-2);
+  --blue-soft: var(--accent-light);
+  color-scheme: light;
   --type-xs: 12px;
   --type-sm: 14px;
   --type-base: 16px;
@@ -30,6 +38,23 @@
   font-size: var(--type-base);
   line-height: 1.55;
   -webkit-font-smoothing: antialiased;
+}
+.landing[data-theme="dark"] {
+  --ground: #0b1220;
+  --panel: #121c2e;
+  --panel-2: #1a2740;
+  --ink: #eef2f8;
+  --muted: #93a1b8;
+  --faint: #61708c;
+  --line: #24324a;
+  --line-2: #2e3e5c;
+  --accent: #2f6bff;
+  --accent-hover: #4d82ff;
+  --accent-light: #7aaaf9;
+  --ok: #7ce3a4;
+  --alert: #e0736b;
+  --shadow: 0 1px 2px rgb(0 0 0 / 45%), 0 18px 44px rgb(0 0 0 / 40%);
+  color-scheme: dark;
 }
 .landing * { box-sizing: border-box; }
 .landing a { color: inherit; }
@@ -49,6 +74,8 @@
 .nav a { color: var(--muted); text-decoration: none; white-space: nowrap; }
 .nav a:hover { color: var(--ink); }
 @media (max-width: 560px) { .nav { gap: 14px; } .nav a[href^="#"] { display: none; } }
+/* 44 px tap targets for header and footer links on a phone (QA F18: they were 21-22 px tall). */
+@media (max-width: 700px) { .nav a, .footer a { display: inline-flex; align-items: center; min-height: 44px; } .footer nav { row-gap: 0; } }
 
 /* hero */
 .hero { display: grid; grid-template-columns: 1.05fr .95fr; align-items: center; gap: clamp(28px, 5vw, 56px); padding-block: clamp(32px, 6vw, 72px) 40px; }
@@ -103,6 +130,9 @@
 .receipt:hover { border-color: var(--line-2); border-left-color: var(--alert); }
 .receipt q { display: block; color: var(--ink); font-size: var(--type-sm); line-height: 1.5; }
 .receipt cite { display: block; margin-top: 9px; color: var(--faint); font-size: var(--type-xs); font-style: normal; }
+.prose { max-width: 64ch; margin-top: 20px; color: var(--muted); }
+.prose p { margin: 0 0 14px; }
+.prose b { color: var(--ink); }
 .punch { margin: 24px 0 0; font-size: var(--type-lg); font-weight: 650; }
 
 /* lineup */
@@ -177,3 +207,10 @@
 .upkeepCard li { display: grid; gap: 4px; background: var(--panel); padding: 16px 18px; }
 .upkeepCard b { color: var(--ok); font-size: var(--type-sm); }
 .upkeepCard span { color: var(--muted); font-size: var(--type-sm); }
+
+/* Hero video (2026-12-14): a 16:9 box at the column's width, on phone too. */
+.heroVideo { display: block; width: 100%; min-width: 0; height: auto; aspect-ratio: 16 / 9; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); }
+
+/* Desktop: the hero video's top lines up with the h1's top (owner, 2026-12-14) — it sits below the eyebrow
+   (one line at the inherited 1.55 line-height) plus the h1's 14px top margin. Phone stacking is unchanged. */
+@media (min-width: 821px) { .hero > .heroVideo { align-self: start; margin-top: calc(var(--type-xs) * 1.55 + 14px); } }

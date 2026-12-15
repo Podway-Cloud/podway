@@ -3,13 +3,13 @@
 import { useState, useTransition, type CSSProperties, type ReactNode, type Ref } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { ArrowUpRight, AlertTriangle, GripVertical, Lock } from "lucide-react";
-import { wakePod, retryPod, destroyPod } from "@/lib/actions";
+import { ArrowUpRight, AlertTriangle, GripVertical, Lock, Info, RefreshCw } from "lucide-react";
+import { wakePod, retryPod, destroyPod, recordAppOpened } from "@/lib/actions";
 import { Button } from "@/components/ui/button";
 import { StatusBadge } from "@/components/pod-status";
 import { AgentLogo } from "@/components/agent-logo";
 import { useConfirm } from "@/components/ui/use-confirm";
-import { deriveState, codexChipFor, agentSignedIn, type PodCardLive } from "@/lib/pod-visual-state";
+import { deriveState, codexChipFor, agentSignedIn, backgroundTasksLabel, type PodCardLive } from "@/lib/pod-visual-state";
 import { cn } from "@/lib/utils";
 
 /**
@@ -51,14 +51,13 @@ export interface PodCardProps {
   lifecycleLocked?: boolean;
   authedAt?: string | null;
   sessionUrl?: string | null;
-  /** T3 Code control state (durable, from the pod row). When T3 owns the pod its Claude agent reads
-   * as not-signed-in (RC yielded to T3) and it has no Claude sessionUrl — WITHOUT these the card
-   * mislabels a fully-working T3 pod as onboarding / "Needs you". */
-  t3Control?: boolean;
-  t3Since?: string | null;
   updateReady?: boolean;
+  /** Only the app bundle is behind (a Quick update) — same tag, but bulk update does not take it. */
+  quickReady?: boolean;
   /** Queued behind a batch update: the badge becomes a statement, not an invitation. */
   queued?: boolean;
+  /** The bulk update skipped it as busy; it updates by itself once idle (a quiet note, not an invite). */
+  updateWhenIdle?: boolean;
   updating?: boolean;
   /** The pod's CURRENT image digest (what it's leaving) — shown in the bulk-update list. */
   imageDigest?: string | null;
@@ -72,6 +71,9 @@ export interface PodCardProps {
   /** Codex devices the owner confirmed pairing for — listed on the card like the pod page. */
   codexDevices?: { name: string; at: string }[];
   live?: PodCardLive | null;
+  /** A cloud APP pod (app-first): it runs its app without an agent, so the card opens the app and an
+   * unconnected Claude is an optional line, not "Finish setup". */
+  appPod?: boolean;
 }
 
 /** Drag plumbing injected by the sortable list — the card stays renderable without it. */
@@ -86,6 +88,14 @@ export interface PodCardDrag {
   dragging?: boolean;
 }
 
+/** A first sign-in is a normal next step (blue); a sign-out or a waiting secret needs the owner soon
+ * (amber); only a real fault is red (owner, 2026-10-27). */
+const RIBBON_TONE = {
+  info: "border-primary/25 bg-primary/10 text-primary",
+  warn: "border-warning/30 bg-warning/10 text-warning",
+  bad: "border-destructive/25 bg-destructive/10 text-destructive",
+} as const;
+
 export default function PodCard({
   slug,
   name,
@@ -96,15 +106,16 @@ export default function PodCard({
   previewPublic,
   authedAt = null,
   sessionUrl = null,
-  t3Control = false,
-  t3Since = null,
   updateReady = false,
+  quickReady = false,
   queued = false,
+  updateWhenIdle = false,
   updating: serverUpdating = false,
   canRetry = true,
   podAgents = [],
   codexDevices = [],
   live = null,
+  appPod = false,
   drag,
 }: PodCardProps & { drag?: PodCardDrag }) {
   const router = useRouter();
@@ -119,12 +130,8 @@ export default function PodCard({
   // prop. ALWAYS a server value, never local UI state.
   const status = live?.status ?? serverStatus;
   const updating = live?.updating ?? serverUpdating;
-  // T3 state outranks the Claude-session signals: while T3 owns the pod (or an enable is in flight)
-  // its Claude agent reads as not-signed-in and it has no sessionUrl, so the plain onboarding/agent
-  // checks would mislabel a working T3 pod as "Finish setup" / "Needs you — Claude needs sign-in".
-  const t3Enabling = !!t3Since && !t3Control;
-  const t3Active = t3Control || t3Enabling;
-  const onboarding = !t3Active && !authedAt && !sessionUrl;
+  // An app pod is in setup only while its app has not come up yet (it never needs Claude to run).
+  const onboarding = !authedAt && !sessionUrl && (!appPod || live?.appListening === false);
   const reachable = status === "running" && !updating;
   const href = `/dashboard/pods/${slug}`;
   // Under memory pressure: the kernel PSI "some" avg10 says the pod stalled on memory >20% of the
@@ -138,7 +145,9 @@ export default function PodCard({
   // made the card drop Claude until a refresh. live.agents is used only for per-agent auth.
   const agents = podAgents.length ? podAgents : (live?.agents?.map((a) => a.id) ?? []);
   const hasClaude = agents.includes("claude-code") || agents.length === 0;
-  const state = deriveState(status, updating, live, hasClaude, { control: t3Control, enabling: t3Enabling });
+  const state = deriveState(status, updating, live, hasClaude, null, appPod);
+  // An app pod's preview IS the app: the button says "Open <App>" (primary when Claude isn't there to open).
+  const previewLabel = appPod ? `Open ${environmentTitle}` : "Preview";
 
   // Codex activity, derived on the pod from its rollout-log mtime (busy/idle). Codex now
   // gets the SAME vocabulary as Claude — Working / Idle — instead of a bare "Running" or
@@ -168,8 +177,8 @@ export default function PodCard({
     actions = (
       <>
         {status === "error" && canRetry && (
-          <Button variant="outline" size="sm" className="h-9" disabled={pending} onClick={() => runAction(() => retryPod(slug))}>
-            {pending ? "…" : "Try again"}
+          <Button pending={pending} pendingLabel="…" variant="outline" size="sm" className="h-9" disabled={pending} onClick={() => runAction(() => retryPod(slug))}>
+            Try again
           </Button>
         )}
         <Button variant="outline" size="sm" className="h-9" disabled={pending} onClick={() => runAction(() => destroyPod(slug))}>
@@ -185,8 +194,27 @@ export default function PodCard({
         <Button asChild size="sm" className="h-9">
           <Link href={href}>Finish setup</Link>
         </Button>
-        <Button variant="outline" size="sm" className="h-9" disabled={pending} onClick={() => runAction(() => destroyPod(slug))}>
-          {pending ? "…" : "Cancel"}
+        <Button
+          pending={pending} pendingLabel="…"
+          variant="outline"
+          size="sm"
+          className="h-9"
+          disabled={pending}
+          onClick={async () => {
+            if (
+              !(await confirm({
+                title: "Delete this pod?",
+                message: "Its app and data are removed.",
+                confirmLabel: "Delete pod",
+                cancelLabel: "Keep it",
+                destructive: true,
+              }))
+            )
+              return;
+            runAction(() => destroyPod(slug));
+          }}
+        >
+          Cancel
         </Button>
       </>
     );
@@ -196,7 +224,7 @@ export default function PodCard({
         {/* No Preview button when nothing serves :3000 — the "No app on :3000" line in
             the footer says why, without a dead/disabled control. */}
         {showPreviewEnabled && (
-          <Button asChild variant="outline" size="sm" className="h-9">
+          <Button asChild variant={appPod && !sessionUrl ? "default" : "outline"} size="sm" className="h-9">
             {/* The button keeps its label and gains the state in an icon:
                   green dot  = preview is public, anyone with the link can open it
                   green lock = live, but only you
@@ -208,7 +236,8 @@ export default function PodCard({
               href={previewUrl!}
               target="_blank"
               rel="noopener"
-              aria-label={previewPublic ? "Open preview (public)" : "Open preview (only you)"}
+              onClick={() => void recordAppOpened(slug).catch(() => undefined)}
+              aria-label={`${appPod ? previewLabel : "Open preview"} (${previewPublic ? "public" : "only you"})`}
               title={previewPublic ? "Preview is public" : "Preview is visible only to you"}
             >
               {previewPublic ? (
@@ -217,9 +246,9 @@ export default function PodCard({
                   aria-hidden
                 />
               ) : (
-                <Lock className="size-3.5 shrink-0 text-success" aria-hidden />
+                <Lock className={cn("size-3.5 shrink-0", !(appPod && !sessionUrl) && "text-success")} aria-hidden />
               )}
-              Preview
+              {previewLabel}
               <ArrowUpRight />
             </a>
           </Button>
@@ -229,6 +258,7 @@ export default function PodCard({
             a bug). */}
         {status === "suspended" && !updating && (
           <Button
+            pending={pending} pendingLabel="Resuming…"
             variant="outline"
             size="sm"
             className="h-9"
@@ -245,7 +275,7 @@ export default function PodCard({
               runAction(() => wakePod(slug));
             }}
           >
-            {pending ? "Resuming…" : "Resume"}
+            Resume
           </Button>
         )}
         {/* Primary "Open in Claude" jumps into the session (agent-marked). Codex-only
@@ -297,15 +327,20 @@ export default function PodCard({
         // gesture we use to pick the card up). touch-manipulation: no double-tap zoom delay on taps.
         "@container relative cursor-pointer select-none touch-manipulation overflow-hidden rounded-2xl border border-border bg-card transition-[colors,transform,box-shadow] [-webkit-touch-callout:none] hover:border-primary/55 has-[a:focus-visible]:border-primary",
         drag?.dragging && "z-10 scale-[1.02] opacity-95 shadow-2xl ring-2 ring-primary/40",
-        state.ribbon && "border-destructive/40",
+        state.ribbon && (state.ribbonTone ?? "bad") === "bad" && "border-destructive/40",
       )}
     >
       {/* Urgency spine — the state as a colour, readable before any word. */}
       <span aria-hidden className={cn("absolute inset-y-0 left-0 w-1", state.spine)} />
 
       {state.ribbon && (
-        <div className="relative z-[1] flex items-center gap-2 border-b border-destructive/25 bg-destructive/10 py-1.5 pl-[18px] pr-4 text-[12px] font-medium text-destructive">
-          <AlertTriangle className="size-3.5 shrink-0" />
+        <div
+          className={cn(
+            "relative z-[1] flex items-center gap-2 border-b py-1.5 pl-[18px] pr-4 text-[12px] font-medium",
+            RIBBON_TONE[state.ribbonTone ?? "bad"],
+          )}
+        >
+          {state.ribbonTone === "info" ? <Info className="size-3.5 shrink-0" /> : <AlertTriangle className="size-3.5 shrink-0" />}
           <span className="min-w-0 truncate">{state.ribbon}</span>
         </div>
       )}
@@ -389,7 +424,12 @@ export default function PodCard({
                   Update queued
                 </span>
               )}
-              {!updating && !queued && updateReady && status === "running" && (
+              {!updating && !queued && updateWhenIdle && (updateReady || quickReady) && status === "running" && (
+                <span data-testid="update-when-idle" className="shrink-0 rounded-md bg-white/[0.06] px-1.5 py-0.5 text-[11px] font-semibold text-muted-foreground">
+                  Update when idle
+                </span>
+              )}
+              {!updating && !queued && !updateWhenIdle && (updateReady || quickReady) && status === "running" && (
                 <span className="shrink-0 rounded-md bg-warning/15 px-1.5 py-0.5 text-[11px] font-semibold text-warning">
                   Update available
                 </span>
@@ -427,6 +467,12 @@ export default function PodCard({
                   <span className="font-medium text-foreground/90">Claude</span>
                   <span className={cn("size-1.5 rounded-full", state.activity.dot)} aria-hidden />
                   {state.activity.text}
+                </span>
+              )}
+              {hasClaude && backgroundTasksLabel(live) && (
+                <span data-testid="background-tasks" className="flex items-center gap-1.5 pl-[21px] text-[12px] text-muted-foreground">
+                  <RefreshCw className="size-3" aria-hidden />
+                  {backgroundTasksLabel(live)}
                 </span>
               )}
               {agents.includes("codex") && (
@@ -468,15 +514,28 @@ export default function PodCard({
         {/* Preview thumbnail on the right — only when the CARD is wide enough (container query, so a
             two-column grid on a laptop doesn't squeeze it) and the app is really serving. The pod shoots
             its own app at 1200×750, so the frame is 16:10: the whole shot fits, nothing cropped. */}
-        {previewLive && status === "running" && !updating && !shotFailed && (
-          // eslint-disable-next-line @next/next/no-img-element
-          <img
-            src={`/api/pods/${slug}/preview-shot`}
-            alt=""
-            loading="lazy"
-            onError={() => setShotFailed(true)}
-            className="hidden aspect-[16/10] w-[208px] shrink-0 self-start rounded-lg border border-border/70 bg-surface-2 object-cover object-top @[620px]:block"
-          />
+        {/* Clicking it opens the preview (like the Preview button), not the cockpit; the hover border says so. */}
+        {previewLive && previewUrl && status === "running" && !updating && !shotFailed && (
+          <a
+            href={previewUrl}
+            target="_blank"
+            rel="noopener"
+            onClick={() => void recordAppOpened(slug).catch(() => undefined)}
+            aria-label="Open preview"
+            title="Open preview"
+            draggable={false}
+            className="pointer-events-auto relative z-[2] hidden shrink-0 self-start rounded-lg border border-border/70 transition-[border-color,box-shadow] hover:border-primary hover:shadow-[0_0_0_3px] hover:shadow-primary/25 focus-visible:border-primary focus-visible:outline-none @[620px]:block"
+          >
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
+              src={`/api/pods/${slug}/preview-shot`}
+              alt=""
+              loading="lazy"
+              draggable={false}
+              onError={() => setShotFailed(true)}
+              className="block aspect-[16/10] w-[208px] rounded-[7px] bg-surface-2 object-cover object-top"
+            />
+          </a>
         )}
       </div>
       {/* Footer spans the FULL card width (below the thumbnail too), so the actions sit at the right

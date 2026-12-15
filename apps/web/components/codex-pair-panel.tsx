@@ -22,15 +22,17 @@ function Chip({ children }: { children: ReactNode }) {
 /** The pair-screen path for each app — they differ (vels mapped both). Rendered as
  * numbered steps so it reads as a walkthrough, not an arrow-string. */
 const STEPS: Record<Platform, ReactNode[]> = {
+  // ChatGPT app, Nov 2026 (owner's screenshots): the menu item is "Codex" (was "Remote"), and pairing moved
+  // into the "Codex ⌄" title menu at the top of that screen.
   phone: [
     <>
-      Open the ChatGPT app, tap the <Chip>☰</Chip> menu
+      Open the ChatGPT app, tap the <Chip>☰</Chip> menu and choose <Chip>Codex</Chip>
     </>,
     <>
-      Choose <Chip>Remote</Chip>, then <Chip>⋯</Chip> (top-right)
+      Tap <Chip>Codex ⌄</Chip> at the top of the screen
     </>,
     <>
-      <Chip>Add connection</Chip> → <Chip>Pair a new device</Chip>
+      Tap <Chip>Add connection</Chip>
     </>,
   ],
   desktop: [

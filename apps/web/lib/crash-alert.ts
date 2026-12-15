@@ -30,10 +30,26 @@ export interface CrashInput {
   kind?: string;
 }
 
+/** Not crashes: Next's answer to a server-action ID that no deploy has. Bot scans send random IDs in bursts
+ * (2026-10-19 23:33: ~10 in 25 s, one on /index.php); a tab older than a deploy sends a stale one. Next
+ * rejects the request; nothing of ours broke, so it must not page anyone. */
+// A tab running an older build: its server-action ids or its router-state header format are from that build
+// (2026-11-07: a tab from before the Next 16 upgrade woke up and pre-fetched 3 pages). It reloads on its own
+// once it carries a deploymentId; older tabs fade out. Not a crash of ours.
+const NOT_A_CRASH = [/Failed to find Server Action/i, /router state header was sent but could not be parsed/i];
+
+/** Not our routes: vulnerability scanners probe paths this app never serves. Next still renders its 404 for
+ * them, and a multipart POST makes Next parse the body as a no-JS form action — a broken scanner body then
+ * throws "Failed to parse body as FormData" (/HM/M_Main/AjaxUpload.aspx, 2026-11-07). The app has no route
+ * with a file extension like these, so any error there is the scanner's, never a crash of ours. */
+const SCANNER_PATH = /(\.(aspx?|ashx|php\d?|jsp|cgi|pl|env|ini|bak|sql)(\?|$))|(^|\/)(wp-[^/]*|cgi-bin|\.git|\.env)(\/|$)|^\/RSC\//i;
+
 export async function reportCrash(input: CrashInput): Promise<void> {
   try {
     const message = (input.message ?? "").slice(0, 500);
+    if (NOT_A_CRASH.some((re) => re.test(message))) return;
     const path = input.path ?? "?";
+    if (SCANNER_PATH.test(path)) return;
     const fp = fingerprint(input.digest, message, path);
     const now = Date.now();
 
@@ -47,7 +63,11 @@ export async function reportCrash(input: CrashInput): Promise<void> {
     // 1) Human alert — Telegram. Prefer a dedicated ops bot/chat if set, else reuse the existing
     //    TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID (owner's choice: one feed, no second bot to set up).
     await notifyOps(
-      `🚨 Podway crash (${input.kind ?? "server"})\npath: ${path}\ncode: ${code}\n${message.slice(0, 300)}`,
+      `🚨 Podway crash (${input.kind ?? "server"})\npath: ${path}\ncode: ${code}\n${message.slice(0, 300)}\nWhat to do: ${
+        process.env.PODWAY_CRASH_ALERT_POD
+          ? "Nothing unless it repeats — the crash-triage pod is looking at it."
+          : "Open the web app's logs for this code and fix the error."
+      }`,
       {
         token: process.env.TELEGRAM_OPS_BOT_TOKEN ?? process.env.TELEGRAM_BOT_TOKEN,
         chatId: process.env.TELEGRAM_OPS_CHAT_ID ?? process.env.TELEGRAM_CHAT_ID,

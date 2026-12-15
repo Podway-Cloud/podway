@@ -18,7 +18,9 @@ void CONSENT_COOKIE;
 if (!token || !host) {
   if (process.env.NODE_ENV !== "production") {
     const missing = !token ? "NEXT_PUBLIC_POSTHOG_PROJECT_TOKEN" : "NEXT_PUBLIC_POSTHOG_HOST";
-    console.error(
+    // A warning, not an error: Next's dev overlay counts every console.error as an "Issue", so this one
+    // showed "1 Issue" on every dev page without a token (Agents chat review, 2026-11-04).
+    console.warn(
       `${missing} variable required by PostHog is missing or un-configured, this causes events to be silently missed. This error stops appearing once ${missing} is configured`,
     );
   }

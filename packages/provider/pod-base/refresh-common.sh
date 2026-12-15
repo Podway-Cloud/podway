@@ -19,6 +19,34 @@
 # (the delivered layer, Claude's and the workspace's .claude, Codex's skills) and export
 # PODWAY_RELENTLESS=off so the runtime-rules steps below strip the marked section from CLAUDE.md and
 # AGENTS.md. Copy steps elsewhere only ADD files, so without this an OFF switch changed nothing.
+# Give dev its home back after root wrote into it: re-own ROOT-owned paths only. A path some OTHER uid
+# owns is a container's bind mount (MariaDB 999, www-data 33, RustFS 10001) — skip it and everything under
+# it. The old `chown -R dev` of every top-level entry re-owned ~/ops/espo/db to dev on each pod-agent
+# restart (night bundle apply, 01:09 on 2026-11-04 and -05) and MariaDB died on EACCES. ~/.docker-data
+# (Docker's data-root) is skipped whole; -xdev keeps it off other mounts.
+# ponytail: a file a backup restored under a stray uid stays that uid; fix it by hand.
+# Grow the root partition + ext4 to the whole root disk, found by MOUNT, never by name. The image's
+# incus-growpart.service hard-codes /dev/sda, but on some pods the home volume is sda and root is sdb, so it
+# fails every boot and root stays 10 GB inside a bigger disk. Every boot: a no-op unless the disk grew (the
+# provider sizes root at 20 GiB on create/update). Not a block device (a self-host container's overlay) → skip.
+pb_grow_root() {
+  local src disk part sys=${GROW_SYS_BLOCK:-/sys/class/block}
+  src=$(findmnt -n -o SOURCE / 2>/dev/null) || return 0
+  case "$src" in /dev/*) ;; *) return 0 ;; esac
+  disk=$(lsblk -no PKNAME "$src" 2>/dev/null | head -1)
+  part=$(cat "$sys/${src##*/}/partition" 2>/dev/null) || true
+  [ -n "$disk" ] && [ -n "$part" ] || return 0
+  growpart "/dev/$disk" "$part" >/dev/null 2>&1 && echo "podway: grew root partition $src"
+  resize2fs "$src" >/dev/null 2>&1 || true
+}
+
+pb_chown_home() {
+  local home=${CHOWN_HOME:-/home/dev} owner=${CHOWN_OWNER:-dev}
+  chown "$owner:$owner" "$home" 2>/dev/null || true
+  find "$home" -xdev \( -path "$home/.docker-data" -o \( ! -user "$owner" ! -user root \) \) -prune \
+    -o -user root -exec chown -h "$owner:$owner" {} + 2>/dev/null || true
+}
+
 pb_relentless_gate() {
 # >>> podway:relentless-gate — base-image.test.ts extracts and runs this block against temp dirs.
 local spec="${PODWAY_SPEC:-/etc/podway/pod-spec.json}" home="${PB_HOME:-/home/dev}" etc="${PB_ETC_CLAUDE:-/etc/podway/claude}"
@@ -255,6 +283,91 @@ PY2
 fi
 # <<< podway:sessionstart-hook
 
+# ---- Inbox watch: wake an IDLE Claude without typing (asyncRewake) ---------------------------------
+# >>> podway:inbox-watch-hook
+# Wake redesign step 2 (2026-11-12): typing wakes into the TUI kept failing. This background hook (Claude
+# Code `asyncRewake`) watches the inbox / chat posts and wakes Claude with one line when something new
+# arrives, even while idle. Registered on Stop (re-arms after every turn) and SessionStart (after a restart).
+WATCH_HOOK="${WATCH_HOOK:-/opt/podway/hooks/inbox-watch.py}"
+if [ -f "$WATCH_HOOK" ]; then
+  python3 - "$SETTINGS_JSON" "$WATCH_HOOK" <<'PY3' || true
+import json, os, sys
+SETTINGS, HOOK = sys.argv[1], sys.argv[2]
+try:
+    cur = json.load(open(SETTINGS)) if os.path.exists(SETTINGS) else {}
+except Exception:
+    sys.exit(0)
+hooks = cur.setdefault("hooks", {})
+changed = False
+for event in ("Stop", "SessionStart"):
+    groups = hooks.get(event) or []
+    if any(HOOK in json.dumps(g) for g in groups):
+        continue
+    groups.append({"hooks": [{"type": "command", "command": HOOK, "asyncRewake": True, "timeout": 3600}]})
+    hooks[event] = groups     # append: never drop the user's own hooks
+    changed = True
+if changed:
+    os.makedirs(os.path.dirname(SETTINGS) or ".", exist_ok=True)
+    json.dump(cur, open(SETTINGS, "w"), indent=2)
+    print("init: registered the inbox watch hook")
+PY3
+  chown "$SETTINGS_OWNER" "$SETTINGS_JSON" 2>/dev/null || true
+fi
+# <<< podway:inbox-watch-hook
+
+# ---- Bash guard: steer `rm -r` / `pkill -f` habits to podway rm / kill (PreToolUse) ----------------
+# >>> podway:bash-guard-hook
+# Owner, 2026-11-12: a rule line alone does not beat a habit. This PreToolUse hook denies only recursive
+# `rm` under $HOME and `pkill -f` / `killall`, with a one-line reason naming the podway command; it fails
+# open on an older bundle whose `podway` lacks rm/kill.
+GUARD_HOOK="${GUARD_HOOK:-/opt/podway/hooks/bash-guard.py}"
+if [ -f "$GUARD_HOOK" ]; then
+  python3 - "$SETTINGS_JSON" "$GUARD_HOOK" <<'PY4' || true
+import json, os, sys
+SETTINGS, HOOK = sys.argv[1], sys.argv[2]
+try:
+    cur = json.load(open(SETTINGS)) if os.path.exists(SETTINGS) else {}
+except Exception:
+    sys.exit(0)
+hooks = cur.setdefault("hooks", {})
+groups = hooks.get("PreToolUse") or []
+if not any(HOOK in json.dumps(g) for g in groups):
+    groups.append({"matcher": "Bash", "hooks": [{"type": "command", "command": HOOK}]})
+    hooks["PreToolUse"] = groups     # append: never drop the user's own hooks
+    os.makedirs(os.path.dirname(SETTINGS) or ".", exist_ok=True)
+    json.dump(cur, open(SETTINGS, "w"), indent=2)
+    print("init: registered the bash guard hook")
+PY4
+  chown "$SETTINGS_OWNER" "$SETTINGS_JSON" 2>/dev/null || true
+fi
+# <<< podway:bash-guard-hook
+
+# ---- Secret-ask catch: a key asked for in chat becomes a Secrets-tab request (Stop) ---------------
+# >>> podway:secret-ask-hook
+# Owner, 2026-11-24: agents name a key + the Secrets link without `podway secrets request`, so the tab
+# has no input. This Stop hook records the request for them. Codex gets the same script as `notify`.
+ASK_HOOK="${ASK_HOOK:-/opt/podway/hooks/secret-ask.py}"
+if [ -f "$ASK_HOOK" ]; then
+  python3 - "$SETTINGS_JSON" "$ASK_HOOK" <<'PY5' || true
+import json, os, sys
+SETTINGS, HOOK = sys.argv[1], sys.argv[2]
+try:
+    cur = json.load(open(SETTINGS)) if os.path.exists(SETTINGS) else {}
+except Exception:
+    sys.exit(0)
+hooks = cur.setdefault("hooks", {})
+groups = hooks.get("Stop") or []
+if not any(HOOK in json.dumps(g) for g in groups):
+    groups.append({"hooks": [{"type": "command", "command": HOOK}]})
+    hooks["Stop"] = groups     # append: never drop the user's own hooks
+    os.makedirs(os.path.dirname(SETTINGS) or ".", exist_ok=True)
+    json.dump(cur, open(SETTINGS, "w"), indent=2)
+    print("init: registered the secret-ask hook")
+PY5
+  chown "$SETTINGS_OWNER" "$SETTINGS_JSON" 2>/dev/null || true
+fi
+# <<< podway:secret-ask-hook
+
 # ---- Loose-ends check: a DURABLE schedule, registered once per pod ------------------------------
 # >>> podway:loose-ends
 # The stranded-work check is NOT a scheduled job any more (owner decision, 2026-09-06). It now runs
@@ -347,6 +460,22 @@ print("init: assembled codex AGENTS.md (%d rule sources)" % len(parts))
 PY
 chown dev:dev /home/dev/.codex/AGENTS.md 2>/dev/null || true
 # <<< podway:codex-agents-rules
+# >>> podway:codex-exec-rules
+# Codex execpolicy (owner, 2026-11-12): the same two habits as Claude's bash-guard hook, as `forbidden`
+# prefix rules with the podway replacement as the justification. Our own file name; only when this pod's
+# podway has the commands (an older bundle keeps no rule, i.e. fails open).
+if [ -d /home/dev/.codex ] && grep -q 'cmd_rm()' /usr/local/bin/podway 2>/dev/null; then
+  mkdir -p /home/dev/.codex/rules
+  cat > /home/dev/.codex/rules/podway.rules.tmp <<'RULES'
+# Managed by podway (regenerated on refresh). Steers two habits to the pod-aware commands.
+prefix_rule(pattern=["rm", ["-r", "-R", "-rf", "-fr", "-Rf", "-rF", "--recursive"]], decision="forbidden", justification="Use `podway rm <paths>` instead: undoable with `podway undo` (kept 7 days). For /tmp scratch: `podway rm --force --permanent <path>`.")
+prefix_rule(pattern=["pkill", ["-f", "--full"]], decision="forbidden", justification="Use `podway kill :PORT | PID | name` instead: it never matches your own shell and restarts supervised processes the right way.")
+prefix_rule(pattern=["killall"], decision="forbidden", justification="Use `podway kill :PORT | PID | name` instead.")
+RULES
+  mv /home/dev/.codex/rules/podway.rules.tmp /home/dev/.codex/rules/podway.rules
+  chown -R dev:dev /home/dev/.codex/rules 2>/dev/null || true
+fi
+# <<< podway:codex-exec-rules
 }
 
 # Codex skills: translate the env's Claude skills into ~/.codex/skills (codex-pods only).
@@ -435,4 +564,56 @@ pb_refresh_claude_skills() {
   done
   chown -R dev:dev "$dest" 2>/dev/null || true
   echo "podway: refreshed $n claude skills -> $dest"
+}
+
+# Weekly app upkeep as an EXEC job on every APP pod (~/work/app.manifest + bin/app-admin.sh). The pod-agent
+# runs exec jobs itself, so it runs whether or not an agent is signed in, and alerts only on failure. It
+# used to be the first step of the "Weekly app report" CHAT job, which only fires with a signed-in agent:
+# app pods without one never pruned images, trimmed snapshots or vacuumed Postgres (2026-11-30). New pods
+# get both jobs from app-admin.sh at deploy; this brings pods launched before that (their app-admin.sh is a
+# copy from launch) to the same state on the next boot / bundle switch. Idempotent: adds "App upkeep" only
+# when no job has its id or name, and drops the upkeep step from an untouched old report job only.
+# Runs at boot BEFORE the scheduler starts (init.sh), so nothing else is writing the jobs file.
+pb_ensure_app_upkeep() {
+  local work="${UPKEEP_WORK:-/home/dev/work}" jobs="${UPKEEP_JOBS:-/home/dev/.podway/ops-jobs.json}"
+  [ -f "$work/app.manifest" ] && [ -f "$work/bin/app-admin.sh" ] || return 0
+  command -v jq >/dev/null 2>&1 || return 0
+  # A pre-migration pod still keeps its jobs in ~/work/.podway: creating the new file here would stop the
+  # pod-agent's migration from moving them (it moves only when the new file is absent). Next boot, then.
+  [ -f "$jobs" ] || [ ! -f "$work/.podway/ops-jobs.json" ] || return 0
+  mkdir -p "$(dirname "$jobs")"
+  [ -s "$jobs" ] || echo '{"jobs":[]}' > "$jobs"
+  local tmp; tmp="$(mktemp)" || return 0
+  if jq --arg old 'Run: APP_ADMIN_DIR=~/work ~/work/bin/app-admin.sh upkeep, then ~/work/bin/app-admin.sh report.' \
+        --arg new 'Run: APP_ADMIN_DIR=~/work ~/work/bin/app-admin.sh report.' '
+      .jobs |= map(if .name == "Weekly app report" and ((.instructions // "") | contains($old))
+                   then .instructions |= (split($old) | join($new)) else . end)
+      | if (.jobs | any(.id == "app-upkeep" or .name == "App upkeep")) then . else
+          .jobs += [{id: "app-upkeep", name: "App upkeep", mode: "routine", kind: "exec",
+                     schedule: {times: ["04:00"], days: [1]}, enabled: true,
+                     exec: "APP_ADMIN_DIR=~/work ~/work/bin/app-admin.sh upkeep"}] end' "$jobs" > "$tmp" 2>/dev/null \
+     && ! cmp -s "$tmp" "$jobs"; then
+    cat "$tmp" > "$jobs" && echo "podway: app upkeep is a weekly script job (runs without the agent)"
+  fi
+  rm -f "$tmp"
+  chown "${UPKEEP_OWNER:-dev}:${UPKEEP_OWNER:-dev}" "$(dirname "$jobs")" "$jobs" 2>/dev/null || true
+}
+
+# Drop the image's prebuilt node_modules of every env template this pod does NOT use (boot, init.sh).
+# The image carries all four Next templates' node_modules (~2.3 GB of a 9.6 GB root disk), but a pod
+# only ever bind-mounts its OWN: envName is fixed at create and survives recreates, and nothing else
+# reads another template's node_modules. Keeps the pod's own; a byo-project/app pod keeps none.
+# Template SOURCE trees stay. Runs every boot because an image update restores the root disk; a second
+# run frees 0. An empty or malformed envName deletes nothing. Only touches $TPL_ROOT, never /home.
+pb_trim_env_templates() {
+  local root="${TPL_ROOT:-/opt/env-templates}" keep="${1-}" d n freed=0
+  if ! [[ "$keep" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
+    echo "podway: env-template trim skipped (envName '$keep' unknown)"; return 0
+  fi
+  for d in "$root"/*/node_modules; do
+    [ -d "$d" ] && [ ! -L "$d" ] && [ "$d" != "$root/$keep/node_modules" ] || continue
+    n=$(du -sxB1 "$d" 2>/dev/null | cut -f1)
+    rm -rf --one-file-system "$d" && freed=$((freed + ${n:-0}))
+  done
+  echo "podway: env-template trim kept '$keep', freed $freed bytes"
 }

@@ -1,4 +1,5 @@
 import type { PodRecord } from "@podway/control-plane";
+import { isIncusProvider } from "@podway/shared/boxes";
 
 /**
  * One image identity, shared by the owner cockpit and the admin drill-in.
@@ -14,7 +15,7 @@ import type { PodRecord } from "@podway/control-plane";
  * Fly OCI digest live in different namespaces and would never match — comparing
  * across them made every Incus pod falsely show an update. */
 export function pinnedDigest(provider: string | null | undefined): string | null {
-  return provider === "incus"
+  return isIncusProvider(provider)
     ? (process.env.PODWAY_INCUS_IMAGE_DIGEST ?? null)
     : (process.env.PODWAY_BASE_IMAGE?.split("@")[1] ?? null);
 }
@@ -93,4 +94,22 @@ export function imageVersionLabel(
 export function imageVersionName(version: string | null | undefined): string | null {
   const v = version?.trim().replace(/^v/i, "");
   return v ? `v${v}` : null;
+}
+
+/**
+ * The release a pod — or an update target — is on, by number. Images and quick-update bundles share ONE
+ * version sequence, so a pod on image 0.8.123 that later took bundle 0.8.116 is NOT "on 0.8.116": that
+ * bundle predates its image. Name the newer of the two; a bundle only names the release when it is newer
+ * than the image under it. (Labelling by the bundle alone showed "v0.8.116 → v0.8.116" for an
+ * 0.8.123 → 0.8.124 update, 2026-11-18.)
+ */
+export function releaseVersion(
+  imageVersion: string | null | undefined,
+  bundleVersion: string | null | undefined,
+): string | null {
+  const norm = (v: string | null | undefined) => v?.trim().replace(/^v/i, "") || null;
+  const img = norm(imageVersion);
+  const bun = norm(bundleVersion);
+  if (!img || !bun) return img ?? bun;
+  return bun.localeCompare(img, undefined, { numeric: true }) > 0 ? bun : img;
 }

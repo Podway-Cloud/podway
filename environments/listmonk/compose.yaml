@@ -32,6 +32,10 @@ services:
       - LISTMONK_db__password=${DB_PASSWORD}
       - LISTMONK_db__database=listmonk
       - LISTMONK_db__ssl_mode=disable
+      # No first-visitor Super Admin: `--install` creates user admin with ADMIN_PASSWORD on the first start,
+      # so listmonk never shows its "create the admin" screen. Read on the first install only.
+      - LISTMONK_ADMIN_USER=admin
+      - LISTMONK_ADMIN_PASSWORD=${ADMIN_PASSWORD:?ADMIN_PASSWORD is empty - refusing to start without the admin}
 volumes:
   pg: {}
   uploads: {}

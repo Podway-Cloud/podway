@@ -8,10 +8,10 @@ name: byo-project
 kind: workspace
 
 metadata:
-  title: "BYO Project"
+  title: "Your own project"
   description: >-
-    Bring an existing GitHub repo. Your agent learns the codebase, verifies the
-    test loop, and gets ready to work safely.
+    Work on a project from your GitHub account. Claude reads the code, checks
+    that it runs, and can save changes back to GitHub.
   author: podway
   tags: [dev, byo, repo, codebase]
 
@@ -58,6 +58,11 @@ byoRepo: true
 # Agent-led onboarding. The agent DRIVES: orient itself, then hand back. Shown
 # verbatim on the env's catalog page (disclosed, first-party).
 kickoff: |
+  FIRST check ~/work. If it is EMPTY (no repo connected yet — connecting one is optional at
+  create): say so in one short line, tell the user they can add their repo any time from this
+  pod's page in the dashboard (Settings → GitHub), and offer to start something new with them
+  meanwhile. Do not scaffold anything until they say what they want. Skip the rest below.
+
   You are opening a fresh podway workspace for this user. ~/work is a GitHub repo
   THEY brought in — their OWN existing codebase, cloned fresh (NOT a template you
   scaffolded, NOT greenfield). Your job is to help them work on it, and the first

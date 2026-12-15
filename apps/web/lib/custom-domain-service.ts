@@ -1,5 +1,6 @@
 import "server-only";
 import { createAppDb } from "@podway/db";
+import { notifyOps } from "@podway/auth";
 import { CustomDomainService, FlyCertIssuer, noCertIssuer } from "@podway/control-plane";
 
 /**
@@ -16,8 +17,10 @@ export function customDomainService(): CustomDomainService {
     {
       cnameTarget: process.env.PODWAY_DOMAIN_CNAME_TARGET ?? "",
       anycastIp: process.env.PODWAY_DOMAIN_ANYCAST_IP ?? "",
+      anycastIp6: process.env.PODWAY_DOMAIN_ANYCAST_IP6 || undefined,
     },
     undefined,
     token ? new FlyCertIssuer(app, token) : noCertIssuer,
+    (text) => notifyOps(text),
   );
 }

@@ -225,4 +225,30 @@ describe("podway doctor: remote-control lifecycle (rcState-aware)", () => {
     expect(report.issues.find((i: any) => String(i.id).startsWith("remote-control"))).toBeFalsy();
     expect(mock.restoreCalls).toBe(0);
   }, 20_000);
+
+  // test:2, 2026-11-04: rcState sat at "unknown" for 2+ h after a bundle switch and doctor said "no problems".
+  const unknownFor = (min: number, rcCapable = true) => ({
+    agents: [{ id: "claude-code", authed: true, rcState: "unknown", rcActive: false, rcCapable, rcStateSince: Date.now() - min * 60_000 }],
+  });
+
+  it("unknown for 20 min → remote-control-unconfirmed, and --fix tries the restore", async () => {
+    const { home, spec } = await freshHome();
+    const mock = await startMock(unknownFor(20), rcHealthz("active"));
+    const report = await runDoctor(home, spec, mock.url);
+    const issue = report.issues.find((i: any) => i.id === "remote-control-unconfirmed");
+    expect(issue?.severity).toBe("warn");
+    expect(mock.restoreCalls).toBe(0);
+    const fixed = await runDoctor(home, spec, mock.url, ["--fix"]);
+    expect(mock.restoreCalls).toBe(1);
+    expect(fixed.issues.find((i: any) => i.id === "remote-control-unconfirmed")?.fixed).toBe(true);
+  }, 30_000);
+
+  it("unknown at early boot (2 min), or on a login that cannot run RC, stays silent", async () => {
+    const { home, spec } = await freshHome();
+    for (const h of [unknownFor(2), unknownFor(60, false)]) {
+      const mock = await startMock(h);
+      const report = await runDoctor(home, spec, mock.url);
+      expect(report.issues.find((i: any) => String(i.id).startsWith("remote-control"))).toBeFalsy();
+    }
+  }, 30_000);
 });

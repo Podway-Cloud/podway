@@ -55,6 +55,7 @@ export const INCLUDED_FEATURES = [
   "Continue from desktop, mobile, or web",
   "Custom domains + automatic HTTPS",
   "Persistent disk",
+  "Nightly backups, restored on request",
   "Unlimited bandwidth",
 ];
 
@@ -66,6 +67,16 @@ export function priceForRamGb(ramGb: number): number | null {
 export function tierForRamGb(ramGb: number): PricingTier | null {
   return PRICING_TIERS.find((t) => t.ramGb === ramGb) ?? null;
 }
+
+/** The create page's free line (launch-configure); app cards (owner, 2026-12-13: just "Free", no card wording on public pages). App cards on the landing and in the
+ * catalog print these exact words, so a card never says "From $7/mo" for a pod the next page offers free
+ * (QA F02). */
+export const FREE_POD_LABEL = "Free";
+
+/** The create page's line for a no-card account after the card cutoff (shared/tiers.ts freePodNeedsCard). */
+export const CARD_FOR_FREE_POD = "Add a card to start your free pod";
+/** …and the line under it. True as written: other sizes and more pods ARE billed, so it says "your free pod". */
+export const CARD_FOR_FREE_POD_NOTE = "It verifies your account. We won't charge it for your free pod.";
 
 /** Format a whole-dollar monthly price. */
 export function fmtUsd(n: number): string {

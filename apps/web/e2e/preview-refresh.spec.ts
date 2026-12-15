@@ -3,7 +3,7 @@ import { login, launchPod, waitForPodReady } from "./helpers";
 
 /**
  * Cockpit preview refreshes WITHOUT a flash (owner, 2026-10-11). The auto refreshes at 5 s / 13 s (the
- * n8n stale-first-render fix) used to re-key the visible iframe, so every cockpit open flashed twice.
+ * stale-first-render fix for apps that serve a blank shell during first-boot migrations) used to re-key the visible iframe, so every cockpit open flashed twice.
  * Now a refresh loads in a hidden frame and only becomes visible AFTER it has loaded — and exactly one
  * frame is visible at every moment.
  */

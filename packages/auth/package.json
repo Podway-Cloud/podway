@@ -15,9 +15,12 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@better-auth/passkey": "1.6.23",
     "@podway/db": "workspace:*",
     "@podway/shared": "workspace:*",
-    "better-auth": "^1.6.23"
+    "@simplewebauthn/server": "13.3.3",
+    "better-auth": "^1.6.23",
+    "zod": "4.4.3"
   },
   "devDependencies": {
     "@types/node": "^22.10.7",

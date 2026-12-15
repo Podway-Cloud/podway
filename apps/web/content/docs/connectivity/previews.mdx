@@ -1,48 +1,49 @@
 ---
-title: See and share a running app
-description: Open what Claude built through a private live link and make it public only when you choose.
+title: Your app's address
+description: Every pod gets a live preview link. Choose who can open it, or put the app on your own domain.
 ---
 
-A working result is easier to trust when you can open it. Podway gives a running web application a
-live link, so Claude can build, run, and show you the project without asking you to reproduce the
-setup on your own computer.
+Every pod gets its own web address, the **preview link**, on `podway.site`. Your app is live
+there. On an app pod, **Open** on the pod's page takes you to it. In a workspace pod, ask the AI:
 
-## Ask Claude for the link
+> Run the project, check the main page in a browser and send me the preview link.
 
-> Run the project, verify the main flow in a browser, and send me the private preview link. Keep the
-> development server available while we review it.
+For developers: the link shows whatever the pod serves on port 3000. If your app uses another port,
+the AI moves it or forwards it to 3000. Only one port per pod is reachable from outside.
 
-Claude handles the port, network binding, and service setup inside the pod. If the application uses
-an unusual fixed port, ask Claude to adapt it to Podway's preview rather than changing your local
-machine.
+## Public or only you
 
-Previews work well for:
+On the pod's **Settings** tab, **Preview access** shows who can open the link:
 
-- websites and web applications;
-- internal dashboards and reports;
-- API explorers or small administrative tools;
-- reviewing live changes with development hot reload.
+- **Only you** — visitors must be signed in to Podway as you. This is the default for most pods.
+- **Anyone who has the address** — a public website. Some apps start this way.
 
-## Check access before you use the link
+Use **Make public** / **Make private** to switch. A public preview shows everything the app serves,
+so the app needs its own login before it holds private data. Test the link in a private window.
 
-Preview visibility comes from the environment used to create the pod. General development
-workspaces are normally owner-only, while some prepared public-facing environments intentionally
-start with a public preview. Check the access indicator on the pod page before putting private data
-in the app or sending its link.
+## Custom domain
 
-You can change preview access on the pod page. Before sharing, test the link in a signed-out browser.
-A public preview exposes everything the application serves, so add application-level authentication
-before sharing private data or administrative controls.
+On **Settings**, choose **Set up domain…** and enter a name like `app.example.com`.
 
-## If the link does not open
+1. Podway shows two settings (DNS records) to add where you bought your domain. One points the
+   domain to your pod. The other proves the domain is yours. Copy them exactly as shown. If your
+   domain is managed on Cloudflare, you may be offered **Connect Cloudflare**, which adds them for you.
+2. Podway checks the records and sets up HTTPS on its own. This can take a few minutes. You get an
+   email when the domain is live.
 
-Tell Claude what you see and ask it to diagnose the preview. Claude can check whether the application
-is running, inspect its logs, confirm the pod's live configuration, and apply supported repairs.
+A bare domain and its `www` name can be set up together; one sends visitors to the other. Each pod
+has one domain. **A custom domain makes the app public**, and the preview stays public while the
+domain is attached. Deleting the pod removes its domain.
 
-If Claude itself is unavailable, open the pod page to confirm the pod is running and healthy. The
-browser terminal is the advanced recovery path when the normal session cannot help.
+## The "Made with Podway" badge
 
-<Callout type="info" title="Self-hosted previews are currently local">
-  In the early self-hosted edition, a preview opens from a browser on the Docker host. It is not yet
-  a managed public link for remote viewers.
-</Callout>
+Public sites on a free pod show a small "Made with Podway" badge. Visitors can hide it. Turn it on
+or off under **Settings → Made with Podway badge**; it is off by default on paid pods. Changes take
+about a minute.
+
+## If the link doesn't open
+
+Tell the AI what you see. It can check that the app is running, read its logs and fix the setup. If
+the AI is not answering either, see [Troubleshooting](/docs/reference/troubleshooting).
+
+On an app pod, see [When the app is down](/docs/hosting-an-app#when-the-app-is-down).

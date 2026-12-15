@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
 import { renderEmail } from "../src/email-layout.js";
-import { sendApprovalEmail, sendDunningEmail, sendNewRequestEmail } from "../src/notify.js";
+import { sendDunningEmail, sendNewAccountEmail } from "../src/notify.js";
 
 const content = {
   name: "Dana",
@@ -23,6 +23,22 @@ describe("renderEmail — one content, two renderings", () => {
     expect(html).toContain("&lt;makore.app prod&gt;");
     expect(html).not.toContain("<makore.app prod>");
     expect(renderEmail({ ...content, name: "<script>x</script>" }).html).not.toContain("<script>x");
+  });
+
+  it("**x** is bold in HTML, plain in text, and still escaped", () => {
+    const c = { ...content, paragraphs: ["We updated **podway GTM** and **<b>x</b>**."] };
+    const { html, text } = renderEmail(c);
+    expect(html).toContain("<strong>podway GTM</strong>");
+    expect(html).toContain("<strong>&lt;b&gt;x&lt;/b&gt;</strong>");
+    expect(text).toContain("We updated podway GTM and <b>x</b>.");
+    expect(text).not.toContain("**");
+  });
+
+  it("a dotted pod name is not turned into a link by mail apps (ogo.co.il growth)", () => {
+    const { html, text } = renderEmail({ ...content, paragraphs: ["We updated **ogo.co.il growth**."] });
+    expect(html).toContain("<strong>ogo.&zwnj;co.&zwnj;il growth</strong>");
+    expect(html).not.toContain("ogo.co.il");
+    expect(text).toContain("We updated ogo.co.il growth.");
   });
 
   it("has at most ONE primary button, and every HTML link is also in the text", () => {
@@ -57,11 +73,10 @@ const parts = (msg: string) =>
   );
 
 describe("every email is multipart/alternative on the shared layout", () => {
-  it("approval, access-request and dunning all send text + html", async () => {
+  it("new-account and dunning both send text + html", async () => {
     const msgs = [
-      await sent((f, t) => sendApprovalEmail({ name: "Ada", email: "a@x.com" }, { ...CFG, fetchImpl: f, tokenFn: t })),
-      await sent((f, t) => sendNewRequestEmail("op@x.com", { name: "Bo", email: "b@x.com" }, { approveUrl: "https://p/a", laterUrl: "https://p/l" }, { ...CFG, fetchImpl: f, tokenFn: t })),
-      await sent((f, t) => sendDunningEmail({ name: "Cy", email: "c@x.com" }, { daysLeft: 3, amountDueCents: 1200, suspended: false }, { billingUrl: "https://p/b" }, { ...CFG, fetchImpl: f, tokenFn: t })),
+      await sent((f, t) => sendDunningEmail({ name: "Ada", email: "a@x.com" }, { daysLeft: 3, amountDueCents: 1200, suspended: false }, { billingUrl: "https://p/b" }, { ...CFG, fetchImpl: f, tokenFn: t })),
+      await sent((f, t) => sendNewAccountEmail("op@x.com", { name: "Bo", email: "b@x.com" }, { ...CFG, fetchImpl: f, tokenFn: t })),
     ];
     for (const m of msgs) {
       expect(m).toMatch(/Content-Type: multipart\/alternative; boundary=/);
@@ -70,7 +85,7 @@ describe("every email is multipart/alternative on the shared layout", () => {
       expect(p[1]!.body).toContain("data-primary-button");
     }
     expect(parts(msgs[0]!)[0]!.body).toMatch(/^Hi Ada,/);
-    expect(parts(msgs[1]!)[0]!.body).toContain("https://p/l"); // the secondary "later" link survives
-    expect(parts(msgs[2]!)[1]!.body).toContain("$12.00");
+    expect(parts(msgs[0]!)[1]!.body).toContain("$12.00");
+    expect(parts(msgs[1]!)[0]!.body).toContain("b@x.com");
   });
 });

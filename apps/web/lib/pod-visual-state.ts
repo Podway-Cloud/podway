@@ -42,21 +42,25 @@ export interface PodCardLive {
   /** Codex activity (`busy` | `idle` | null) from its rollout-log mtime. */
   codexStatus?: string | null;
   agentWaitingFor: string | null;
+  /** Background tasks of an IDLE Claude (a server it started, …). 0/undefined = none or an older pod. */
+  agentBackgroundTasks?: number;
   /** Memory-pressure (kernel PSI "some" avg10, %): sustained high = the pod is thrashing into swap.
    * Drives the "under memory pressure — size up" badge. Undefined/0 on pre-pressure agents. */
   memPressurePct?: number;
   /** The env's own current first-boot deploy milestone (add-deploy-progress), while its `setup`
-   * runs — e.g. "Pulling n8n…". Null once setup is done or on an older image. Onboarding-only
+   * runs — e.g. "Pulling baserow…". Null once setup is done or on an older image. Onboarding-only
    * signal (the dashboard card doesn't render it), carried through here so the cockpit's
    * narrowed `PodCardLive` doesn't silently drop it. */
   setupProgress?: string | null;
   /** The agent's true idle duration in ms (session-file mtime) — the accurate basis for the
    * idle-update dwell + label; null when the pod doesn't report it. */
   agentIdleMs?: number | null;
-  agents: { id: string; authed: boolean; loginExpired?: boolean; needsReauth?: boolean; expiresAt?: number | null; authState?: AgentAuthState }[];
+  agents: { id: string; authed: boolean; loginExpired?: boolean; needsReauth?: boolean; expiresAt?: number | null; authState?: AgentAuthState; plan?: string | null }[];
   appListening: boolean | null;
   criticalIssue: { title: string; detail: string } | null;
   unreachable: boolean;
+  /** Active update holds (a running job); absent on older images. Drives the Update confirm's warning. */
+  updateHolds?: { reason: string; since: string; until: string }[];
 }
 
 /** One visual state for the spine + pill, derived from lifecycle + live signals. */
@@ -65,34 +69,24 @@ export function deriveState(
   updating: boolean,
   live: PodCardLive | null | undefined,
   hasClaude: boolean,
-  t3?: { control?: boolean; enabling?: boolean } | null,
+  opts?: { starting?: boolean } | null,
+  /** A cloud APP pod (app-first): its app runs without an agent, so a Claude that never signed in is an
+   * optional extra there, not a setup step. */
+  app = false,
 ): {
   spine: string;
   chip: { label: string; className: string; dot: string; pulse?: boolean } | null; // null → lifecycle badge
   activity: { text: string; dot: string } | null; // the agent line, in words
   ribbon: string | null;
+  /** How alarming the ribbon is: "info" (a normal next step), "warn" (needs the owner soon), "bad". */
+  ribbonTone?: "info" | "warn" | "bad";
 } {
   const NEED = { chip: "border-warning/45 bg-warning/10 text-warning", dot: "bg-warning" };
+  const SETUP = { chip: "border-primary/40 bg-primary/10 text-primary", dot: "bg-primary" };
   const WORK = { chip: "border-success/40 bg-success/10 text-success", dot: "bg-success" };
   const WAIT = { chip: "border-sky-400/35 bg-sky-400/10 text-sky-400", dot: "bg-sky-400" };
   const IDLE = { chip: "border-border bg-white/[0.04] text-muted-foreground", dot: "bg-muted-foreground/70" };
   const BAD = { chip: "border-destructive/40 bg-destructive/10 text-destructive", dot: "bg-destructive" };
-  // T3 uses its OWN `external` token (violet), NOT `enable` (sky #38bdf8): `enable` is the
-  // enable/connect BUTTON affordance and is the identical hex to WAIT's sky-400 above, so reusing it
-  // here made "T3 Code" and "Waiting for you" pixel-identical chips separable only by their label
-  // (owner report, 2026-08-27). Two different states must never share a colour.
-  const T3 = { chip: "border-external/40 bg-external/10 text-external", dot: "bg-external" };
-
-  // T3 Code state outranks every Claude-session/agent signal below — while T3 owns the pod its Claude
-  // agent reads as not-signed-in (its RC is yielded to T3), which would otherwise render as "Needs you
-  // — Claude needs sign-in". An in-flight IMAGE update still wins (it's handled after this via the
-  // `!updating` guard / the lifecycle branch), but nothing else does. Independent of `live`, because
-  // the state is durable and should show the moment the card renders, not only once signals arrive.
-  if (!updating && status === "running" && t3?.enabling)
-    return { spine: "bg-external", chip: { label: "Enabling T3…", className: T3.chip, dot: T3.dot, pulse: true }, activity: { text: "enabling T3 Code", dot: T3.dot }, ribbon: null };
-  if (!updating && status === "running" && t3?.control)
-    return { spine: "bg-external", chip: { label: "T3 Code", className: T3.chip, dot: T3.dot }, activity: { text: "in T3 Code control", dot: T3.dot }, ribbon: null };
-
   if (status === "running" && !updating && live) {
     if (live.unreachable)
       return {
@@ -101,17 +95,40 @@ export function deriveState(
         activity: null,
         ribbon: "The pod isn't answering — it reports as running but its agent can't be reached",
       };
+    // A sign-in/reconnect/restart in progress (the agent row shows Sign in · Start · Connect): one calm
+    // "Starting" instead of a stale "Needs you" while the steps run (owner, 2026-11-12).
+    if (opts?.starting)
+      return { spine: "bg-primary", chip: { label: "Starting", className: SETUP.chip, dot: SETUP.dot, pulse: true }, activity: { text: "starting", dot: SETUP.dot }, ribbon: null };
     // An EXPIRED agent login outranks activity: a logged-out agent reads as "idle" from its status
     // signal, so without this the card would call a signed-out pod fine. Show it as a "needs you"
     // state (amber, pulsing) so it's visible from the dashboard, not just deep in the cockpit.
-    const expiredAgent = live.agents?.find(agentNeedsReconnect);
+    // A sign-out is normal (Claude logins last about a month), so it is amber with a calm reason, not
+    // red. A reconnect IN PROGRESS reads as login-pending, i.e. like a first sign-in — but an agent
+    // that was ever signed in still has its login's expiry date, a new one has none (owner, 2026-10-27).
+    // Signed in, but with a login that cannot run remote control (a setup-token: authState "wrong-mode").
+    // It works; it is not signed out. Its expiresAt put it in the "signed out, once a month" branch below
+    // (test:2, 2026-11-05).
+    const wrongMode = live.agents?.find((a) => a.authState?.state === "wrong-mode");
+    if (wrongMode) {
+      const who = wrongMode.id === "codex" ? "Codex" : "Claude";
+      return {
+        spine: "bg-warning",
+        chip: { label: "Needs you", className: NEED.chip, dot: NEED.dot, pulse: true },
+        activity: { text: `${who} — no remote control with this login`, dot: NEED.dot },
+        ribbon: `${who}'s login can't use remote control. Sign in again to use it from the ${who} app.`,
+        ribbonTone: "warn",
+      };
+    }
+    const expiredAgent =
+      live.agents?.find(agentNeedsReconnect) ?? live.agents?.find((a) => agentNeedsSignin(a) && a.expiresAt != null);
     if (expiredAgent) {
       const who = expiredAgent.id === "codex" ? "Codex" : "Claude";
       return {
         spine: "bg-warning",
-        chip: { label: "Sign-in expired", className: NEED.chip, dot: NEED.dot, pulse: true },
-        activity: { text: `${who} sign-in expired — reconnect`, dot: NEED.dot },
-        ribbon: `${who}'s sign-in has expired — reconnect it in the pod's Control tab`,
+        chip: { label: "Signed out", className: NEED.chip, dot: NEED.dot, pulse: true },
+        activity: { text: `${who} — reconnect to keep working`, dot: NEED.dot },
+        ribbon: `${who} signed out. This happens about once a month.`,
+        ribbonTone: "warn",
       };
     }
     // An agent that is simply NOT SIGNED IN (authed:false, and not the expired case above) sits at the
@@ -119,13 +136,17 @@ export function deriveState(
     // the LOGIN dialog; without catching it here it fell through to the generic dialog branch below and
     // mislabeled a signed-out pod as "asking to approve a command" (first10, 2026-08-24).
     const signInAgent = live.agents?.find(agentNeedsSignin);
-    if (signInAgent) {
+    // App-first (owner, 2026-11-17): an app pod with Claude not connected reads as its running app.
+    const appWithoutClaude = app && signInAgent != null && signInAgent.id !== "codex";
+    if (signInAgent && !appWithoutClaude) {
       const who = signInAgent.id === "codex" ? "Codex" : "Claude";
+      // The FIRST sign-in is the last setup step of a new pod, not a fault: calm blue, no red.
       return {
-        spine: "bg-warning",
-        chip: { label: "Needs you", className: NEED.chip, dot: NEED.dot, pulse: true },
-        activity: { text: `${who} needs sign-in`, dot: NEED.dot },
-        ribbon: `${who} needs to sign in — open the pod to finish signing in`,
+        spine: "bg-primary",
+        chip: { label: "Setup", className: SETUP.chip, dot: SETUP.dot },
+        activity: { text: `${who} — not connected yet`, dot: SETUP.dot },
+        ribbon: `Last step: connect your ${who === "Codex" ? "ChatGPT" : "Claude"} account.`,
+        ribbonTone: "info",
       };
     }
     // A login nearing its hard expiry (but not yet expired) — a subtle amber ribbon so the pod still
@@ -155,8 +176,17 @@ export function deriveState(
     const ribbon = live.criticalIssue
       ? live.criticalIssue.title
       : (secretsRibbon ?? expiringRibbon);
+    const ribbonTone: "warn" | "bad" | undefined = live.criticalIssue ? "bad" : ribbon ? "warn" : undefined;
     // Only a genuine CRITICAL issue reddens the spine; a merely-expiring login stays its normal colour.
     const spineFor = (base: string) => (live.criticalIssue ? "bg-destructive" : base);
+    if (appWithoutClaude)
+      return {
+        // Lifecycle "running" badge (chip null) once the app answers; "Setting up" while it deploys.
+        spine: spineFor(live.appListening === false ? "bg-primary" : "bg-success/60"),
+        chip: live.appListening === false ? { label: "Setting up", className: SETUP.chip, dot: SETUP.dot } : null,
+        activity: { text: "optional, not connected", dot: IDLE.dot },
+        ribbon, ribbonTone,
+      };
     // agentStatus/agentWaitingFor is CLAUDE's activity signal — never apply it to a Codex-only pod
     // (which has none). Its state comes from codexStatus instead, and the SPINE must match the
     // codexChip the render shows: green when Working, the same soft grey as Claude-idle when Idle.
@@ -165,7 +195,16 @@ export function deriveState(
         spine: spineFor(live.codexStatus === "busy" ? "bg-success" : "bg-[#526079]"),
         chip: null,
         activity: null,
-        ribbon,
+        ribbon, ribbonTone,
+      };
+    // The Remote Control menu (pod-agent names it; the CLI only says "dialog open"): Podway closes it within
+    // a minute, so it is not the owner's to answer. It read as "Needs you — approve a command" (2026-12-01).
+    if (live.agentWaitingFor === "remote control menu")
+      return {
+        spine: spineFor("bg-[#526079]"),
+        chip: { label: "Idle", className: IDLE.chip, dot: IDLE.dot },
+        activity: { text: "Remote Control menu open, closing it", dot: IDLE.dot },
+        ribbon, ribbonTone,
       };
     const dialog = typeof live.agentWaitingFor === "string" && /dialog/i.test(live.agentWaitingFor);
     if (dialog)
@@ -173,7 +212,7 @@ export function deriveState(
         spine: spineFor("bg-warning"),
         chip: { label: "Needs you", className: NEED.chip, dot: NEED.dot, pulse: true },
         activity: { text: "asking to approve a command", dot: NEED.dot },
-        ribbon,
+        ribbon, ribbonTone,
       };
     switch (live.agentStatus) {
       // `shell` (the agent running a shell command) IS working — fold it into busy so
@@ -184,14 +223,14 @@ export function deriveState(
           spine: spineFor("bg-success"),
           chip: { label: "Working", className: WORK.chip, dot: WORK.dot, pulse: true },
           activity: { text: "working", dot: WORK.dot },
-          ribbon,
+          ribbon, ribbonTone,
         };
       case "waiting":
         return {
           spine: spineFor("bg-sky-400"),
           chip: { label: "Waiting for you", className: WAIT.chip, dot: WAIT.dot },
           activity: { text: "waiting for your reply", dot: WAIT.dot },
-          ribbon,
+          ribbon, ribbonTone,
         };
       case "idle":
         return {
@@ -200,10 +239,10 @@ export function deriveState(
           spine: spineFor("bg-[#526079]"),
           chip: { label: "Idle", className: IDLE.chip, dot: IDLE.dot },
           activity: { text: "idle", dot: IDLE.dot },
-          ribbon,
+          ribbon, ribbonTone,
         };
       default:
-        return { spine: spineFor("bg-success/50"), chip: null, activity: null, ribbon };
+        return { spine: spineFor("bg-success/50"), chip: null, activity: null, ribbon, ribbonTone };
     }
   }
   // Not running with usable live signals: lifecycle drives the card. The spine tone
@@ -237,3 +276,9 @@ export function codexChipFor(input: {
     : { label: "Idle", className: "text-muted-foreground bg-white/[0.05]" };
 }
 
+
+/** The small line under an Idle Claude that still has background tasks (owner chose design A, 2026-11-11). */
+export function backgroundTasksLabel(live: Pick<PodCardLive, "agentStatus" | "agentBackgroundTasks"> | null | undefined): string | null {
+  const n = live?.agentStatus === "idle" ? (live.agentBackgroundTasks ?? 0) : 0;
+  return n > 0 ? `${n} background task${n === 1 ? "" : "s"}` : null;
+}

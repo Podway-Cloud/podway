@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 /**
  * Commands run in the pod's persistent tmux session.
  *
@@ -81,12 +82,27 @@ const WAIT_FOR_SETUP =
  * the claude process only; the app's `pnpm dev`, run via the agent's bash tool,
  * re-sources /etc/podway/secrets.env through BASH_ENV and still gets the key.
  */
-const CLAUDE = "env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN claude";
+// The image's claude (bundle link, else the image's npm install), PATH only as a last resort — the
+// same trap as CODEX_BIN below: ~/.npm-global/bin is first on PATH, so an old `npm i -g` there wins.
+// No single quotes: this runs inside `bash -lc '…'`. PODWAY_CLAUDE_BIN (unset on pods) lets a test
+// start a fake claude: read when the command is built, since a tmux window does not inherit it.
+export const claudeBin = (): string =>
+  process.env.PODWAY_CLAUDE_BIN || "$(command -v /usr/local/bin/claude /usr/bin/claude claude | head -1)";
+/** claudeBin() for a direct spawn (no shell). */
+export function claudeBinPath(): string {
+  return [process.env.PODWAY_CLAUDE_BIN, "/usr/local/bin/claude", "/usr/bin/claude"].find((p) => p && existsSync(p)) ?? "claude";
+}
+const CLAUDE = () => `env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN ${claudeBin()}`;
 // Codex, with the app's OPENAI_API_KEY stripped from its own env — otherwise codex
 // offers usage-based billing on that key instead of the user's ChatGPT subscription
 // (device login). The app's `pnpm dev` still re-sources the key via BASH_ENV. Same
 // pattern + rationale as CLAUDE above.
-const CODEX = "env -u OPENAI_API_KEY -u OPENAI_BASE_URL codex";
+// The image's codex (bundle link, else the image's npm install), and PATH only as a last resort:
+// ~/.npm-global/bin comes first on PATH, so an old `npm i -g @openai/codex` there hid the image's
+// codex (test:2 ran 0.149 with a retired default model, 2026-11-04). No single quotes: this runs
+// inside `bash -lc '…'`.
+const CODEX_BIN = "$(command -v /usr/local/bin/codex /usr/bin/codex codex | head -1)";
+const CODEX = `env -u OPENAI_API_KEY -u OPENAI_BASE_URL ${CODEX_BIN}`;
 
 /** How a pod authenticates its agent:
  *  - `subscription` (default): the user's `/login` session. ~monthly hard expiry; native Remote Control.
@@ -124,12 +140,12 @@ export function normalizeAgentAuth(value: unknown): AgentAuth {
 // app code and other agents unaffected — the inverse of the subscription strip above).
 export const RESERVED_ANTHROPIC_KEY = "PODWAY_AGENT_ANTHROPIC_KEY";
 export const RESERVED_OPENAI_KEY = "PODWAY_AGENT_OPENAI_KEY";
-const CLAUDE_APIKEY = `env ANTHROPIC_API_KEY="$${RESERVED_ANTHROPIC_KEY}" claude`;
-const CODEX_APIKEY = `env OPENAI_API_KEY="$${RESERVED_OPENAI_KEY}" codex`;
+const CLAUDE_APIKEY = () => `env ANTHROPIC_API_KEY="$${RESERVED_ANTHROPIC_KEY}" ${claudeBin()}`;
+const CODEX_APIKEY = `env OPENAI_API_KEY="$${RESERVED_OPENAI_KEY}" ${CODEX_BIN}`;
 // setup-token mode: the ~1-year OAuth token carried past the env denylist under a reserved name and
 // mapped onto CLAUDE_CODE_OAUTH_TOKEN for the agent PROCESS ONLY (same shape as the api-key mapping).
 export const RESERVED_CLAUDE_OAUTH_TOKEN = "PODWAY_AGENT_CLAUDE_OAUTH_TOKEN";
-const CLAUDE_SETUP_TOKEN = `env CLAUDE_CODE_OAUTH_TOKEN="$${RESERVED_CLAUDE_OAUTH_TOKEN}" claude`;
+const CLAUDE_SETUP_TOKEN = () => `env CLAUDE_CODE_OAUTH_TOKEN="$${RESERVED_CLAUDE_OAUTH_TOKEN}" ${claudeBin()}`;
 
 /** Codex's approval + sandbox flags — now `--dangerously-bypass-approvals-and-sandbox`,
  * claude's bypassPermissions analog, so both agents behave the same on a pod.
@@ -176,7 +192,7 @@ export function headlessCommandForAgent(agent: string, mode = DEFAULT_PERMISSION
   if (agent === "codex") {
     return `${agentAuth === "api-key" ? CODEX_APIKEY : CODEX} exec ${codexPermFlags()} --skip-git-repo-check --ephemeral -`;
   }
-  const bin = agentAuth === "api-key" ? CLAUDE_APIKEY : agentAuth === "setup-token" ? CLAUDE_SETUP_TOKEN : CLAUDE;
+  const bin = agentAuth === "api-key" ? CLAUDE_APIKEY() : agentAuth === "setup-token" ? CLAUDE_SETUP_TOKEN() : CLAUDE();
   return `${bin} -p ${claudePermFlag(mode)} --no-session-persistence`;
 }
 
@@ -248,15 +264,15 @@ function agentInvocation(cli: string, mode: string, agentAuth: AgentAuth = "subs
   // when a second agent harness wrote the same ~/work transcript). So run claude through `__cl`:
   // try `--continue`, and if it dies within 8s non-zero, drop it and start a FRESH session ONCE.
   // A genuinely resumable transcript continues normally; a bad one never bricks boot.
-  const claudeBin = apiKey ? CLAUDE_APIKEY : setupToken ? CLAUDE_SETUP_TOKEN : CLAUDE;
+  const claudeCmd = apiKey ? CLAUDE_APIKEY() : setupToken ? CLAUDE_SETUP_TOKEN() : CLAUDE();
   // Debug log = the Remote Control heartbeat, the only signal a silently dropped link leaves
   // (rc-heartbeat.ts, anthropics/claude-code#34255).
   const debugFlag = `--debug-file ${CLAUDE_DEBUG_LOG}`;
   const runClaude =
-    `__cl() { __t=$(date +%s); ${claudeBin} $C ${permFlag} ${debugFlag} "$@"; __rc=$?; ` +
+    `__cl() { __t=$(date +%s); ${claudeCmd} $C ${permFlag} ${debugFlag} "$@"; __rc=$?; ` +
     `if [ -n "$C" ] && [ "$__rc" -ne 0 ] && [ $(( $(date +%s) - __t )) -lt 8 ]; then ` +
     `echo "podway: --continue could not resume; starting a fresh session"; ` +
-    `${claudeBin} ${permFlag} ${debugFlag} "$@"; fi; }; `;
+    `${claudeCmd} ${permFlag} ${debugFlag} "$@"; fi; }; `;
   return (
     `${WAIT_FOR_SETUP}; ${seedTheme}${resume}${runClaude}` +
     `if [ -s ${KICKOFF_PATH} ]; then __cl --append-system-prompt-file ${KICKOFF_PATH}; else __cl; fi`
@@ -316,14 +332,72 @@ export function kickoffCommandForAgent(
  * agent's own auth error, which is the honest signal). */
 /** The login command for an agent — the SAME one boot and /agent/relogin run, with app keys stripped
  * so an app's key can never hijack the login (agent-auth-state D5). */
-export function loginCommandFor(agent: string): string {
-  return agent === "codex" ? `${CODEX} login --device-auth` : `${CLAUDE} /login`;
+export function loginCommandFor(agent: string, codexLogin: CodexLogin = "browser", codex = CODEX): string {
+  if (agent !== "codex") return `${CLAUDE()} /login`;
+  // Browser (default, owner 2026-11-10): `codex login` waits on 127.0.0.1:1455 and prints the ChatGPT link;
+  // the owner pastes back the address of the page that did not load, and /agent/input replays it to that
+  // listener (codex-callback.ts). BROWSER=true: no browser on the pod, the link is only printed. The login
+  // never times out by itself, so it ends after 15 min (the link's life). Device code is the fallback.
+  const login = codexLogin === "device" ? `${codex} login --device-auth` : `BROWSER=true timeout 900 ${codex} login`;
+  return codexLoginInScratch(login);
 }
+
+/**
+ * Run a Codex login in a SCRATCH CODEX_HOME, never the live one. `codex login` deletes
+ * $CODEX_HOME/auth.json the moment it starts, so "Sign in again" on a working Codex signed it out even
+ * when the owner gave up (test:2, 2026-11-10). The new auth.json replaces the live one only after the login
+ * exited 0 and wrote a file that parses (tmp + mv, 0600, the old one kept as auth.json.bak); a cancelled,
+ * timed-out or failed login just removes the scratch dir. The live file changing IS how the pod-agent sees
+ * the login land (credentialState hash), so that path is unchanged. No single quotes: it runs inside
+ * `bash -lc '…'`.
+ */
+export function codexLoginInScratch(login: string): string {
+  return (
+    // A login KILLED outright (pod-agent restart, window killed) never reaches the rm below: prune those.
+    `find "$HOME/.podway/codex-login" -mindepth 1 -maxdepth 1 -mmin +60 -exec rm -rf {} + 2>/dev/null; ` +
+    `D="$HOME/.podway/codex-login/$(date +%s%N)"; mkdir -p "$D" && chmod 700 "$HOME/.podway/codex-login" "$D"; ` +
+    `cp -p "$HOME/.codex/config.toml" "$D/" 2>/dev/null; ` +
+    `if CODEX_HOME="$D" ${login} && [ -s "$D/auth.json" ] && jq -e . "$D/auth.json" >/dev/null 2>&1; then ` +
+    `mkdir -p "$HOME/.codex" && { [ ! -f "$HOME/.codex/auth.json" ] || cp -p "$HOME/.codex/auth.json" "$HOME/.codex/auth.json.bak"; } && ` +
+    `install -m 600 "$D/auth.json" "$HOME/.codex/auth.json.tmp" && mv -f "$HOME/.codex/auth.json.tmp" "$HOME/.codex/auth.json"; ` +
+    `fi; rm -rf "$D"`
+  );
+}
+
+/** The Codex STANDALONE build the RC daemon needs (the npm codex can't daemonize). The daemon insists on
+ * THIS path — run from the bundle's copy it fails "daemon executable not found at ~/.codex/…" (test:2,
+ * 2026-11-24). init.sh copies the bundle's copy here at boot, but only when the spec lists codex AT BOOT:
+ * Codex added to a live pod had none until the next restart, and its daemon never started (podway ops). */
+export const CODEX_STANDALONE = "/home/dev/.codex/packages/standalone/current/codex";
+export const CODEX_STANDALONE_BUNDLE_DIR = "/opt/podway/codex-standalone/packages/standalone";
+
+/** Missing from the volume, but the bundle can supply it. */
+export function codexStandaloneSeedable(exists: (p: string) => boolean = existsSync): boolean {
+  return !exists(CODEX_STANDALONE) && exists(`${CODEX_STANDALONE_BUNDLE_DIR}/current/codex`);
+}
+
+/** init.sh's codex-standalone-seed, for a running pod: copy the CONTENTS (a `cp -a SRC DST` onto an existing
+ * DST nests it as DST/standalone), make `current` relative, hand it to the pod user. */
+export function codexStandaloneSeedCommand(
+  src = CODEX_STANDALONE_BUNDLE_DIR,
+  dst = "/home/dev/.codex/packages/standalone",
+  owner = "1000:1000",
+): string {
+  return (
+    `set -e; rm -rf "${dst}/standalone"; mkdir -p "${dst}"; cp -a "${src}/." "${dst}/"; ` +
+    `rel=$(ls -1 "${dst}/releases" | head -1); [ -n "$rel" ] && ln -sfn "releases/$rel" "${dst}/current"; ` +
+    `chown -R ${owner} "$(dirname "${dst}")" || true; test -x "${dst}/current/codex"`
+  );
+}
+
+/** How Codex signs in: the "Paste the link" browser flow, or the ChatGPT device code. */
+export type CodexLogin = "browser" | "device";
 
 export function bootCommandForAgent(
   agent: string,
   mode = DEFAULT_PERMISSION_MODE,
   agentAuth: AgentAuth = "subscription",
+  codexLogin: CodexLogin = "browser",
 ): string {
   const cli = agent === "codex" ? "codex" : "claude";
   if (agentAuth === "api-key") {
@@ -335,14 +409,17 @@ export function bootCommandForAgent(
     return `bash -lc 'cd ~/work 2>/dev/null || cd ~; ${superviseAgent(agentInvocation(cli, mode, "setup-token"))}'`;
   }
   // Strip the app's API key from /login too, so it isn't hijacked by the "use this
-  // API key?" prompt (see CLAUDE/CODEX above). Codex: `--device-auth` is REQUIRED on a
-  // headless pod — bare `codex login` starts a localhost:1455 browser OAuth flow that
-  // can't complete without a browser on the machine; `--device-auth` prints a URL +
-  // one-time code the user enters from their phone/laptop instead (verified 2026-07-24).
-  const login = loginCommandFor(cli === "claude" ? "claude-code" : "codex");
+  // API key?" prompt (see CLAUDE/CODEX above). Codex: the browser login's localhost:1455 callback is
+  // completed by the owner pasting the failed page's address (loginCommandFor); a headless pod used to
+  // need `--device-auth`, which stays as the fallback.
+  const login = loginCommandFor(cli === "claude" ? "claude-code" : "codex", codexLogin);
   const creds = credentialsPathForAgent(agent);
+// Codex's login is its own process that EXITS when done: start Codex right after it signed in, or the
+  // window fell to PODWAY-AGENT-EXITED with nothing to relaunch it (an added Codex — the login→respawn
+  // hook is primary-only; podway ops, 2026-11-24). `claude /login` IS the claude session, so no chain.
+  const afterLogin = cli === "codex" ? `; [ -f ${creds} ] && ${agentInvocation(cli, mode)}` : "";
   return (
     `bash -lc 'cd ~/work 2>/dev/null || cd ~; ` +
-    `${superviseAgent(`if [ -f ${creds} ]; then ${agentInvocation(cli, mode)}; else ${login}; fi`)}'`
+    `${superviseAgent(`if [ -f ${creds} ]; then ${agentInvocation(cli, mode)}; else ${login}${afterLogin}; fi`)}'`
   );
 }

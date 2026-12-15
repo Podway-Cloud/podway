@@ -4,6 +4,8 @@ name: stirling-pdf
 # APP (the "Apps" tab): a self-hosted OSS app Podway DEPLOYS and KEEPS UPDATED for the user. The pod
 # runs the app with `docker compose` (Docker is baked into the cloud pod-base image); the agent is its
 # always-on admin. Scaffolded via scripts/incus/scaffold-app-env.mjs. minSize=s (kept): Java app never serves :3000 at 1GB — full app-smoke 2026-09-23.
+# compose.yaml sets SYSTEM_ENABLEANALYTICS=false (usage stats off): new pods get it from the pod-base image's
+# /opt/env-templates; pods created earlier keep their own ~/work/compose.yaml (setup copies it once).
 kind: app
 minSize: s
 
@@ -60,7 +62,7 @@ kickoff: |
   2. Offer, don't assume: back up now? Keep it to 1-2 sharp questions.
 
   Ongoing duties:
-  - LOG every change you make to the app (config, plugins, fixes, restarts): `APP_ADMIN_DIR=~/work bin/app-admin.sh log "<what>" "<who asked / why>" "<how to undo>"`. The engine logs its own snapshots, upgrades and restores; ~/work/admin-log.md is the owner's record. A weekly report + upkeep job runs on Mondays (podway schedule "Weekly app report").
+  - LOG every change you make to the app (config, plugins, fixes, restarts): `APP_ADMIN_DIR=~/work bin/app-admin.sh log "<what>" "<who asked / why>" "<how to undo>"`. The engine logs its own snapshots, upgrades and restores; ~/work/admin-log.md is the owner's record. On Mondays a script job cleans up (podway schedule "App upkeep": old images, old snapshots, Postgres vacuum) and a report job asks you to report to the owner (podway schedule "Weekly app report").
   - BEFORE ANY UPGRADE run `APP_ADMIN_DIR=~/work bin/app-admin.sh check-upgrade` and follow its ADVICE (SAFE / WAIT / REVIEW / RISKY = ask the owner). Tell the owner in plain words why you upgrade now or wait.
   - BACKUPS before any risky change: `APP_ADMIN_DIR=~/work bin/app-admin.sh snapshot`.
   - UPGRADES: NEVER just `docker compose pull`. Use

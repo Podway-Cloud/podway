@@ -114,6 +114,18 @@ the owner asked (found live 2026-07-29).
 - **WHEN** a pod declares only `[claude-code]`
 - **THEN** the Codex runtime SHALL NOT be seeded
 
+#### Scenario: Codex added to a RUNNING pod, then signed in
+
+- **WHEN** Codex is added to a live pod (boot already ran, so `~/.codex/packages/standalone` is absent) and
+  the owner signs it in
+- **THEN** the pod-agent SHALL copy the bundle's standalone build onto the volume (the same seed as boot:
+  contents into the existing dir, relative `current`, owned by the pod user) and then start the daemon —
+  the daemon refuses to run from the bundle path — without starting it from a half-copied tree
+- **AND** the Codex window SHALL start Codex as soon as its login wrote the credential, instead of
+  dropping to the PODWAY-AGENT-EXITED shell (podway ops, 2026-11-24)
+- **AND** if the build cannot be supplied, the pod-agent SHALL log it once (not every tick) and report
+  `codex-runtime-missing` on /healthz
+
 ### Requirement: The pod boots Claude with remote control enabled and a descriptive session name
 
 When the launched agent is Claude, the pod's boot command SHALL enable Claude Code Remote Control
@@ -336,12 +348,101 @@ chown per boot.
 - **WHEN** the pod restarts
 - **THEN** the volume SHALL still belong to uid 10001 and the app SHALL come back healthy
 
+Every pod-agent start (boot, night bundle apply) SHALL re-own to `dev` ONLY paths under `/home/dev` that
+`root` owns. A path owned by any other uid — a container's bind mount anywhere in the home, such as
+`~/ops/espo/db` for MariaDB (uid 999) — SHALL keep its owner, and so SHALL everything under it. The old
+`chown -R dev` of every top-level entry re-owned that bind mount at 01:09 on 2026-11-04 and -05 (night
+bundle apply) and MariaDB failed with EACCES.
+
+#### Scenario: A bind mount owned by a container uid survives a pod-agent restart
+- **GIVEN** `~/ops/espo/db` owned by uid 999 and a root-owned folder under `~/ops`
+- **WHEN** the pod-agent restarts
+- **THEN** `~/ops/espo/db` and its files SHALL still belong to uid 999, and the root-owned folder SHALL belong to `dev`
+
+### Requirement: A template's prebuilt node_modules is used only while the app still matches it
+
+On every boot, a template pod SHALL bind-mount the image's prebuilt `node_modules` (owned by `dev`)
+only while the workspace's `package.json` has the SAME `dependencies` and `devDependencies` as the
+template's (key order, name and scripts ignored), or has no `package.json` yet. Once they differ, the
+pod SHALL NOT bind-mount: `node_modules` SHALL be a real, `dev`-owned folder on the persistent volume,
+so packages the app added survive image updates. ("Keep it", 2026-10-16: an Expo app on a
+nextjs-starter pod lost its packages on an update, and its `npm install` hit EACCES on the root-owned
+image copy.)
+
+#### Scenario: The app added a package
+
+- **WHEN** a template pod boots and its `package.json` dependencies differ from the template's
+- **THEN** `node_modules` SHALL stay on the volume (no bind-mount) and be owned by `dev`
+
+### Requirement: Boot frees the env templates' node_modules the pod does not use
+
+The image carries every Next template's prebuilt `node_modules` (about 2.3 GB of the 9.6 GB root
+disk), but a pod only ever bind-mounts its own: `envName` is fixed at create and kept across
+recreates, and no flow reads another template's `node_modules`. On every boot (an image update
+restores the root disk), in the background, a pod SHALL delete `/opt/env-templates/*/node_modules`
+for every template except `/opt/env-templates/<envName>/node_modules`, and log the bytes freed.
+Template source trees SHALL stay. A pod whose env has no Next template (byo-project, an app) keeps
+none. An empty or malformed `envName` SHALL delete nothing. Nothing under `/home` is touched.
+
+#### Scenario: A nextjs-starter pod boots
+
+- **WHEN** a pod with `envName` `nextjs-starter` boots
+- **THEN** only `/opt/env-templates/nextjs-starter/node_modules` SHALL remain, and the log SHALL say how many bytes were freed
+- **AND** a second boot SHALL free 0 bytes
+
+#### Scenario: The envName is unknown
+
+- **WHEN** the pod-spec has no `envName`
+- **THEN** no template `node_modules` SHALL be deleted
+
+### Requirement: A cloned repo's packages are installed before its dev server starts
+
+When first-boot setup clones a repo (bring-your-own GitHub repo or a repo URL) whose `package.json`
+exists and which has no `node_modules`, it SHALL install the packages with the repo's own package
+manager (by lockfile) BEFORE the first dev-server start. (A new user's Astro repo, 2026-10-17: the dev
+server started with no packages, "astro: not found", and the boot health check had already run before
+the clone landed.)
+
+#### Scenario: A bring-your-own Astro repo
+- **WHEN** setup clones a repo with `package.json` and `package-lock.json` but no `node_modules`
+- **THEN** it SHALL run `npm install` before starting the dev server
+
+### Requirement: Only one first-boot setup runs at a time
+
+The background first-boot setup in `init.sh` SHALL hold an exclusive lock (`flock` on
+`/run/podway-setup.lock`, `pb_setup_lock`) for its whole run and release it before it starts the dev
+server and startup commands. When `init.sh` runs again while a setup is still going (a new pod's
+pod-agent restarts about 30 s after first boot, before the setup marker exists), the second run SHALL log
+"setup already running" and start nothing. A setup that crashed or was cut by a reboot holds no lock, so
+the next boot runs setup again. (male-zebra-5d96, 2026-12-01: two OpenClaw setups ran side by side, both
+configure runs failed, and the gateway restarted 2300 times.)
+
+#### Scenario: The pod-agent restarts during first-boot setup
+- **WHEN** `init.sh` runs while the first setup's subshell still holds the lock
+- **THEN** no second setup starts, and the first one finishes alone
+
+### Requirement: First-boot setup survives a pod-agent restart
+
+Right after taking the lock, the setup subshell SHALL move itself out of `podway-agent.service`'s cgroup
+into its own transient systemd scope (`podway-setup-<pid>.scope`, `pb_own_scope`, via `busctl`
+`StartTransientUnit`), so a `systemctl restart podway-agent` (the provider's bundle apply ~40 s after a
+new pod's setup starts) cannot kill it. Without systemd (Docker/self-host) the call is a no-op: a restart
+there restarts the container and the next boot re-runs setup. (compact-swift-6dca, 2026-12-13: the
+restart killed the subshell but not its `su -` children, which kept the lock; the app deployed but
+`.podway-setup-done` was never written and the pod sat on "Setting up…".)
+
+#### Scenario: The bundle apply restarts pod-agent mid-setup
+- **WHEN** `podway-agent` is restarted while a first-boot setup is still running
+- **THEN** the setup keeps running in its own scope, writes the setup marker, and starts the dev server
+
 ### Requirement: Boot health is checked and recorded
 
 After boot, the pod SHALL verify (in the background, never delaying or failing the boot) that a
 workspace with a dev script has a populated `node_modules` and a dev server answering on the
-preview port, applying the documented restore (`pnpm install`) when the bind-mount left
-`node_modules` empty, and SHALL record the verdict durably where the owner and agent can read it.
+preview port, applying the restore when `node_modules` is empty — the app's own package manager by
+lockfile (`pnpm-lock.yaml` → pnpm, `package-lock.json` → npm, else pnpm) — and SHALL record the
+verdict durably where the owner and agent can read it. When the auto dev server is disabled, the app
+installs its own packages, so the check SHALL NOT run a second install that would race it.
 Failures SHALL be loud in the boot log — a dead preview URL must never again be the first symptom.
 
 #### Scenario: Bind-mount silently failed
@@ -417,6 +518,14 @@ already relaunched) is never double-started. The mechanism SHALL never modify `~
 - **THEN** the declaration and all pid/log state SHALL live under `~/.podway/` and `~/work` SHALL NOT
   be modified
 
+#### Scenario: One out-of-memory kill does not take down every pod process
+
+- **GIVEN** the kernel OOM killer kills one process in the pod-agent service (for example a headless
+  browser)
+- **WHEN** other processes (the agent session, a startup command) run in the same service
+- **THEN** the pod-agent service SHALL keep running (`OOMPolicy=continue`) and those other processes
+  SHALL NOT be stopped or relaunched
+
 ### Requirement: An agent can restart, stop, or start a declared startup command by slug
 
 Boot-time relaunch and crash supervision cover a command across restarts and crashes, but an agent
@@ -427,7 +536,9 @@ supervisor's pause/pidfile contract and never races the watchdog. A `restart` SH
 gracefully and relaunch it through a fresh login shell, so it comes up on the latest on-disk code with
 the pod's secrets re-sourced. A `stop` SHALL be session-only — the declaration stays registered and
 the next boot relaunches it; `remove` remains the way to unregister. Hand-killing a supervised process
-is NOT the sanctioned path (the watchdog races it).
+is NOT the sanctioned path (the watchdog races it). Whoever launches it (init.sh or the pod-agent), a startup command SHALL
+run as the pod user WITH that user's supplementary groups (e.g. `docker`), so a command that works in
+the agent's shell also works under supervision.
 
 A declared command MAY record the TCP port it binds (`podway startup add --port`). When a port is
 declared, `stop` and `restart` SHALL free that port reliably: after signalling the tracked pid, the
@@ -593,7 +704,13 @@ server's build cache (`.next`) before the next attempt, since a hard kill mid-bu
 cause. Once the dev server is capped, the supervisor SHALL still attempt a single spaced-out recovery
 (build-cache wiped first) on a long cooldown, so an unattended pod self-heals rather than staying
 wedged until a reboot. This self-heal is opt-in to the dev server; the agent watchdog SHALL remain a
-hard stop at the cap, so a deliberately-quit agent is never put back.
+hard stop at the cap, so a deliberately-quit agent is never put back. The build-cache wipe SHALL apply only to the dev server: a recovery of any other
+startup entry SHALL NOT touch `~/work/.next` (a time-boxed probe on crypto sail club wiped the site's cache
+twice, 2026-11-13).
+A startup command (not the dev server) that exits with code 0 is FINISHED: the supervisor SHALL NOT restart it,
+SHALL clear its failure state (no "keeps failing" finding, no auto bug report) and SHALL log one line saying how to
+start it again (`podway startup restart <slug>`). A timed job that ends on purpose was restarted, flagged and
+bug-reported on crypto sail club (2026-11-15); the runtime rules tell agents to end such a job with exit 0.
 
 #### Scenario: A healthy restart does not accrue toward the cap
 
@@ -837,7 +954,7 @@ limitation SHALL be documented rather than worked around.
 ### Requirement: The cloud pod-base image bakes Docker so an app-pod can deploy its own stack
 
 The Incus/cloud pod-base image SHALL include a working Docker engine (`docker-ce` + the compose
-plugin) so an app-pod (`kind: app`, e.g. the n8n environment) can deploy and run its stack with
+plugin) so an app-pod (`kind: app`, e.g. the Baserow environment) can deploy and run its stack with
 `docker compose` from first boot, with no per-environment install step. Docker's `data-root` SHALL be
 placed on the persistent `/home/dev` volume (`/home/dev/.docker-data`), and `docker.service` SHALL be
 ordered `After=`/`Requires=` the `/home/dev` block-volume mount, so the daemon never starts before its
@@ -868,7 +985,10 @@ The Incus/cloud pod-base image SHALL provision a swapfile on the persistent `/ho
 `min(RAM, 4GiB)`, with `vm.swappiness` lowered (10) so swap holds cold pages rather than being used
 eagerly. It SHALL be created by a systemd unit ordered `After=` the `/home/dev` block-volume mount (so
 the swapfile lives on the persistent volume, like Docker's data-root), and `swapon` failure SHALL be
-non-fatal (boot proceeds). This is an Incus-only capability: the OSS/self-host OCI-container edition
+non-fatal (boot proceeds). The swapfile SHALL be allocated with `fallocate` (falling back to writing
+zeros only when swap refuses that file), and the pod-agent SHALL NOT wait for it: writing up to 4 GB
+of zeros before the agent started took 13-31 s of a new pod's first boot and delayed its sign-in link
+(2026-11-10). This is an Incus-only capability: the OSS/self-host OCI-container edition
 SHALL NOT attempt it (a container cannot `swapon`). The purpose is that a pod under memory pressure —
 with page-cache-backed workloads — degrades to disk thrashing (recoverable, and surfaced as a
 size-up hint per pod-observability) rather than an out-of-memory kill, which lets smaller tiers run
@@ -879,6 +999,12 @@ apps that would otherwise OOM at cold-deploy.
 - **WHEN** an Incus/cloud pod boots from the pod-base image
 - **THEN** a swapfile of `min(RAM, 4GiB)` SHALL be active on `/home/dev` with `vm.swappiness=10`, and
   a workload that exceeds RAM SHALL thrash into swap rather than trigger an out-of-memory kill
+
+#### Scenario: A new pod's first boot does not wait for the swapfile
+
+- **WHEN** a new Incus/cloud pod boots for the first time
+- **THEN** the swapfile SHALL be allocated in well under a second, and the pod-agent SHALL start without
+  waiting for it
 
 ### Requirement: An app-pod's container data survives an image update and the stack restarts on boot
 
@@ -926,3 +1052,63 @@ have its secrets hook pointed at `/etc/podway/secrets-load.sh` on boot.
 #### Scenario: A rootless sandbox
 - **WHEN** the pod user runs `unshare -r id -u`
 - **THEN** it SHALL print 0 and exit 0
+
+### Requirement: Claude's temp folder lives on the home volume
+
+A restart or image update rebuilds the pod and erases everything outside `~`. Claude Code keeps its
+scratchpad and background-task output in its temp folder (`/tmp` by default), so every pod SHALL point it
+at `/home/dev/.cache/claude-tmp` (`CLAUDE_CODE_TMPDIR`): in the pod-agent's agent session and, via
+`/etc/profile.d/podway-claude-tmp.sh`, in login shells. Boot SHALL create the folder dev-owned with mode
+0700 (Claude requires a private folder) and delete files in it untouched for 14 days. Files an agent makes
+by hand elsewhere outside `~` are still erased; the update request (`UPDATE_READY_REQUEST`) says so.
+(The afisha crawler lost its uncommitted work in `/tmp` to an update, 2026-10-19.)
+
+#### Scenario: Scratch work survives an update
+- **WHEN** a Claude session on a pod writes to its scratchpad and the pod is then updated
+- **THEN** the file is still there after the restart, under `~/.cache/claude-tmp`
+
+### Requirement: dev's temp files live on the home volume
+
+The root disk is a 9.6 GB clone of the image with about 2.5 GB free, and `/tmp` sits on it; test caches
+filled it (ogo.co.il dev at 85%, 2026-11-13). Every pod SHALL set `TMPDIR=/home/dev/.cache/tmp` for dev:
+in the pod-agent's agent session and, via `/etc/profile.d/podway-tmpdir.sh`, in dev's login shells. Root
+keeps `/tmp`. Boot SHALL create the folder dev-owned with mode 0700 and delete files in it untouched for
+14 days. Temp files then count against the home disk the owner pays for, not the shared root disk.
+
+#### Scenario: A test run writes its cache
+- **WHEN** dev runs Jest (or any tool that uses the system temp folder) on a pod
+- **THEN** the cache lands under `~/.cache/tmp` on the home volume, and the root disk does not grow
+
+
+### Requirement: After a restart, the dev server and startup commands wait for app secrets
+
+A restart wipes `/etc/podway/secrets.env` and the control plane re-pushes it shortly after boot. When the pod
+expects secrets (`~/.podway/secrets-keys` is non-empty), the boot path SHALL wait for `secrets.env` before
+launching the dev server and the declared startup commands, up to a bounded time (default 120 s), and SHALL do
+that wait in the background so the pod-agent's own start is not delayed.
+
+#### Scenario: Secrets arrive a few seconds after boot
+
+- **GIVEN** a pod with expected secrets whose `secrets.env` is written 14 s after boot
+- **WHEN** the pod restarts
+- **THEN** the dev server SHALL start only after `secrets.env` exists, with the app secrets in its environment
+
+#### Scenario: Any supervised start in the gap also waits
+
+- **WHEN** the dev server or a startup command is started by a respawn, `podway dev restart|start` or
+  `podway startup restart|start` while the expected `secrets.env` is not there yet
+- **THEN** that launch SHALL wait for the file (same bound) and load it into the process environment before
+  running the command
+
+### Requirement: The port reaper only stops the pod user's processes
+
+When the supervisor frees a declared port before a restart, it SHALL only signal processes owned by the pod
+user (uid 1000). Root-owned holders — for example Docker's `docker-proxy` for a published container port —
+SHALL be left alone, so freeing the port never breaks the container's localhost forwarding.
+
+#### Scenario: A Docker-published port
+
+- **GIVEN** a startup command runs `docker compose up` with a container publishing :3000
+- **WHEN** the supervisor restarts that command
+- **THEN** it SHALL NOT kill `docker-proxy`, and localhost:3000 SHALL keep reaching the container
+

@@ -38,11 +38,27 @@ lifecycle: always-on
 
 preview: private
 
+# Umami's first migration always seeds the login admin / umami. ADMIN_PASSWORD: Podway makes it at pod
+# creation (Secrets tab); the last setup step signs in with the default and changes it to ADMIN_PASSWORD.
+# If that fails it STOPS Umami, so the default login never serves. A pod without the secret gets a local
+# random one in .env. Umami has no public sign-up.
+secrets:
+  - key: ADMIN_PASSWORD
+    description: "Umami sign-in password (user: admin). Change it in Umami after you sign in."
+    generate: true
+    signIn: { user: admin }
+
 setup:
   - >-
-    if [ ! -f .env ]; then printf 'UMAMI_IMAGE=%s\nDB_PASSWORD=%s\nAPP_SECRET=%s\n' "ghcr.io/umami-software/umami:3.4.0" "$(openssl rand -hex 24)" "$(openssl rand -hex 32)" > .env; chmod 600 .env; fi
+    if [ ! -f .env ]; then printf 'UMAMI_IMAGE=%s\nDB_PASSWORD=%s\nAPP_SECRET=%s\nADMIN_PASSWORD=%s\n' "ghcr.io/umami-software/umami:3.4.0" "$(openssl rand -hex 24)" "$(openssl rand -hex 32)" "${ADMIN_PASSWORD:-$(openssl rand -hex 12)}" > .env; chmod 600 .env; fi
   - chmod +x bin/app-admin.sh
   - APP_ADMIN_DIR="$PWD" bin/app-admin.sh deploy
+  - >-
+    PW="$(sed -n 's/^ADMIN_PASSWORD=//p' .env)";
+    T="$(curl -sf -m 30 -H 'Content-Type: application/json' -d '{"username":"admin","password":"umami"}' http://localhost:3000/api/auth/login | jq -r '.token // empty')";
+    [ -n "$PW" ] && [ -n "$T" ] && curl -sf -m 30 -o /dev/null -H "Authorization: Bearer $T" -H 'Content-Type: application/json'
+    -d "$(jq -nc --arg p "$PW" '{currentPassword:"umami",newPassword:$p}')" http://localhost:3000/api/me/password
+    || { docker compose -p umami stop umami; echo "umami: could not replace the default admin password, app stopped (the default must never serve)"; false; }
 
 kickoff: |
   You are the always-on ADMIN for this person's own Umami instance, deployed on THIS pod with
@@ -55,13 +71,19 @@ kickoff: |
   - Secrets (if any) live in ~/work/.env — NEVER commit or echo them.
   - The maintenance engine is ~/work/bin/app-admin.sh. Always run it with `APP_ADMIN_DIR=~/work`.
 
+  Safety (keep it this way): Umami always creates the login admin / umami; setup changed that password
+  to the ADMIN_PASSWORD secret, so the default login does not work. Umami has no public sign-up; add
+  people in Settings → Users. Never set the password back to a default.
+
   First turn:
   1. Confirm health: `APP_ADMIN_DIR=~/work bin/app-admin.sh status` and open the preview. If it is up,
      tell the owner their Umami is live and give them the preview link.
-  2. Offer, don't assume: back up now? Keep it to 1-2 sharp questions.
+  2. Give the owner the first sign-in: user `admin`; the password is the ADMIN_PASSWORD secret. Send
+     the Secrets-tab link (`cockpit:` from `podway info`, plus `?tab=secrets`), where they click Reveal.
+  3. Offer, don't assume: back up now? Keep it to 1-2 sharp questions.
 
   Ongoing duties:
-  - LOG every change you make to the app (config, plugins, fixes, restarts): `APP_ADMIN_DIR=~/work bin/app-admin.sh log "<what>" "<who asked / why>" "<how to undo>"`. The engine logs its own snapshots, upgrades and restores; ~/work/admin-log.md is the owner's record. A weekly report + upkeep job runs on Mondays (podway schedule "Weekly app report").
+  - LOG every change you make to the app (config, plugins, fixes, restarts): `APP_ADMIN_DIR=~/work bin/app-admin.sh log "<what>" "<who asked / why>" "<how to undo>"`. The engine logs its own snapshots, upgrades and restores; ~/work/admin-log.md is the owner's record. On Mondays a script job cleans up (podway schedule "App upkeep": old images, old snapshots, Postgres vacuum) and a report job asks you to report to the owner (podway schedule "Weekly app report").
   - BEFORE ANY UPGRADE run `APP_ADMIN_DIR=~/work bin/app-admin.sh check-upgrade` and follow its ADVICE (SAFE / WAIT / REVIEW / RISKY = ask the owner). Tell the owner in plain words why you upgrade now or wait.
   - BACKUPS before any risky change: `APP_ADMIN_DIR=~/work bin/app-admin.sh snapshot`.
   - UPGRADES: NEVER just `docker compose pull`. Use

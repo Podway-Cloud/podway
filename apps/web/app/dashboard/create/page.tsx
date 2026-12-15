@@ -1,5 +1,9 @@
 import EnvGallery from "@/components/env-gallery";
 import DashboardPage from "@/components/dashboard-page";
+import FirstPodPicker from "@/components/first-pod-picker";
+import { editionOss, getCurrentUser } from "@/lib/session";
+import { getPodService } from "@/lib/pod-service";
+import { showFirstPod } from "@/lib/first-pod";
 
 export const dynamic = "force-dynamic";
 
@@ -7,7 +11,11 @@ export const dynamic = "force-dynamic";
  * and workspaces are the two ways to start one. */
 export const metadata = { title: "Create a pod" };
 
-export default function EnvironmentsPage() {
+export default async function EnvironmentsPage({ searchParams }: { searchParams: Promise<{ all?: string }> }) {
+  const { all } = await searchParams;
+  const user = await getCurrentUser();
+  const pods = user && !editionOss() ? await getPodService().listPods(user.id).catch(() => null) : null;
+  if (showFirstPod({ oss: editionOss(), signedIn: !!user, pods, seeAll: all === "1" })) return <FirstPodPicker />;
   return (
     <DashboardPage
       title="Create a pod"

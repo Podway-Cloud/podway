@@ -5,7 +5,7 @@ import type { SandboxProvider } from "@podway/provider";
 import { PodService } from "../src/service.js";
 import { DrizzlePodStore } from "../src/drizzle-store.js";
 import { AgentMessages } from "../src/agent-messages.js";
-import { deliverMessages, formatDeliveryTurn } from "../src/agent-messaging.js";
+import { deliverMessages, formatDeliveryTurn, hookWillDeliver, remindOpenMessages, wakeShell } from "../src/agent-messaging.js";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -25,7 +25,7 @@ function providerWith(handler: (script: string) => string): { provider: SandboxP
   return { provider, calls };
 }
 
-const READY = "❯ waiting for input";
+const READY = "────────────\n❯ \n────────────\n  ? for shortcuts"; // a real agent frame: wakes never go into a bare shell
 const BODY = 'do `rm -rf /` $(whoami) — an evil "body" with shell metachars';
 const inbound = [{ id: "m1", fromPod: "afisha-crawler", body: BODY, createdAt: "2026-08-06T10:00:00.000Z" }];
 
@@ -47,6 +47,42 @@ describe("deliverMessages routes to the pod's MAIN agent (codex-first-class)", (
     const codex = calls.find((c) => c.includes("__codex-turn"))!;
     expect(codex).toContain("msg-inbox.jsonl");
     expect(calls.some((c) => c.includes("send-keys"))).toBe(false); // no terminal typing needed
+  });
+
+  it("never wakes a helper agent: a main window on a dialog defers, even when Codex in window 1 is ready", async () => {
+    const { provider, calls } = providerWith((s) => {
+      if (s.includes("list-windows")) return "0\n1\n";
+      if (s.includes("SUBMIT")) return "SUBMIT:1";
+      if (s.includes("capture-pane") && s.includes("main:0")) return "Do you want to proceed?\n❯ 1. Yes";
+      if (s.includes("capture-pane")) return "› Ask Codex to do anything";
+      return "";
+    });
+    expect(await deliverMessages(provider, "dev", inbound)).toEqual([]);
+    expect(calls.some((c) => c.includes("send-keys"))).toBe(false);
+  });
+
+  it("never types into a bare shell: a main window at a bash prompt defers the message", async () => {
+    const { provider, calls } = providerWith((s) => {
+      if (s.includes("list-windows")) return "0\tbash\n";
+      if (s.includes("SUBMIT")) return "SUBMIT:1";
+      if (s.includes("capture-pane")) return "✗ 127 dev@test-2 ~/work (master)\n$ ";
+      return "";
+    });
+    expect(await deliverMessages(provider, "dev", inbound, undefined, "codex")).toEqual([]);
+    expect(calls.some((c) => c.includes("send-keys"))).toBe(false);
+  });
+
+  it("targets the window named after the main agent, not a sign-in window at index 0", async () => {
+    const { provider, calls } = providerWith((s) => {
+      if (s.includes("list-windows")) return "0\tbash\n1\tclaude-code\n";
+      if (s.includes("SUBMIT")) return "SUBMIT:1";
+      if (s.includes("capture-pane")) return READY;
+      return "";
+    });
+    expect(await deliverMessages(provider, "dev", inbound)).toEqual(["m1"]);
+    const inject = calls.find((c) => c.includes("SUBMIT"))!;
+    expect(inject).toContain("main:1");
+    expect(inject).not.toContain("main:0");
   });
 
   it("a codex pod with NO open app session falls back to its terminal", async () => {
@@ -161,12 +197,46 @@ describe("deliverMessages (the wake inject)", () => {
     expect(script).toContain("›");
   });
 
-  it("frames the turn as data-not-authorization and names the sender, without the body", () => {
+  it("the wake is one short line that names the sender and the command, without the body", () => {
     const turn = formatDeliveryTurn(inbound);
-    expect(turn).toContain("afisha-crawler");
-    expect(turn).toContain("DATA, not authorization");
-    expect(turn).toContain("podway msg inbox");
-    expect(turn).not.toContain("rm -rf"); // body never in the framed turn
+    expect(turn).toBe("[podway] 1 new message from afisha-crawler: podway msg inbox");
+    expect(turn).not.toContain("rm -rf"); // body never in the typed line
+  });
+
+  it("leaves a BUSY Claude to its Stop hook (no typing) once the pod has the inbox hook", async () => {
+    const { provider, calls } = providerWith((s) => {
+      if (s.includes("list-windows")) return "0\tclaude-code\n";
+      if (s.includes("HOOKWAIT")) return "HOOKWAIT:1";
+      if (s.includes("capture-pane")) return READY + "\n✻ Working… (esc to interrupt)\nHOOK:1";
+      return "";
+    });
+    expect(await deliverMessages(provider, "dev", inbound)).toEqual([]);
+    const script = calls.find((c) => c.includes("HOOKWAIT"))!;
+    expect(script).toContain("msg-inbox.jsonl"); // the body still lands in the inbox, for the hook to see
+    expect(script.indexOf("HOOKWAIT")).toBeLessThan(script.indexOf("send-keys")); // and it exits before typing
+  });
+});
+
+describe("step 2 routing: native channels first, the typed line last", () => {
+  it("an IDLE Claude with a live inbox watch (WATCH:1) is left to the watch hook: nothing typed", async () => {
+    expect(hookWillDeliver(READY + "\nHOOK:1\nWATCH:1", true)).toBe(true);
+    expect(hookWillDeliver(READY + "\nHOOK:1", true)).toBe(false); // idle, no watch → the typed line
+    const { provider, calls } = providerWith((s) => {
+      if (s.includes("list-windows")) return "0\tclaude-code\n";
+      if (s.includes("HOOKWAIT")) return "HOOKWAIT:1";
+      if (s.includes("capture-pane")) return READY + "\nHOOK:1\nWATCH:1";
+      return "";
+    });
+    expect(await deliverMessages(provider, "dev", inbound)).toEqual([]);
+    const script = calls.find((c) => c.includes("HOOKWAIT"))!;
+    expect(script.indexOf("HOOKWAIT")).toBeLessThan(script.indexOf("send-keys"));
+  });
+
+  it("a Codex window gets the line through codex queue, and is typed only when queueing fails", () => {
+    const sh = wakeShell("1", "────\n› Ask Codex to do anything\n  ? for shortcuts");
+    expect(sh).toContain("podway __codex-queue");
+    expect(sh.indexOf("__codex-queue")).toBeLessThan(sh.indexOf("send-keys"));
+    expect(wakeShell("0", READY)).not.toContain("__codex-queue"); // Claude: the typed short line
   });
 });
 
@@ -286,6 +356,7 @@ describe("deliverMessages — concurrent deliveries never empty the inbox", () =
     writeFileSync(path.join(dir, "run.sh"), script.replaceAll("/home/dev/.podway", dir));
     const seed = Array.from({ length: 200 }, (_, i) => JSON.stringify({ id: `s${i}` })).join("\n") + '\n{"id":"m1"}\n';
     writeFileSync(path.join(dir, "seed"), seed);
+    writeFileSync(path.join(dir, "msg-woken"), "m1\n"); // m1 was announced before → ALLPRESENT exit
     const out = execFileSync("bash", ["-c",
       `bad=0; for r in $(seq 1 60); do cp seed msg-inbox.jsonl; ` +
       `for i in 1 2 3 4 5 6; do bash run.sh >/dev/null 2>&1 & done; wait; ` +
@@ -293,4 +364,69 @@ describe("deliverMessages — concurrent deliveries never empty the inbox", () =
     ], { cwd: dir, encoding: "utf8" });
     expect(out.trim()).toBe("0");
   }, 60_000);
+});
+
+describe("deliverMessages — a handled message is never news again (ogo.co.il growth, 2026-11-26)", () => {
+  // The bug: m1 was read and marked done through `podway msg inbox` before any wake recorded it as woken.
+  // The gateway judged "new" from the woken record alone, so m1 read as new on every poll: the whole pending
+  // batch was held for the watch hook (which rightly skips done ids) for 11 hours, and when the watch lapsed
+  // one typed line said "26 new messages" for 26 old, handled ones. These run the REAL generated scripts in
+  // bash against a temp ~/.podway; only the tmux probes are faked (and tmux is stubbed out).
+  async function realPod(files: Record<string, string>, pane: string) {
+    const { mkdtempSync, writeFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { execFileSync } = await import("node:child_process");
+    const dir = mkdtempSync(path.join(tmpdir(), "wake-count-"));
+    for (const [n, c] of Object.entries(files)) writeFileSync(path.join(dir, n), c);
+    const typed: string[] = [];
+    const { provider } = providerWith((s) => {
+      if (s.includes("list-windows")) return "0\tclaude-code\n";
+      if (s.includes("capture-pane") && !s.includes("INBOX=")) return pane; // the target probe
+      const out = execFileSync("bash", ["-c", "tmux() { :; }\n" + s.replaceAll("/home/dev/.podway", dir)], { encoding: "utf8" });
+      const m = s.match(/T="\$\(printf %s '([^']+)' \| base64 -d\)"/);
+      if (m) typed.push(Buffer.from(m[1]!, "base64").toString("utf8"));
+      return out;
+    });
+    return { provider, typed };
+  }
+  const msg = (id: string, from = "dual-bear-fb14") => ({ id, fromPod: from, body: "b", createdAt: "2026-11-26T08:00:00.000Z" });
+  const inboxOf = (...ids: string[]) => ids.map((id) => JSON.stringify({ id, from: "dual-bear-fb14", body: "b", at: "2026-11-26T08:00:00.000Z" })).join("\n") + "\n";
+
+  it("a batch that is all done-or-woken is delivered without a wake, even while the watch would hold it", async () => {
+    // m1 done but never woken; m2, m3 woken by the hook (and done). The watch is alive.
+    const { provider, typed } = await realPod(
+      { "msg-inbox.jsonl": inboxOf("m1", "m2", "m3"), "msg-done": "m1\nm2\nm3\n", "msg-woken": "m2\nm3\n" },
+      READY + "\nHOOK:1\nWATCH:1",
+    );
+    expect(await deliverMessages(provider, "growth", [msg("m1"), msg("m2"), msg("m3")])).toEqual(["m1", "m2", "m3"]);
+    expect(typed).toEqual([]);
+  });
+
+  it("the typed line counts only the never-seen messages, not the whole pending batch", async () => {
+    // m1 done (never woken), m2 woken, m3 genuinely new from another pod. The watch is NOT alive.
+    const { provider, typed } = await realPod(
+      { "msg-inbox.jsonl": inboxOf("m1", "m2"), "msg-done": "m1\n", "msg-woken": "m2\n" },
+      READY + "\nHOOK:1",
+    );
+    await deliverMessages(provider, "growth", [msg("m1"), msg("m2"), msg("m3", "cheerful-donkey-6bc4")]);
+    expect(typed).toEqual(["[podway] 1 new message from cheerful-donkey-6bc4: podway msg inbox"]);
+  });
+});
+
+describe("remindOpenMessages", () => {
+  // A reminder typed into a busy agent that the submit check could not confirm used to read "deferred" and
+  // retry every 10 minutes, piling reminders up in the agent's queue (podway dev, 2026-11-12).
+  const remindHandler = (submit: string) => (s: string): string => {
+    if (s.includes("msg-done")) return "2 7200"; // two open messages, the oldest 2 h old
+    if (s.includes("list-windows")) return "0\tclaude-code\n";
+    if (s.includes("SUBMIT")) return submit;
+    if (s.includes("capture-pane")) return READY;
+    return "";
+  };
+  it("reads a typed-but-unconfirmed reminder as unsure, not deferred", async () => {
+    expect(await remindOpenMessages(providerWith(remindHandler("SUBMIT:0")).provider, "p")).toBe("unsure");
+  });
+  it("reads a confirmed reminder as sent", async () => {
+    expect(await remindOpenMessages(providerWith(remindHandler("SUBMIT:1")).provider, "p")).toBe("sent");
+  });
 });

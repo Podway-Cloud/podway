@@ -5,7 +5,7 @@ import { getCurrentUser } from "@/lib/session";
 /**
  * Cross-domain gateway auth bridge (domain split — docs/plans/domain-split-podway-io.md).
  *
- * The app is on podway.io; the gateway + previews are on podway.cloud and no longer share the login
+ * The app is on podway.io; the gateway + previews are on gw.podway.site / *.podway.site and no longer share the login
  * cookie. This route runs on podway.io WITH the owner's session, and mints a short-lived HMAC token
  * (signed with BETTER_AUTH_SECRET, which the gateway also holds) that the terminal/preview client
  * appends as `?t=` when it dials the gateway. The gateway verifies + scope-checks it, then still runs

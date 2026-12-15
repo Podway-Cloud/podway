@@ -11,7 +11,9 @@ export const HANDOFF_DIR = "/home/dev/.podway/handoff";
  * `/handoff` slash command: Codex rejects an unknown slash command and never writes a note
  * (observed on test:2, 2026-09-27). requestHandoff appends the exact note file for the window. */
 const HANDOFF_REQUEST =
-  "Use your handoff skill — this pod is about to restart (update, resize, or suspend). Write your handoff note now, then stop.";
+  "Use your handoff skill — this pod is about to restart (update, resize, or suspend). Write your handoff note now, then stop. " +
+  "List every background task you still have running (servers, watchers, long jobs) and how to start it again, so you restart them after the restart; " +
+  "any server that must always run belongs in podway startup (it relaunches on every boot).";
 
 /** Same `/handoff` mechanism, different trigger: control of this pod is being handed to T3 Code, which
  * will start its OWN fresh session. The note is how that session picks up where you left off. */
@@ -26,10 +28,17 @@ export const T3_HANDOFF_REQUEST =
  * between writing its note and renaming it into place. An update is already a
  * user-acknowledged interruption with visible progress; a completed note is
  * worth more than 40 saved seconds. */
-export const HANDOFF_TIMEOUT_MS = 60_000;
-/** An agent idle this long has nothing in flight: no note to write, so no wait and no line typed into
- * the owner's chat (owner, 2026-10-13: the handoff added up to a minute to every update). */
-export const HANDOFF_IDLE_SKIP_MS = 3 * 60_000;
+export const HANDOFF_TIMEOUT_MS = 75_000;
+// No idle skip any more (owner, 2026-11-04): an agent idle at its prompt can still have background
+// work in flight — the crypto-sail-club resize killed a running "wait for 12 kline files" task after
+// skipping an "idle" agent. An idle agent answers fast, so always asking costs seconds.
+
+/** What happened, in words the progress screen shows as-is. */
+export interface HandoffResult {
+  written: string[];
+  outcome: "written" | "skipped" | "timeout";
+  reason: string;
+}
 
 const POLL_MS = 1_000;
 
@@ -42,9 +51,6 @@ export interface RequestHandoffOptions {
    * different trigger (e.g. yielding control to T3 Code) pass their own so the note's framing is
    * honest about WHY the handoff is being written. */
   request?: string;
-  /** Skip the handoff when the agent has been idle HANDOFF_IDLE_SKIP_MS (default true). The T3 yield
-   * passes false: a FRESH session takes over there, and even an idle agent's context is worth a note. */
-  skipWhenIdle?: boolean;
   /** Injectable clock for tests. */
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
@@ -88,7 +94,7 @@ async function listWindows(provider: SandboxProvider, id: string): Promise<strin
  *
  * Returns the windows that produced a note. Callers may log it; nothing branches on it.
  */
-export async function requestHandoff(opts: RequestHandoffOptions): Promise<string[]> {
+export async function requestHandoff(opts: RequestHandoffOptions): Promise<HandoffResult> {
   const { provider, podId, log } = opts;
   const request = opts.request ?? HANDOFF_REQUEST;
   const timeoutMs = opts.timeoutMs ?? HANDOFF_TIMEOUT_MS;
@@ -96,21 +102,16 @@ export async function requestHandoff(opts: RequestHandoffOptions): Promise<strin
   const sleep = opts.sleep ?? defaultSleep;
   const deadline = now() + timeoutMs;
   const written: string[] = [];
+  const skipped = (reason: string): HandoffResult => ({ written, outcome: "skipped", reason: `Handoff skipped: ${reason}` });
+  const secs = Math.round(timeoutMs / 1000);
 
   try {
-    if (typeof provider.exec !== "function") return written;
-    if (opts.skipWhenIdle !== false) {
-      const idleMs = await provider.agentIdleMs?.(podId).catch(() => null);
-      if (idleMs != null && idleMs >= HANDOFF_IDLE_SKIP_MS) {
-        log.info("handoff_skipped", { podId, reason: "agent_idle", idleMs });
-        return written;
-      }
-    }
+    if (typeof provider.exec !== "function") return skipped("this pod type has no agent window to ask");
 
     const windows = await listWindows(provider, podId);
     if (windows.length === 0) {
       log.info("handoff_skipped", { podId, reason: "no_tmux_windows" });
-      return written;
+      return skipped("no agent window was open");
     }
 
     // Snapshot each window's note mtime BEFORE asking, so "a note appeared" means a
@@ -140,7 +141,7 @@ export async function requestHandoff(opts: RequestHandoffOptions): Promise<strin
       asked.push(w);
     }
 
-    if (asked.length === 0) return written;
+    if (asked.length === 0) return skipped("the agent's window was not accepting input (a dialog or menu was open)");
 
     // Poll for a NEWER note per asked window until the shared deadline.
     while (now() < deadline && written.length < asked.length) {
@@ -158,15 +159,23 @@ export async function requestHandoff(opts: RequestHandoffOptions): Promise<strin
 
     if (written.length < asked.length) {
       log.info("handoff_timeout", { podId, asked: asked.length, written: written.length });
-    } else {
-      log.info("handoff_written", { podId, windows: written });
+      return {
+        written,
+        outcome: "timeout",
+        reason:
+          written.length > 0
+            ? `Handoff timed out after ${secs} s (${written.length} of ${asked.length} agents wrote a note)`
+            : `Handoff timed out after ${secs} s`,
+      };
     }
+    log.info("handoff_written", { podId, windows: written });
+    return { written, outcome: "written", reason: "Handoff written" };
   } catch (e) {
     // Belt and braces: the helpers above already swallow, but this function is called
     // on a path where an escaping error would fail an owner-initiated action.
     log.warn("handoff_failed", { podId, err: e });
+    return skipped("the pod did not answer");
   }
-  return written;
 }
 
 export interface ResizeNoteOptions {

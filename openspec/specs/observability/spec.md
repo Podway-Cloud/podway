@@ -117,3 +117,20 @@ reporting layer defeats it entirely.
 - **WHEN** a repair that re-runs each sweep fails once
 - **THEN** no incident SHALL be raised
 
+### Requirement: Server crashes alert ops, and scans do not
+
+A server error caught by `onRequestError` SHALL alert ops (Telegram) and wake the crash-alert pod
+(`PODWAY_CRASH_ALERT_POD`) with a pod message, at most once per error fingerprint per 30 minutes, and the
+reporter SHALL never fail the request. "Failed to find Server Action" SHALL NOT alert: it is Next.js
+rejecting a server-action ID no deploy has — a bot scan (random IDs in a burst) or a tab older than the
+deploy — not a crash of ours. (2026-10-19: a scan of ~10 random IDs in 25 s, one on /index.php, paged the
+owner as crashes.)
+
+#### Scenario: A bot scan
+- **WHEN** requests arrive with server-action IDs that no deploy has
+- **THEN** Next rejects them and no crash alert or pod message is sent
+
+#### Scenario: A real crash
+- **WHEN** a server component throws an unexpected error
+- **THEN** ops is alerted once and the crash-alert pod gets one triage message
+

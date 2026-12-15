@@ -17,9 +17,8 @@
  */
 // The pre-rename podbay.cloud is back as a redirect (owner, 2026-10-14): Fly certs for it and www on
 // podway-web, DNS → podway-web. Retired 2026-09-06 when its cert had never been issued.
+// podway.cloud + www were retired 2026-11-04 (30-day redirect window over, no traffic in 14 days).
 const APP_ALIAS_HOSTS = new Set([
-  "podway.cloud",
-  "www.podway.cloud",
   "www.podway.io",
   "podbay.cloud",
   "www.podbay.cloud",

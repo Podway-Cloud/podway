@@ -63,6 +63,12 @@ export function classifyEvent(type: PodEventType | string, meta?: Record<string,
       };
     }
     case "pod_repaired": {
+      // The owner ran doctor (Run doctor / Fix what's safe): a planned repair, a timeline line — never
+      // an "your agent stopped unexpectedly" banner (meta has no target, so it fell through to that).
+      if (meta?.by === "doctor") {
+        const fixed = Array.isArray(meta.fixed) ? meta.fixed.length : 0;
+        return { severity: "info", title: fixed > 1 ? `Doctor repaired ${fixed} things` : "Doctor repaired an issue", ...base };
+      }
       const cause = str(meta, "cause");
       // A supervised NON-agent process (dev server / `podway startup` command) was
       // restarted — the agent kept running, so word it calmly and name the process
@@ -70,6 +76,15 @@ export function classifyEvent(type: PodEventType | string, meta?: Record<string,
       const target = str(meta, "target");
       if (target.startsWith("startup:")) {
         const name = target.slice("startup:".length);
+        // Alerts option B: an agent's own background job being restarted is the agent's business —
+        // history in Activity, no owner banner (crypto sail club's t01-shadow, 2026-11-15).
+        if (name !== "dev-server") {
+          return {
+            severity: "info",
+            title: `Background job '${name}' was restarted${cause === "oom" ? " after running out of memory" : ""}`,
+            ...base,
+          };
+        }
         const what = name === "dev-server" ? "Your dev server" : `Your background process '${name}'`;
         if (cause === "oom") {
           return {
@@ -110,6 +125,15 @@ export function classifyEvent(type: PodEventType | string, meta?: Record<string,
         unplanned: true,
         restartCausing: true,
       };
+    case "pod_agent_oom_repeated":
+      // The pod-agent itself keeps dying, so nothing on the pod is watched or repaired in between.
+      return {
+        severity: "critical",
+        title: `This pod keeps running out of memory (${typeof meta?.kills === "number" ? meta.kills : 3}+ times today) — resize it`,
+        unplanned: true,
+        restartCausing: false,
+        action: RESIZE("the pod keeps running out of memory"),
+      };
     case "error":
       return {
         severity: "critical",
@@ -119,8 +143,28 @@ export function classifyEvent(type: PodEventType | string, meta?: Record<string,
       };
     case "update_failed":
       return { severity: "critical", title: "A pod update failed", unplanned: true, restartCausing: false };
+    // Automatic update that did not go through: Podway retries it, the owner need not act → never a banner.
+    case "update_deferred":
+      return { severity: "info", title: "An automatic update did not go through — Podway will try again", ...base };
+    case "update_attention":
+      return { severity: "info", title: "Podway emailed you about an update problem", ...base };
     case "resize_failed":
       return { severity: "critical", title: "A pod resize failed", unplanned: true, restartCausing: false };
+    // Custom-domain uptime (domain-uptime.ts): the owner's site failed 2 outside checks in a row. A banner until
+    // `uptime_up` supersedes it (updateFailureSuperseded); warn, not critical — Podway emails the owner itself.
+    case "uptime_down":
+      return {
+        severity: "warn",
+        title: `${str(meta, "hostname") || "Your custom domain"} is down${str(meta, "problem") ? ` — ${str(meta, "problem")}` : ""}`,
+        unplanned: true,
+        restartCausing: false,
+      };
+    case "uptime_up":
+      return {
+        severity: "info",
+        title: `${str(meta, "hostname") || "Your custom domain"} is back up${typeof meta?.minutes === "number" ? ` after ${meta.minutes} min` : ""}`,
+        ...base,
+      };
 
     // ── Planned lifecycle (info; some restart the agent and must be explained) ──
     case "updated":
@@ -169,6 +213,12 @@ export function classifyEvent(type: PodEventType | string, meta?: Record<string,
       return { severity: "info", title: `Codex remote control turned ${meta?.on ? "on" : "off"}`, ...base };
     case "claude_settings_changed":
       return { severity: "info", title: "Claude settings updated", ...base };
+    case "domain_removed":
+      return {
+        severity: "info",
+        title: `Custom domain ${str(meta, "hostname") ? `${str(meta, "hostname")} ` : ""}removed${meta?.by === "pod_deleted" ? " (pod deleted)" : ""}`,
+        ...base,
+      };
     case "admin_action":
       return { severity: "info", title: `Admin action${str(meta, "action") ? `: ${str(meta, "action")}` : ""}`, ...base };
     case "update_started":
@@ -183,6 +233,10 @@ export function classifyEvent(type: PodEventType | string, meta?: Record<string,
         title: str(meta, "key") ? `Viewed ${str(meta, "key")}` : "Viewed a secret",
         ...base,
       };
+    case "secret_pushed":
+      return { severity: "info", title: `Pushed ${str(meta, "key") || "a secret"} to ${str(meta, "toName") || str(meta, "to") || "another pod"}`, ...base };
+    case "secret_received":
+      return { severity: "info", title: `Received ${str(meta, "key") || "a secret"} from ${str(meta, "fromName") || str(meta, "from") || "another pod"}`, ...base };
     case "secrets_exported": {
       const n = str(meta, "count");
       return {
@@ -191,6 +245,11 @@ export function classifyEvent(type: PodEventType | string, meta?: Record<string,
         ...base,
       };
     }
+
+    case "app_opened":
+      return { severity: "info", title: "You opened the app for the first time", ...base };
+    case "agent_first_message":
+      return { severity: "info", title: "You sent your first message to the agent", ...base };
 
     default:
       // De-underscore + capitalize so a not-yet-dressed type reads as English
@@ -207,3 +266,18 @@ export function classifyEvent(type: PodEventType | string, meta?: Record<string,
 
 /** Severity ordering, so a "worst first" sort is one comparator. */
 export const SEVERITY_RANK: Record<Severity, number> = { critical: 3, warn: 2, info: 1 };
+
+/** The plain words for an update failure (meta of `update_failed` / `update_deferred`). The raw provider
+ * error (`meta.error`) is for logs only — "incus GET …: timed out" reached the cockpit once (2026-11-30). */
+export function updateFailureMessage(meta?: Record<string, unknown> | null): string {
+  if (meta && typeof meta.message === "string" && meta.message) return meta.message;
+  if (meta?.touched === false) return "The update did not start. Your pod still runs the old version.";
+  return "The update did not finish. If the pod misbehaves, click Update again.";
+}
+
+/** An `update_failed` with a LATER `updated` for the same pod is over: no banner for it. */
+export function updateFailureSuperseded(e: { type: string; at: string }, events: { type: string; at: string }[]): boolean {
+  const later = (type: string) => events.some((x) => x.type === type && Date.parse(x.at) > Date.parse(e.at));
+  // A failed update is over once a later update succeeded; a site that was down, once it answers again.
+  return (e.type === "update_failed" && later("updated")) || (e.type === "uptime_down" && later("uptime_up"));
+}

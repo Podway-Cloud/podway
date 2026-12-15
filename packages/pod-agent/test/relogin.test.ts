@@ -66,6 +66,39 @@ describe("/agent/relogin — honest refusal", () => {
     expect(names.split("\n")).toContain("signin-codex");
   }, 30_000);
 
+  it("a Codex that is NOT signed in yet restarts the login in its OWN window — never a second, competing login", async () => {
+    // dedistock.com, 2026-12-01: Codex's window was running `codex login` (127.0.0.1:1455) when the wizard's
+    // "With a link" started a second login in signin-codex. Each new login takes the port by cancelling the
+    // other ("Login cancelled"), the owner's link died under him, and Codex's window ended a bare shell.
+    const sessionName = uniq();
+    const creds = path.join(os.tmpdir(), `pbcodex_${Date.now()}.json`); // absent: never signed in
+    const server = new AgentServer({
+      sessionName,
+      bootCommand: "bash --norc",
+      host: "127.0.0.1",
+      port: 0,
+      tickMs: 500,
+      exitForRestart: () => {},
+      declaredAgents: ["codex"],
+      credential: { agent: "codex", path: creds },
+      agentCommandFor: (_a: string, login?: string) => `bash --norc -c 'echo CODEX-LOGIN-$((40+2))-${login}; exec sleep 600'`,
+    } as never);
+    servers.push(server);
+    const { port } = await server.listen();
+    await new Promise((r) => setTimeout(r, 1500)); // a tick assigns Codex its window
+    const res = await fetch(`http://127.0.0.1:${port}/agent/relogin`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ agent: "codex", codexLogin: "device" }),
+    });
+    expect(await res.json()).toMatchObject({ ok: true, agent: "codex" });
+    const names = execFileSync("tmux", ["list-windows", "-t", sessionName, "-F", "#{window_name}"], { encoding: "utf8" });
+    expect(names.split("\n")).not.toContain("signin-codex");
+    await new Promise((r) => setTimeout(r, 500));
+    const pane = execFileSync("tmux", ["capture-pane", "-p", "-t", `${sessionName}:0`], { encoding: "utf8" });
+    expect(pane).toContain("CODEX-LOGIN-42-device"); // the requested login, in Codex's own window
+  }, 30_000);
+
   it("sends the sign-in code to the SAME window that shows the prompt", () => {
     // The login lives in a dedicated `signin` window so an autonomous agent cannot type over the
     // owner's prompt. But /agent/input kept typing into the AGENT's window, so a pasted code went to

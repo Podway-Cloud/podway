@@ -4,7 +4,7 @@ import { redirect } from "next/navigation";
 import { createAppDb } from "@podway/db";
 import SignInForm from "@/components/signin-form";
 import { getCurrentUser, editionOss } from "@/lib/session";
-import { ownerCredentialExists, resolveOwnerEmail } from "@/lib/auth-config";
+import { ownerCredentialExists, resolveOwnerEmail, isPasskeyEnabled } from "@/lib/auth-config";
 import { resolveSignInCallback } from "@/lib/signin-callback";
 import { freeSetupNote } from "@/lib/free-setup-note";
 import styles from "./signin.module.css";
@@ -28,9 +28,9 @@ export const metadata: Metadata = {
 export default async function SignIn({
   searchParams,
 }: {
-  searchParams: Promise<{ next?: string }>;
+  searchParams: Promise<{ next?: string; error?: string }>;
 }) {
-  const { next } = await searchParams;
+  const { next, error } = await searchParams;
   const safeNext = resolveSignInCallback(next);
   // Already signed in → nothing to do here; honor the callback target (defaults
   // to /dashboard). ONLY /signin does this — the landing (/) stays viewable
@@ -69,7 +69,9 @@ export default async function SignIn({
               ownerExists={ownerExists}
               ownerEmail={ownerEmail}
               hasGoogle={hasGoogle}
+              passkey={isPasskeyEnabled()}
               setupNote={oss ? undefined : await freeSetupNote(safeNext)}
+              authError={oss ? undefined : error}
             />
           </div>
         </div>

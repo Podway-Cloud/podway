@@ -4,6 +4,8 @@
  * into one daily summary. Pure formatter so the wording is unit-tested without a DB —
  * the service feeds it classified warn items, the gateway sends the result to ops.
  */
+import { opsPodLabel, opsText } from "./ops-alert.js";
+
 export interface DigestItem {
   podId: string;
   podName: string | null;
@@ -16,7 +18,7 @@ export function formatWarnDigest(items: DigestItem[], sinceLabel = "24h"): strin
   for (const it of items) {
     let g = byPod.get(it.podId);
     if (!g) {
-      g = { name: it.podName?.trim() || it.podId, titles: new Map() };
+      g = { name: opsPodLabel({ id: it.podId, name: it.podName }), titles: new Map() };
       byPod.set(it.podId, g);
     }
     g.titles.set(it.title, (g.titles.get(it.title) ?? 0) + 1);
@@ -26,5 +28,8 @@ export function formatWarnDigest(items: DigestItem[], sinceLabel = "24h"): strin
     return `• ${g.name}: ${parts}`;
   });
   const pods = byPod.size;
-  return `📋 podway warnings — ${items.length} in the last ${sinceLabel} across ${pods} pod${pods > 1 ? "s" : ""}\n${lines.join("\n")}`;
+  return opsText(
+    `📋 podway warnings — ${items.length} in the last ${sinceLabel} across ${pods} pod${pods > 1 ? "s" : ""}\n${lines.join("\n")}`,
+    "Nothing — Podway handled these. Look at a pod that shows up here every day.",
+  );
 }

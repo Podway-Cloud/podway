@@ -74,6 +74,65 @@ describe("app watch: Podway checks app pods, restarts, emails, wakes the agent",
     expect(emails).toEqual(["Gitea needs attention", "Gitea needs attention"]);
     expect(restarts).toBe(0);
   });
+
+  it("a restart during a long outage neither restarts again nor re-sends 'down'; recovery still emails once", async () => {
+    const row: { downSince: Date | null } = { downSince: null }; // the pods row, shared across "deploys"
+    const seq = [DOWN, DOWN, DOWN, DOWN, DOWN, DOWN, UP]; // 3rd = the re-check after the restart
+    const log = { restarts: 0, emails: [] as string[] };
+    const boot = () =>
+      new AppWatchService({
+        listPods: async () => [{ id: "p1", name: null, ownerId: "u1", app: "Uptime Kuma", downSince: row.downSince }],
+        markDown: async (_id, since) => void (row.downSince = since),
+        check: async () => seq.shift() ?? UP,
+        restart: async () => void log.restarts++,
+        sendPodMessage: async () => undefined,
+        owner: async () => ({ name: null, email: "a@x.com" }),
+        sendEmail: async (_to, s) => void log.emails.push(s),
+        appUrl: "https://podway.io",
+        sleep: async () => undefined,
+        now: () => 1000,
+      });
+    const a = boot();
+    await a.sweep();
+    await a.sweep(); // acts; re-check still DOWN → incident open, persisted
+    expect(row.downSince).toEqual(new Date(1000));
+    const b = boot(); // a gateway deploy
+    expect(await b.sweep()).toEqual({ checked: 1, restarted: [] });
+    await b.sweep();
+    await b.sweep(); // still down after 2+ fails on the fresh instance: nothing new
+    expect([log.restarts, log.emails.length]).toEqual([1, 1]);
+    expect(b.isDown("p1")).toBe(true);
+    await b.sweep(); // recovered
+    expect(log.restarts).toBe(1);
+    expect(log.emails).toEqual(["Uptime Kuma is down", "Uptime Kuma is back up"]);
+    expect(row.downSince).toBeNull();
+  });
+
+  it("a restart does not repeat today's disk warning (persisted warned-at)", async () => {
+    const warn: Health = { down: null, warn: "the disk is 93% full" };
+    const row: { diskWarnedAt: Date | null } = { diskWarnedAt: null };
+    let t = 25 * 3600_000;
+    const emails: string[] = [];
+    const boot = () =>
+      new AppWatchService({
+        listPods: async () => [{ id: "p1", name: null, ownerId: "u1", app: "Gitea", diskWarnedAt: row.diskWarnedAt }],
+        claimDiskWarn: async (_id, at) =>
+          row.diskWarnedAt && at.getTime() - row.diskWarnedAt.getTime() < 24 * 3600_000 ? false : ((row.diskWarnedAt = at), true),
+        check: async () => warn,
+        restart: async () => undefined,
+        sendPodMessage: async () => undefined,
+        owner: async () => ({ name: null, email: "a@x.com" }),
+        sendEmail: async (_to, s) => void emails.push(s),
+        appUrl: "https://podway.io",
+        now: () => t,
+      });
+    await boot().sweep();
+    t += 3600_000;
+    await boot().sweep(); // a fresh gateway an hour later: no second email
+    t += 24 * 3600_000;
+    await boot().sweep(); // a day later: again
+    expect(emails).toEqual(["Gitea needs attention", "Gitea needs attention"]);
+  });
 });
 
 describe("parseAppHealth: the in-pod probe in plain words", () => {

@@ -198,7 +198,32 @@ h1{margin:0;font-size:clamp(24px,3.6vw,34px);font-weight:800;letter-spacing:-.02
   .ch-i.act .lb{display:inline}
 }
 @media (prefers-reduced-motion:reduce){ *,*::before,*::after{animation:none!important;transition:none!important} }
+
+/* ?theme=light — the film on the white landing (owner, 2026-11-10). Only the chrome AROUND the devices
+   turns light (caption, Pause, time and end cards); the desktop and phone mock-ups stay dark, as devices. */
+html.light{color-scheme:light;--l-ink:#0f1419;--l-muted:#4b5860;--l-line:#cfd7de;--l-bg:#ffffff}
+html.light .cap,html.light .tcard,html.light .end{color:var(--l-ink)}
+html.light .tcard,html.light .end{background:var(--l-bg)}
+html.light .tcard .tp,html.light .end p{color:var(--l-muted)}
+html.light .wm{color:#2a55d0}
+html.light .ctl,html.light .paused{color:var(--l-muted);border-color:var(--l-line);background:var(--l-bg)}
+html.light .ctl:hover{color:var(--l-ink);border-color:#9aa6ae}
+html.light .foot{color:var(--l-muted)}
+html.light .still-c{color:var(--ink)}
+html.light .phone{box-shadow:0 24px 60px rgba(15,20,25,.28)}
+html.light .desk{box-shadow:0 24px 60px rgba(15,20,25,.18)}
 </style>
+<script>
+/* Light chrome when asked (?theme=light), unless the landing that frames the film is on its dark theme; follows
+   the landing's toggle live (same origin). */
+(function(){
+  var want=new URLSearchParams(location.search).get("theme")==="light", root=null;
+  try{root=window.frameElement&&window.frameElement.closest("[data-landing-root]")}catch(e){}
+  function apply(){document.documentElement.classList.toggle("light",want&&!(root&&root.getAttribute("data-theme")==="dark"))}
+  apply();
+  if(root)new MutationObserver(apply).observe(root,{attributes:true,attributeFilter:["data-theme"]});
+})();
+</script>
 
 <div class="wrap">
 

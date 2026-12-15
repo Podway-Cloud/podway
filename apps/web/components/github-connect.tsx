@@ -121,7 +121,7 @@ export default function GithubConnect({ slug }: { slug: string }) {
             )
           ) : (
             <div className="text-[12.5px] text-muted-foreground">
-              Connect to choose a repo to clone into ~/work
+              Pick a GitHub project for this pod's agent to work on.
             </div>
           )}
         </div>

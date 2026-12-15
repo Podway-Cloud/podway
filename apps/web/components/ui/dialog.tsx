@@ -6,6 +6,7 @@ import { Dialog as DialogPrimitive } from "radix-ui"
 
 import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
+import { useVisualViewportVars } from "@/lib/use-visual-viewport"
 
 function Dialog({
   ...props
@@ -51,10 +52,13 @@ function DialogContent({
   className,
   children,
   showCloseButton = true,
+  style,
   ...props
 }: React.ComponentProps<typeof DialogPrimitive.Content> & {
   showCloseButton?: boolean
 }) {
+  // Content only mounts while open, so this tracks the keyboard just for the life of the dialog.
+  const vv = useVisualViewportVars(true)
   return (
     <DialogPortal data-slot="dialog-portal">
       <DialogOverlay />
@@ -65,9 +69,13 @@ function DialogContent({
           // centered with no cap, so on a phone the footer buttons fell off-screen and
           // the modal was unusable). dvh tracks the mobile browser chrome. This is the
           // universal guard for every dialog; individual dialogs can still pin a footer.
-          "fixed top-[50%] left-[50%] z-50 grid max-h-[calc(100dvh-2rem)] w-full max-w-[calc(100%-2rem)] translate-x-[-50%] translate-y-[-50%] grid-rows-[auto] gap-4 overflow-y-auto rounded-lg border bg-background p-6 shadow-lg duration-200 outline-none data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=closed]:zoom-out-95 data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=open]:zoom-in-95 sm:max-w-lg",
+          // --vv-*: iOS doesn't shrink the layout viewport for the keyboard, so a dialog centred
+          // in it sat half under the keyboard while you typed. Centre in, and cap to, the VISIBLE
+          // area instead (lib/use-visual-viewport); a bottom sheet uses --vv-bottom (repo-picker).
+          "fixed top-[calc(var(--vv-top,0px)+var(--vv-height,100dvh)/2)] left-[50%] z-50 grid text-foreground max-h-[calc(var(--vv-height,100dvh)-2rem)] w-[calc(100%-2rem)] max-w-lg translate-x-[-50%] translate-y-[-50%] grid-rows-[auto] gap-4 overflow-y-auto rounded-lg border bg-background p-6 shadow-lg duration-200 outline-none data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=closed]:zoom-out-95 data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=open]:zoom-in-95",
           className
         )}
+        style={{ ...vv, ...style }}
         {...props}
       >
         {children}

@@ -1,3 +1,4 @@
+import type { WakeSchedule, QuestionsSetting } from "@podway/shared/wake-schedule";
 import type { PodStatus } from "@podway/provider";
 import type { PodSize, AgentCli, AgentAuth, AgentAuthState } from "@podway/shared";
 
@@ -44,24 +45,73 @@ export type PodEventType =
   | "secrets_restored"
   // A running VM whose agent never answered for 10 min (a frozen guest), and its recovery.
   | "pod_unresponsive"
+  // Frozen 10 min on a healthy box → Podway force-restarted it (at most once per pod per 2 h).
+  | "pod_auto_restarted"
+  // Still frozen 10 min after that restart: owner emailed + ops alerted (at most once per pod per 24 h).
+  | "pod_still_unresponsive"
+  // An ops Telegram alert went out (ops-alert-noise): meta.key = the problem. Read back to send one per pod per problem per 24 h.
+  | "ops_alert"
+  | "pod_crashed"
   | "pod_usage_alert"
+  /** The weekly automatic app update acted: meta.result = upgraded | rolled_back | rollback_failed, meta.from, meta.to. */
+  | "app_auto_update"
+  /** The owner restarted the pod's app from the cockpit Admin tab (restartAppForOwner). meta: { by, at }. */
+  | "app_restarted"
+  /** A custom domain was removed (CustomDomainService.remove). meta: { hostname, by: userId | "pod_deleted", at }. */
+  | "domain_removed"
   | "pod_responsive_again"
+  /** Activation funnel, once per pod: the owner first opened the pod's app/preview from the dashboard. */
+  | "app_opened"
+  /** Activation funnel, once per pod: the owner's first own turn to the signed-in agent. meta: { at }. */
+  | "agent_first_message"
   | "admin_action"
+  /** The pod's agent was asked to get ready for a waiting update (meta.pin = the target image). */
+  /** An app bundle update finished (fast-ship-loop D4): meta.bundle, meta.pushedParts. */
+  | "bundle_applied"
+  /** An app bundle update did not land: meta.bundle, meta.reason (refused | rolled_back | failed | …). */
+  | "bundle_failed"
+  | "update_requested"
+  /** The agent said it was ready (its ready file is newer than the request); the update started. */
+  | "update_when_ready"
+  /** Why the night run updated this pod: idle, a question unanswered 24 h, or no status + inactive 4 h. */
+  | "night_update_reason"
   // The owner revealed a stored secret value in the cockpit. meta: { key }. Audited
   // because it is the one path that returns a plaintext secret to a browser.
   | "secret_revealed"
   | "secrets_exported"
+  // `podway secrets push`: this pod copied a secret to another of the owner's pods (meta { key, to, toName,
+  // replaced }) / received one (meta { key, from, fromName, replaced }). Never the value.
+  | "secret_pushed"
+  | "secret_received"
   | "pod_repaired"
   | "repair_gave_up"
   // An out-of-memory kill. meta: { victim, rss, victimIsAgent }. Even when the agent
   // survives (a child build/browser process was the victim), it is worth recording.
   | "oom_killed"
+  // The pod's health service (podway-agent.service) was killed for memory 3+ times in 24 h: the pod is too
+  // small for what runs on it. meta: { kills }. At most one per 24 h (doctor-gaps, 2026-11-05).
+  | "pod_agent_oom_repeated"
+  // The pod-agent could not unstick the agent itself (agent-unstick.ts): an unknown screen open 10+ min, the
+  // Remote Control menu reopening past its cap, or a turn that froze again after a restart. The owner was
+  // told (email where a sender is set up). meta: { issue, title }. At most one per pod and issue per 24 h.
+  | "agent_stuck"
+  // Custom-domain uptime (domain-uptime.ts): 2 failed outside checks in a row opened an incident (meta: hostname,
+  // path, problem, status, ms, since, emailed) / the domain answers again (meta: hostname, minutes, ms).
+  | "uptime_down"
+  | "uptime_up"
   /** Billing added this pod to the owner's Stripe subscription; meta.subscriptionItem maps invoice lines
    * back to the pod (Stripe lines carry no pod id) — the per-app revenue report needs it. */
   | "billing_item"
   | "update_started"
   | "update_stage"
   | "update_failed"
+  // An AUTOMATIC update (night run, update-when-idle/ready, bundle auto-apply) did not go through. Quiet: no
+  // banner, the pod is retried (once more the same night when it was never stopped, then on later nights).
+  // meta: { error (raw, logs only), message (plain), attempt, touched, kind? }.
+  | "update_deferred"
+  // The owner was told about an update problem Podway could not fix itself (an email where mail is set up).
+  // meta: { issue: "update-keeps-failing" | "update-left-pod-off", error }. At most one per pod+issue per 24 h.
+  | "update_attention"
   // Resize is a restart too, so it brackets like an update — the timeline reads
   // both as maintenance windows rather than inventing a suspend that never happened.
   | "resize_started"
@@ -109,6 +159,8 @@ export interface PodRecord {
   /** Auth mode (api-key-pod-mode.md): "subscription" (default) or "api-key". null =
    * fall back to the environment's default. */
   agentAuth: AgentAuth | null;
+  /** Agents chat: the agent a post to `@pod-name` wakes (null = claude-code, else the first agent). */
+  chatLead?: string | null;
   /** Onboarding milestones (durable) — when the agent first reported logged-in,
    * and the captured remote-control session deep link. Both null until reached;
    * they drive the launch wizard's step and survive refresh/close/sleep. */
@@ -152,8 +204,20 @@ export interface PodRecord {
   relentlessWake: boolean;
   /** "Always choose recommended" — see packages/pod-agent/src/autopilot.ts. */
   relentlessAutopick: boolean;
+  /** Wake schedule + unanswered-question setting; null/absent = never saved = the old behaviour. */
+  relentlessSettings?: { schedule?: WakeSchedule; questions?: QuestionsSetting } | null;
   /** App watch (control-plane/src/app-watch.ts): Podway health-checks this app pod. */
   appWatch?: boolean;
+  /** Automatic app updates (control-plane/src/app-auto-update.ts): weekly SAFE app version, auto-rollback. */
+  appAutoUpdate?: boolean;
+  /** ISO time the weekly app update check last ran (null = never). */
+  appUpdateCheckedAt?: string | null;
+  /** "Made with Podway" badge on the public site: null = default by plan (free pod → on, paid → off;
+   * control-plane/src/badge.ts badgeOn), true/false = the owner's explicit choice. */
+  badge?: boolean | null;
+  /** App bundle the pod runs (fast-ship-loop D4): the content ID pod-agent reports on /healthz. Null =
+   * the bundle its image carries (an image from before bundles, or not reported yet). */
+  bundleId?: string | null;
   /** ISO time this pod was auto-suspended by the non-payment safety net (null otherwise). Set so the
    * dunning sweep resumes exactly the pods it suspended and never touches a manual/owner suspend. */
   nonpaymentSuspendedAt: string | null;
@@ -168,11 +232,16 @@ export interface PodRecord {
    * update starts (updatingSince takes over) or when the batch abandons it.
    */
   updateQueuedSince: string | null;
+  /** ISO time the owner's bulk update skipped this pod as busy; it updates as soon as it is idle (cloud). */
+  updateWhenIdleSince?: string | null;
   /** Which maintenance is in flight: an update or a resize. Both restart the pod and
    * share updatingSince/updateStage, so this is what lets a surface say the right
    * word instead of calling every restart an "update". */
-  maintenanceKind: "update" | "resize" | null;
+  maintenanceKind: "update" | "resize" | "move" | null;
   updateStage: string | null;
+  /** The open (or last) update/resize/quick-update operation: an ordered, forward-only step log that the
+   * progress screen renders (honest-pod-progress). Optional so older rows/fixtures need no change. */
+  operation?: import("@podway/shared/pod-operation").PodOperation | null;
   /** T3 Code control (t3-code-first-class). `t3Control` = an external harness (T3 Code)
    * owns the pod's agents right now — drives the "in control" banner + hides conflicting
    * Podway controls, durable/refresh-safe. `t3Since` (ISO) is set while the enable/disable
@@ -238,12 +307,27 @@ export interface FleetHealthRow {
   issues: { id: string; severity: string; title: string; detail: string; fixable: boolean; agent?: string }[];
 }
 
+/** Live per-pod numbers from the SAME fleet health sweep (backoffice pods list): CPU/disk from the pod's
+ * sampler, and which agents are signed in right now. `usage` null = the pod-agent does not report it yet
+ * (older bundle) or has not sampled. An agent is absent (null) when the pod does not run it. */
+export interface FleetPodSignal {
+  usage: import("@podway/shared").PodUsageNow | null;
+  claude: boolean | null;
+  codex: boolean | null;
+}
+
 /**
  * What the DASHBOARD CARD needs to say about one running pod, live: what the agent
  * is doing, whether anything serves the preview port, and whether the pod is in
  * live-critical trouble right now. Derived from ONE /healthz read per pod, cached
  * briefly (the dashboard re-renders on a timer; each render must not re-sweep).
  */
+export interface UpdateHold {
+  reason: string;
+  since: string;
+  until: string;
+}
+
 export interface PodLiveSignals {
   id: string;
   /** The pod's LIFECYCLE status (running/suspended/updating…) at poll time — so the
@@ -259,6 +343,9 @@ export interface PodLiveSignals {
   codexStatus: string | null;
   /** The CLI's "what am I blocked on" detail (e.g. "dialog open"), when reported. */
   agentWaitingFor: string | null;
+  /** Background tasks of an IDLE Claude (status refined from "shell"). Optional — 0/absent = none or an
+   * older pod-agent. The card shows "⟳ N background task(s)" under an Idle chip. */
+  agentBackgroundTasks?: number;
   /** Memory-pressure (kernel PSI "some" avg10, %): a sustained high value means the pod's working
    * set exceeds RAM and it's thrashing into swap (slow-but-alive). Drives the card's "under memory
    * pressure — size up" badge. Optional — 0/absent from pre-pressure agents. */
@@ -272,8 +359,11 @@ export interface PodLiveSignals {
    * duration, unlike `lastActiveAt` which only tracks client-proxied terminal traffic. Drives the
    * idle-update dwell + the bulk-update modal's idle label. Null on an image that doesn't report it. */
   agentIdleMs: number | null;
+  /** Active update holds the pod reports (`podway hold`, running scheduled jobs): automatic updates
+   * skip a held pod; a manual Update warns. Absent on older images (= none). */
+  updateHolds?: UpdateHold[];
   /** Per-agent activity for multi-agent pods: id + that agent's authed state. */
-  agents: { id: string; authed: boolean; loginExpired?: boolean; needsReauth?: boolean; expiresAt?: number | null; authState?: AgentAuthState }[];
+  agents: { id: string; authed: boolean; loginExpired?: boolean; needsReauth?: boolean; expiresAt?: number | null; authState?: AgentAuthState; plan?: string | null; rcState?: string; rcCapable?: boolean }[];
   /** true/false = the pod reported whether :3000 is serving; null = unknown
    * (image predates the field, or unreachable) — the card must NOT claim "no app". */
   appListening: boolean | null;

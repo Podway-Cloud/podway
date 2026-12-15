@@ -34,19 +34,28 @@ describe("classifying pod events into incidents", () => {
     expect(crash.action).toBeUndefined();
   });
 
-  it("a supervised startup-process repair is calm (agent kept running) and names the owner's slug", () => {
-    const oom = classifyEvent("pod_repaired", { target: "startup:preview-3000", cause: "oom" });
-    expect(oom.severity).toBe("warn");
-    expect(oom.restartCausing).toBe(false); // the AGENT did not restart
-    expect(oom.title).toContain("'preview-3000'");
-    expect(oom.title).toMatch(/ran out of memory.*restarted automatically/i);
-    expect(oom.action?.kind).toBe("resize");
+  it("an agent's own background job being restarted is a quiet timeline line, never a banner (option B)", () => {
+    // crypto sail club, 2026-11-15: "'t01-shadow' was restarted" showed as a yellow banner above the pod.
+    for (const meta of [{ target: "startup:t01-shadow" }, { target: "startup:preview-3000", cause: "oom" }]) {
+      const inc = classifyEvent("pod_repaired", meta);
+      expect(inc.severity).toBe("info");
+      expect(inc.unplanned).toBe(false);
+      expect(inc.restartCausing).toBe(false);
+      expect(inc.title).toContain(`'${meta.target.slice(8)}'`);
+    }
+  });
 
-    const crash = classifyEvent("pod_repaired", { target: "startup:worker" });
-    expect(crash.severity).toBe("warn");
-    expect(crash.restartCausing).toBe(false);
-    expect(crash.title).toMatch(/stopped and was restarted automatically/i);
-    expect(crash.action).toBeUndefined();
+  it("the dev server (the owner's app) still warns when it was restarted", () => {
+    const inc = classifyEvent("pod_repaired", { target: "startup:dev-server" });
+    expect(inc.severity).toBe("warn");
+    expect(inc.unplanned).toBe(true);
+  });
+
+  it("a repair the owner ran through doctor is planned info, not 'your agent stopped unexpectedly'", () => {
+    const inc = classifyEvent("pod_repaired", { by: "doctor", mode: "safe", fixed: ["startup-t01-shadow-recovered"] });
+    expect(inc.severity).toBe("info");
+    expect(inc.unplanned).toBe(false);
+    expect(inc.title).not.toMatch(/agent stopped/i);
   });
 
   it("the dev server gets its own wording, not a raw slug", () => {
@@ -106,5 +115,14 @@ describe("classifying pod events into incidents", () => {
   it("severity ranks worst-first", () => {
     expect(SEVERITY_RANK.critical).toBeGreaterThan(SEVERITY_RANK.warn);
     expect(SEVERITY_RANK.warn).toBeGreaterThan(SEVERITY_RANK.info);
+  });
+});
+
+describe("pod_agent_oom_repeated", () => {
+  it("is a critical, unplanned incident with a resize action", () => {
+    const inc = classifyEvent("pod_agent_oom_repeated", { kills: 4 });
+    expect(inc.severity).toBe("critical");
+    expect(inc.title).toContain("4+ times");
+    expect(inc.action?.kind).toBe("resize");
   });
 });

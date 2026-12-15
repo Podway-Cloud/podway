@@ -1,0 +1,18 @@
+# DocuSeal per-app config for the shared app-admin engine (environments/_shared/app-admin).
+# ONE app container (Rails + its own Redis and Sidekiq inside, as upstream ships it) + Postgres.
+APP_PROJECT=docuseal
+APP_SERVICE=docuseal
+APP_IMAGE_VAR=DOCUSEAL_IMAGE
+# Rails' own health route (/up answers 200 once the app has booted).
+APP_HEALTH_URL=http://localhost:3000/up
+APP_HEALTH_RETRIES=60
+# Accounts, templates, submissions and audit trails live in Postgres; uploaded and signed PDFs in the
+# `data` volume (/data/docuseal).
+DB_TYPE=postgres
+DB_SERVICE=db
+DB_USER=docuseal
+DB_NAME=docuseal
+APP_DATA_VOLUMES="data"
+# SECRET_KEY_BASE derives the key that encrypts the stored signing certificate and settings: a changed key
+# makes them unreadable.
+KEYGUARD_VAR=SECRET_KEY_BASE

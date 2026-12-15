@@ -50,7 +50,7 @@ describe("dashboard presentation contract", () => {
   });
 
   it("names the pod action and empty state directly", () => {
-    const page = source("app/dashboard/page.tsx");
+    const page = source("app/dashboard/(pods-list)/page.tsx");
     expect(page).toContain("<Plus");
     expect(page).toContain(">New pod</Link>");
     expect(page).toContain("No pods yet");
@@ -77,22 +77,14 @@ describe("dashboard presentation contract", () => {
     expect(card).toContain("{e.title}");
   });
 
-  it("states slot usage and the support action explicitly", () => {
-    const meter = source("components/slot-meter.tsx");
-    expect(meter).toContain("{used} of {cap}");
-    expect(meter).toContain("slots used");
-    expect(meter).toContain("Request more slots");
-    expect(meter).not.toContain("Need more?");
-  });
-
   it("keeps the BYO repository step compact and free of repeated guidance", () => {
     const launch = source("components/launch-configure.tsx");
     const repository = source("components/github-repo-field.tsx");
     const picker = source("components/repo-picker.tsx");
 
-    expect(launch).toContain("{STEP_LABELS[step]}");
-    expect(launch).toContain("{idx + 1} / {steps.length}");
-    expect(launch).not.toContain("Step {idx + 1} of {steps.length} — {STEP_LABELS[step]}");
+    // create-wizard-v1: one Name it screen — no step label or "N / M" counter.
+    expect(launch).not.toContain("STEP_LABELS");
+    expect(launch).not.toContain("steps.length");
     expect(launch).not.toContain("<Label>Repository</Label>");
     expect(launch).not.toContain("The repo to work on");
 
@@ -105,10 +97,15 @@ describe("dashboard presentation contract", () => {
     expect(repository).not.toContain('className="flex flex-col gap-2 rounded-lg border p-3.5"');
     expect(repository).toContain('id="github-repository-label"');
     expect(repository).toContain('htmlFor="github-repository-picker"');
-    expect(repository).toContain('<span className="sr-only"> required</span>');
-    expect(repository).toContain('<span aria-hidden className="text-destructive">*</span>');
+    // Optional since 2026-10-24 (a required repo locked Create for outreach visitors).
+    expect(repository).toContain("(optional)");
+    expect(repository).not.toContain('<span className="sr-only"> required</span>');
+    expect(repository).not.toContain('<span aria-hidden className="text-destructive">*</span>');
     expect(picker).toContain("id={triggerId}");
     expect(picker).toContain("aria-labelledby={labelledBy}");
-    expect(picker).toContain("aria-describedby={valueId}");
+    // One field + sheet (2026-10-29): the trigger's name includes the chosen value; single-select radios.
+    expect(picker).toContain("valueId");
+    expect(picker).toContain('role="radiogroup"');
+    expect(repository).toContain("clearable");
   });
 });

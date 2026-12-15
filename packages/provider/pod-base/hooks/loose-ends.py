@@ -67,6 +67,14 @@ def main() -> int:
         except json.JSONDecodeError:
             open_prs = []
         with_pr = {p["headRefName"] for p in open_prs}
+        # A branch whose PR already MERGED is done, whatever `git cherry` says: a squash of a branch
+        # that itself merged main in (a conflict fix) has no patch-id match, and was reported as
+        # stranded right after it shipped (2026-10-26, #527).
+        merged = sh("gh", "pr", "list", "--state", "merged", "--limit", "200", "--json", "headRefName", cwd=repo)
+        try:
+            with_pr |= {p["headRefName"] for p in json.loads(merged or "[]")}
+        except json.JSONDecodeError:
+            pass
 
         # A branch pushed to origin with no PR is the exact 2026-09-06 failure.
         remote = sh("git", "for-each-ref", "--format=%(refname:short)", "refs/remotes/origin", cwd=repo)

@@ -125,7 +125,7 @@ An owner-denied request SHALL do no browser or socket work, SHALL return an acti
 
 The relay SHALL keep a bounded local event history with a 30-day default and selectable 7-, 30-, and 90-day retention. The dashboard SHALL disclose the on-disk location and current size and SHALL let the owner export the retained sanitized events or clear history independently of pairing, signed-in sites, and deny rules.
 
-Old audit rows and protocol frames without newer fields SHALL remain readable with unavailable values labeled unknown. The event query path SHALL NOT rescan an unbounded complete log on every dashboard refresh.
+Old audit rows and protocol frames without newer fields SHALL remain readable with unavailable values labeled unknown. The event query path SHALL NOT rescan an unbounded complete log on every dashboard refresh. The relay daemon SHALL hold only a bounded window of the newest events in memory (at most what a dashboard or status query reads, 10,000) and SHALL load only that window at startup, so memory stays flat however long it runs and however much history is retained on disk. Export SHALL still include the full retained history, streamed from disk one day partition at a time (never parsed into memory whole). `relay status` SHALL count its window (up to 7 days) by streaming the partitions from disk, so its numbers are exact past the in-memory window. When the in-memory window is full and the selected dashboard range reaches past its oldest event, the dashboard SHALL say that the counts for that range are partial and that Export has the full history, rather than show partial numbers as complete.
 
 #### Scenario: Retention expires
 
@@ -138,6 +138,12 @@ Old audit rows and protocol frames without newer fields SHALL remain readable wi
 - **GIVEN** the owner confirms Clear history
 - **WHEN** the action completes
 - **THEN** retained and indexed events SHALL be removed while the relay remains paired and its access settings remain unchanged
+
+#### Scenario: A busy relay's dashboard range exceeds the in-memory window
+
+- **GIVEN** more events in the selected range than the daemon holds in memory
+- **WHEN** the owner views the dashboard
+- **THEN** it SHALL show from when the shown events start and that the range's counts are partial
 
 #### Scenario: Owner exports history
 

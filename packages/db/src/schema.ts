@@ -55,6 +55,18 @@ export const user = pgTable("user", {
   nightUpdateTz: text("night_update_tz"),
   /** Night auto-update is ON unless the owner switched it off (default on, owner 2026-10-15). */
   nightUpdateOff: boolean("night_update_off").notNull().default(false),
+  /** The owner's local date (YYYY-MM-DD) the night update last ran — durable "once a night" (survives a deploy). */
+  nightUpdateRanOn: text("night_update_ran_on"),
+  /** First-touch utm_* tags ("utm_source=x&utm_campaign=y"), set once at sign-in from the pw_utm cookie. */
+  firstTouchUtm: text("first_touch_utm"),
+  /** First-touch referring page (origin + path, no query; null = direct or same-site), set once at sign-in from pw_ft. */
+  firstTouchReferrer: text("first_touch_referrer"),
+  /** First-touch landing path (path only), set once at sign-in from pw_ft; non-null = pw_ft already applied. */
+  firstTouchPath: text("first_touch_path"),
+  /** Activation funnel: the first dashboard/cockpit visit 20 h or more after sign-up (set once). */
+  day2VisitAt: timestamp("day2_visit_at"),
+  /** When the one "your pod is waiting" reminder email was claimed (set before sending → at most once). */
+  stallReminderAt: timestamp("stall_reminder_at"),
   createdAt: timestamp("created_at").notNull().defaultNow(),
   updatedAt: timestamp("updated_at").notNull().defaultNow(),
 });
@@ -99,6 +111,29 @@ export const verification = pgTable("verification", {
   updatedAt: timestamp("updated_at").notNull().defaultNow(),
 });
 
+/** Passkeys for signing in to Podway (better-auth passkey plugin, passkey-signin 2026-11-04). The plugin's
+ * own fields, plus `lastUsedAt`, which our sign-in callback sets (the plugin has none). Additive table. */
+export const passkey = pgTable(
+  "passkey",
+  {
+    id: text("id").primaryKey(),
+    name: text("name"),
+    publicKey: text("public_key").notNull(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    credentialID: text("credential_id").notNull(),
+    counter: integer("counter").notNull(),
+    deviceType: text("device_type").notNull(),
+    backedUp: boolean("backed_up").notNull(),
+    transports: text("transports"),
+    createdAt: timestamp("created_at").defaultNow(),
+    aaguid: text("aaguid"),
+    lastUsedAt: timestamp("last_used_at"),
+  },
+  (t) => [index("passkey_user_id_idx").on(t.userId), index("passkey_credential_id_idx").on(t.credentialID)],
+);
+
 /**
  * Append-only pod lifecycle log — the source for uptime / sleep / cycles /
  * billable awake-seconds and the backoffice fleet view (docs/plans/observability-plan.md).
@@ -141,6 +176,8 @@ export const pods = pgTable(
     name: text("name"),
     status: text("status").notNull(),
     region: text("region").notNull(),
+    /** Agents chat v2: the agent a post to `@pod-name` wakes (null = claude-code, else the first agent). */
+    chatLead: text("chat_lead"),
     keepAwake: boolean("keep_awake").notNull().default(false),
     lifecycle: text("lifecycle").notNull().default("auto"),
     // Auto-update opt-out (fleet-updates): "inherit" = follow the account default / included in the
@@ -235,8 +272,27 @@ export const pods = pgTable(
     relentlessHold: boolean("relentless_hold").notNull().default(false),
     relentlessWake: boolean("relentless_wake").notNull().default(false),
     relentlessAutopick: boolean("relentless_autopick").notNull().default(false),
+    /** Wake schedule + unanswered-question handling ({ schedule, questions }, @podway/shared/wake-schedule).
+     * NULL = never saved = the old fixed back-off, questions following relentless_wake/_autopick. */
+    relentlessSettings: jsonb("relentless_settings").$type<{ schedule?: unknown; questions?: unknown }>(),
     /** App watch: Podway health-checks this app pod (control-plane/src/app-watch.ts). */
     appWatch: boolean("app_watch").notNull().default(true),
+    /** Automatic app updates: once a week, at night, the gateway applies a SAFE app version itself
+     * (control-plane/src/app-auto-update.ts). On by default; the owner switches it off in Settings. */
+    appAutoUpdate: boolean("app_auto_update").notNull().default(true),
+    /** When the weekly app update check last ran (null = never). Persisted so a gateway restart never
+     * runs it twice in a week. */
+    appUpdateCheckedAt: timestamp("app_update_checked_at"),
+    /** App watch: an open incident (the restart did not fix it) since — durable, so a gateway deploy never
+     * restarts the app again or re-sends "down" (app-watch.ts). Null = no open incident. */
+    appDownSince: timestamp("app_down_since"),
+    /** App watch: the last full-disk warning — at most one a day, across deploys. */
+    appDiskWarnedAt: timestamp("app_disk_warned_at"),
+    /** "Made with Podway" badge: null = default by plan (free → on, paid → off), else the owner's choice. */
+    badge: boolean("badge"),
+    /** App bundle the pod runs (fast-ship-loop D4): the content ID its pod-agent reports on /healthz.
+     * Null = the bundle its image carries (an image from before bundles, or not reported yet). */
+    bundleId: text("bundle_id"),
 
     /**
      * Set while a pod is QUEUED for a batch image update but has not started yet.
@@ -252,6 +308,10 @@ export const pods = pgTable(
      * rewriting every row per step is churn for a number that is one count() away.
      */
     updateQueuedSince: timestamp("update_queued_since"),
+    /** The owner's bulk "Update idle pods" skipped this pod because it was busy: update it as soon as it is
+     * idle (the gateway's update-when-idle sweep, same rules + handoff). Cleared when its update starts, when
+     * it is no longer behind, or after a day. Cloud only; null = nothing pending. */
+    updateWhenIdleSince: timestamp("update_when_idle_since"),
     /**
      * WHICH maintenance is in flight — an update or a resize. Both stop and restart
      * the pod and both use the two columns above, so without this the surfaces
@@ -261,7 +321,11 @@ export const pods = pgTable(
      * This replaces encoding the kind as a `resize:` prefix on updateStage, which
      * worked but made a string a contract between the control plane and the cockpit.
      */
-    maintenanceKind: text("maintenance_kind").$type<"update" | "resize">(),
+    maintenanceKind: text("maintenance_kind").$type<"update" | "resize" | "move">(),
+    /** The open (or last) update/resize/quick-update operation as an ordered, forward-only step log
+     * (honest-pod-progress, 2026-11-04). One slot per pod = one open operation per pod. Nullable and
+     * additive; `updatingSince`/`updateStage`/`maintenanceKind` stay in sync for older surfaces. */
+    operation: jsonb("operation").$type<Record<string, unknown>>(),
     // T3 Code control (t3-code-first-class). `t3Control` is the steady-state flag —
     // true while an external harness (T3 Code) owns the pod's agents; it drives the
     // "in control" banner + hides the conflicting Podway controls, and is the render
@@ -359,6 +423,19 @@ export const githubConnections = pgTable("github_connections", {
   expiresAt: timestamp("expires_at"),
 });
 
+/** The owner's Cloudflare OAuth tokens (cloudflare-stay-connected), ENCRYPTED like github_connections. One
+ * per owner; reused to add, update and remove their custom-domain records. `refreshEnc` is null when
+ * Cloudflare issued no refresh token: the connection then lasts until `accessExpiresAt`. */
+export const cloudflareConnections = pgTable("cloudflare_connections", {
+  userId: text("user_id")
+    .primaryKey()
+    .references(() => user.id, { onDelete: "cascade" }),
+  accessEnc: text("access_enc").notNull(),
+  refreshEnc: text("refresh_enc"),
+  accessExpiresAt: timestamp("access_expires_at"),
+  connectedAt: timestamp("connected_at").notNull().defaultNow(),
+});
+
 /**
  * Pod-base image manifest — one row per published image, so an image update is
  * legible (what each digest brings) and prunable (which are safe to delete).
@@ -385,11 +462,39 @@ export const podBaseImages = pgTable("pod_base_images", {
   builtAt: timestamp("built_at"),
   builtBy: text("built_by"),
   recordedAt: timestamp("recorded_at").notNull().defaultNow(),
+  /** The app bundle this image carries (fast-ship-loop D4), so a fresh image never looks older than the
+   * current bundle. Null for images built before bundles. */
+  bundleId: text("bundle_id"),
+});
+
+/**
+ * App bundles (fast-ship-loop D3/D4): the pod's often-changing app files, delivered to a running pod
+ * without a new image. `id` is the content ID (a hash of the release's files, the pod's VERSION).
+ * Exactly one row is `current`. The archives themselves live on the build box.
+ */
+export const appBundles = pgTable("app_bundles", {
+  id: text("id").primaryKey(),
+  version: text("version"), // owner-facing label, e.g. 0.8.77.2
+  coreSha256: text("core_sha256").notNull(),
+  /** CLI parts: [{ name, sha256, bytes }]. */
+  parts: jsonb("parts").$type<{ name: string; sha256: string; bytes: number }[]>().notNull().default([]),
+  /** Agent CLI versions inside, e.g. { claudeCode: "2.1.316", codex: "0.166.0" }; null = none bundled. */
+  cli: jsonb("cli").$type<{ claudeCode: string; codex: string } | null>(),
+  fromSha: text("from_sha"),
+  toSha: text("to_sha"),
+  summary: text("summary"),
+  notes: text("notes"),
+  /** Oldest image version whose OS layer this bundle works with; null = any image with bundle support. */
+  requiresImageMin: text("requires_image_min"),
+  sizeBytes: bigint("size_bytes", { mode: "number" }),
+  status: text("status").notNull().default("superseded"), // current | superseded
+  builtAt: timestamp("built_at"),
+  recordedAt: timestamp("recorded_at").notNull().defaultNow(),
 });
 
 /** Runtime state for a code-defined landing experiment. Definitions and
  * allocation stay immutable in code; admins can only stop or pin a variant. */
-export type LandingExperimentVariant = "outcomes" | "agent-computer" | "agent-home" | "selfhost";
+export type LandingExperimentVariant = "outcomes" | "agent-computer" | "agent-home" | "selfhost" | "business";
 export type LandingExperimentRuntimeStatus = "active" | "stopped";
 export type LandingExperimentEventType =
   | "landing_exposure"
@@ -425,7 +530,7 @@ export const landingExperimentRuns = pgTable(
     check("landing_runs_status_check", sql`${t.status} in ('active', 'stopped')`),
     check(
       "landing_runs_pin_check",
-      sql`${t.pinnedVariant} is null or ${t.pinnedVariant} in ('outcomes', 'agent-computer', 'agent-home', 'selfhost')`,
+      sql`${t.pinnedVariant} is null or ${t.pinnedVariant} in ('outcomes', 'agent-computer', 'agent-home', 'selfhost', 'business')`,
     ),
   ],
 );
@@ -451,7 +556,7 @@ export const landingExperimentAssignments = pgTable(
     primaryKey({ columns: [t.experimentId, t.visitorId] }),
     check(
       "landing_assignments_variant_check",
-      sql`${t.variant} in ('outcomes', 'agent-computer', 'agent-home', 'selfhost')`,
+      sql`${t.variant} in ('outcomes', 'agent-computer', 'agent-home', 'selfhost', 'business')`,
     ),
     index("landing_assignments_user_idx").on(t.userId),
     index("landing_assignments_variant_idx").on(t.experimentId, t.variant),
@@ -474,13 +579,42 @@ export const landingExperimentEvents = pgTable(
   },
   (t) => [
     uniqueIndex("landing_events_funnel_once_idx").on(t.experimentId, t.visitorId, t.type),
-    check("landing_events_variant_check", sql`${t.variant} in ('outcomes', 'agent-computer', 'agent-home', 'selfhost')`),
+    check("landing_events_variant_check", sql`${t.variant} in ('outcomes', 'agent-computer', 'agent-home', 'selfhost', 'business')`),
     check(
       "landing_events_type_check",
       sql`${t.type} in ('landing_exposure', 'landing_primary_cta', 'landing_example_select', 'landing_starter_select', 'landing_playbook_select', 'signin_completed', 'pod_created', 'agent_connected', 'first_project_opened')`,
     ),
     index("landing_events_experiment_at_idx").on(t.experimentId, t.at),
     index("landing_events_user_idx").on(t.userId),
+  ],
+);
+
+/** The /business hero's employment agreements (landing-agreement spec, 2026-10-27): what a visitor
+ * asked for, what we answered (a preset or an AI draft), and — once they sign — who they became.
+ * Joined to landing events by visitor_id to see which agreements lead to sign-ups. Kept 90 days. */
+export const landingAgreements = pgTable(
+  "landing_agreements",
+  {
+    id: text("id").primaryKey(),
+    visitorId: text("visitor_id").notNull(),
+    ref: text("ref"),
+    /** "preset" = an approved pill agreement, unchanged; "ai" = written from the visitor's own words. */
+    source: text("source").$type<"preset" | "ai">().notNull(),
+    prompt: text("prompt").notNull(),
+    agreement: jsonb("agreement").$type<Record<string, unknown>>(),
+    model: text("model"),
+    fallback: boolean("fallback").notNull().default(false),
+    ms: integer("ms"),
+    costUsd: doublePrecision("cost_usd"),
+    error: text("error"),
+    userId: text("user_id").references(() => user.id, { onDelete: "set null" }),
+    podId: text("pod_id"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (t) => [
+    check("landing_agreements_source_check", sql`${t.source} in ('preset', 'ai')`),
+    index("landing_agreements_visitor_idx").on(t.visitorId, t.createdAt),
+    index("landing_agreements_created_idx").on(t.createdAt),
   ],
 );
 
@@ -514,7 +648,7 @@ export const landingExperimentAudit = pgTable(
     ),
     check(
       "landing_audit_pin_check",
-      sql`(${t.previousPinnedVariant} is null or ${t.previousPinnedVariant} in ('outcomes', 'agent-computer', 'agent-home', 'selfhost')) and (${t.nextPinnedVariant} is null or ${t.nextPinnedVariant} in ('outcomes', 'agent-computer', 'agent-home', 'selfhost'))`,
+      sql`(${t.previousPinnedVariant} is null or ${t.previousPinnedVariant} in ('outcomes', 'agent-computer', 'agent-home', 'selfhost', 'business')) and (${t.nextPinnedVariant} is null or ${t.nextPinnedVariant} in ('outcomes', 'agent-computer', 'agent-home', 'selfhost', 'business'))`,
     ),
   ],
 );
@@ -524,11 +658,14 @@ export const schema = {
   session,
   account,
   verification,
+  passkey,
   pods,
   podEvents,
   podSecrets,
   githubConnections,
+  cloudflareConnections,
   podBaseImages,
+  appBundles,
   landingExperimentRuns,
   landingExperimentAssignments,
   landingExperimentEvents,
@@ -617,6 +754,202 @@ export const agentMessages = pgTable(
 );
 
 /**
+ * Agents chat (openspec agents-chat, 2026-11-04): channels shared by one owner's agents across pods.
+ * Everything is scoped by `owner_id`. A member key is "<podSlug>/<agent>" (agent = claude-code | codex) or
+ * "owner". `#fleet` has no member rows: every agent on the owner's pods belongs to it implicitly.
+ */
+export const chatChannels = pgTable(
+  "chat_channels",
+  {
+    id: text("id").primaryKey(),
+    ownerId: text("owner_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    /** fleet | topic (v1 "task" → topic; v1 "pod" channels are archived) */
+    kind: text("kind").notNull(),
+    /** Unique per owner, without the "#": "fleet", "pod-<slug>", a task slug. */
+    name: text("name").notNull(),
+    goal: text("goal"),
+    doneWhen: text("done_when"),
+    /** The owner's task, quoted by the agent that opened the channel. */
+    ownerTask: text("owner_task"),
+    /** open | paused | archived */
+    status: text("status").notNull().default("open"),
+    pauseReason: text("pause_reason"),
+    budget: integer("budget").notNull().default(20),
+    turnsUsed: integer("turns_used").notNull().default(0),
+    /** "owner", "system" or a member key. */
+    createdBy: text("created_by").notNull(),
+    /** The pod of a pod channel. */
+    podId: text("pod_id"),
+    summary: text("summary"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    lastPostAt: timestamp("last_post_at").notNull().defaultNow(),
+    archivedAt: timestamp("archived_at"),
+    /** v2: the channel lead (a member key); null = the creator agent, else the first member's pod lead. */
+    lead: text("lead"),
+    /** v2: the charter (goal type, scopes, coordinator, gates, runbook, clock); active once approved. */
+    charter: jsonb("charter").$type<Record<string, unknown>>(),
+    charterApprovedAt: timestamp("charter_approved_at"),
+    summaryAt: timestamp("summary_at"),
+    summaryBy: text("summary_by"),
+    postsSinceSummary: integer("posts_since_summary").notNull().default(0),
+    /** The owner-local day ("2026-11-04") the turn budget counts for; a new day resets turns_used. */
+    budgetDay: text("budget_day"),
+    /** The last recurring-clock minute that started a run ("2026-11-04T09:00"). */
+    clockTick: text("clock_tick"),
+    weeklyAt: timestamp("weekly_at"),
+    /** Shared room (2026-11-06): the state-of-the-goal note — where, working (per agent), results, dead ends. */
+    note: jsonb("note").$type<Record<string, unknown>>(),
+    /** The owner-local day the daily note was last posted ("2026-11-06"). */
+    dailyDay: text("daily_day"),
+  },
+  (t) => [uniqueIndex("chat_channels_owner_name_idx").on(t.ownerId, t.name)],
+);
+
+export const chatMembers = pgTable(
+  "chat_members",
+  {
+    channelId: text("channel_id")
+      .notNull()
+      .references(() => chatChannels.id, { onDelete: "cascade" }),
+    member: text("member").notNull(),
+    reason: text("reason"),
+    muted: boolean("muted").notNull().default(false),
+    joinedAt: timestamp("joined_at").notNull().defaultNow(),
+    /** digest | mentions */
+    delivery: text("delivery").notNull().default("digest"),
+  },
+  (t) => [primaryKey({ columns: [t.channelId, t.member] })],
+);
+
+export const chatMessages = pgTable(
+  "chat_messages",
+  {
+    ownerId: text("owner_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    /** Client nonce from the pod's chat outbox (idempotent re-drain), or a server id. */
+    id: text("id").notNull(),
+    channelId: text("channel_id")
+      .notNull()
+      .references(() => chatChannels.id, { onDelete: "cascade" }),
+    /** "owner", "system" or a member key — attributed by the server, never taken from the pod's claim of pod. */
+    fromMember: text("from_member").notNull(),
+    /** message | status | ask | result | decision | owner-ask | system */
+    type: text("type").notNull().default("message"),
+    text: text("text").notNull(),
+    mentions: jsonb("mentions").$type<string[]>().notNull().default([]),
+    replyTo: text("reply_to"),
+    /** owner-ask: { done?: boolean }, decision: { pinned?: boolean } */
+    meta: jsonb("meta").$type<Record<string, unknown>>().notNull().default({}),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.ownerId, t.id] }),
+    index("chat_messages_channel_idx").on(t.channelId, t.createdAt),
+    index("chat_messages_from_idx").on(t.ownerId, t.fromMember, t.createdAt),
+  ],
+);
+
+/** v2: a member's read cursor per channel — digests and catchup start after it. */
+export const chatReads = pgTable(
+  "chat_reads",
+  {
+    ownerId: text("owner_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    channelId: text("channel_id")
+      .notNull()
+      .references(() => chatChannels.id, { onDelete: "cascade" }),
+    member: text("member").notNull(),
+    lastReadAt: timestamp("last_read_at").notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.channelId, t.member] })],
+);
+
+/**
+ * v2: work in a channel. A task has at most ONE holder; `epoch` grows on every new holder (fencing).
+ * kind: task | event | plan | work | review | gate | timer | undo (a plan's steps have parent_id = the plan).
+ * status: open | waiting | claimed | paused | done | failed | dropped
+ */
+export const chatTasks = pgTable(
+  "chat_tasks",
+  {
+    id: serial("id").primaryKey(),
+    ownerId: text("owner_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    channelId: text("channel_id")
+      .notNull()
+      .references(() => chatChannels.id, { onDelete: "cascade" }),
+    parentId: integer("parent_id"),
+    kind: text("kind").notNull().default("task"),
+    stepKey: text("step_key"),
+    title: text("title").notNull(),
+    /** A plan step's assigned agent (member key). */
+    agent: text("agent"),
+    needs: jsonb("needs").$type<number[]>().notNull().default([]),
+    resources: jsonb("resources").$type<string[]>().notNull().default([]),
+    status: text("status").notNull().default("open"),
+    holder: text("holder"),
+    epoch: integer("epoch").notNull().default(0),
+    leaseUntil: timestamp("lease_until"),
+    result: text("result"),
+    rejects: integer("rejects").notNull().default(0),
+    routedTo: text("routed_to"),
+    routedAt: timestamp("routed_at"),
+    dedupeKey: text("dedupe_key"),
+    eventCount: integer("event_count").notNull().default(1),
+    urgent: boolean("urgent").notNull().default(false),
+    dueAt: timestamp("due_at"),
+    createdBy: text("created_by").notNull(),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    updatedAt: timestamp("updated_at").notNull().defaultNow(),
+  },
+  (t) => [index("chat_tasks_channel_idx").on(t.ownerId, t.channelId, t.status), index("chat_tasks_parent_idx").on(t.parentId)],
+);
+
+/** v2: a resource a step holds (`deploy:podway-web`); a step gets all its keys in one transaction or none. */
+export const chatResourceClaims = pgTable(
+  "chat_resource_claims",
+  {
+    ownerId: text("owner_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    key: text("key").notNull(),
+    taskId: integer("task_id").notNull(),
+    epoch: integer("epoch").notNull(),
+    leaseUntil: timestamp("lease_until").notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.ownerId, t.key] })],
+);
+
+/** One pending wake per (post, member): delivered by the reconcile poll into that agent's own window. */
+export const chatWakes = pgTable(
+  "chat_wakes",
+  {
+    ownerId: text("owner_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    messageId: text("message_id").notNull(),
+    channelId: text("channel_id")
+      .notNull()
+      .references(() => chatChannels.id, { onDelete: "cascade" }),
+    podId: text("pod_id").notNull(),
+    agent: text("agent").notNull(),
+    /** pending | delivered */
+    status: text("status").notNull().default("pending"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    deliveredAt: timestamp("delivered_at"),
+  },
+  (t) => [
+    primaryKey({ columns: [t.ownerId, t.messageId, t.podId, t.agent] }),
+    index("chat_wakes_pod_idx").on(t.ownerId, t.podId, t.status),
+  ],
+);
+
+/**
  * A short-lived, one-time code that lets an owner's relay authenticate to the gateway.
  *
  * DB-backed on purpose: the web app mints the code and the GATEWAY redeems it, and
@@ -658,6 +991,8 @@ export const relayConnections = pgTable("relay_connections", {
    * A reconnect (markConnected) clears `disconnectedAt` but PRESERVES `dropCount`. */
   disconnectedAt: timestamp("disconnected_at"),
   dropCount: integer("drop_count").notNull().default(0),
+  /** The relay's latest health report (relay 0.2.8+, shape: @podway/shared/relay-health). NULL = none. */
+  health: jsonb("health").$type<{ version: string; rssMb: number; uptimeSec: number; restarts: number; lastExitReason: string | null; at: string }>(),
 });
 
 /**
@@ -708,6 +1043,18 @@ export const customDomains = pgTable(
     certNotAfter: timestamp("cert_not_after"),
     error: text("error"),
     lastCheckedAt: timestamp("last_checked_at"),
+    /** Cert watch: when the owner was last emailed about a broken/expiring certificate (once a day, across
+     * deploys — domain-cert-watch.ts). Cleared when the certificate is fine again. */
+    certWarnedAt: timestamp("cert_warned_at"),
+    /** Bare domain + www (owner, 2026-10-18): set on the SECOND name of a pair — its visitors are sent
+     * (308) to this main hostname. Null = this name serves the pod. */
+    redirectTo: text("redirect_to"),
+    /** Uptime check (domain-uptime.ts): the owner's path to GET (null = "/") and the status it must answer
+     * (null = any 2xx/3xx). Set from the cockpit. */
+    uptimePath: text("uptime_path"),
+    uptimeExpectStatus: integer("uptime_expect_status"),
+    /** The uptime watch's own state (last check, failure run, open incident, 24 h history) — UptimeState. */
+    uptime: jsonb("uptime"),
     createdAt: timestamp("created_at").notNull().defaultNow(),
   },
   (t) => [uniqueIndex("custom_domains_hostname_idx").on(t.hostname)],

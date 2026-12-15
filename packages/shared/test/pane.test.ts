@@ -6,8 +6,7 @@ import {
   paneAcceptsInput,
   classifyGate,
   authFailureInPane,
-  atContextLimit,
-} from "../src/pane.js";
+  atContextLimit, rcDisabledByOrg } from "../src/pane.js";
 
 // The real "Select login method" menu (Claude 2.1.215) that hung velsa's Reconnect, 2026-08-22.
 const LOGIN_MENU = `  Login
@@ -118,6 +117,29 @@ describe("pane safety predicates", () => {
     expect(authFailureInPane('❯ Try "x"')).toBe(false);
   });
 
+  // podway GTM + ogo.co.il prod, 2026-11-13: a Cloudflare 403 page in front of the API read as a logout.
+  it("a Cloudflare block (403 Attention Required) is not a logout", () => {
+    expect(authFailureInPane("  ⎿  Please run /login · API Error: 403 Attention Required! | Cloudflare")).toBe(false);
+    expect(authFailureInPane("  ⎿  Please run /login · API Error: 401 Invalid authentication credentials")).toBe(true);
+  });
+
+  // podway ops, 2026-11-08: the agent relayed the sign-in notice and wrote a line starting "Sign in again
+  // here." — that line kept the pod flagged "signed out" in a loop while its login was valid.
+  it("an agent's own 'Sign in again here…' line is not a logout", () => {
+    const pane = [
+      "● This is a change from the last notice. Podway now says my login was signed",
+      "  out. It did not wait for 15 Nov.",
+      "  Sign in again here. It takes about a minute, and the chat is kept:",
+      "  https://podway.io/dashboard/pods/public-perch-94af?tab=control&wiz=reconnect:claude-code",
+      "✻ Baked for 4s · done 10:15 PM",
+      "❯ signed in again",
+    ].join("\n");
+    expect(authFailureInPane(pane)).toBe(false);
+    // The CLI's own forms still count.
+    expect(authFailureInPane("  ⎿  Please sign in again")).toBe(true);
+    expect(authFailureInPane("Your computer needs to sign in again")).toBe(true);
+  });
+
   // The credential FILE still parses as unexpired (a prior login), so file-based `authed` alone
   // reports fine — this is the live signal that must override it and drive the SAME needsReauth path
   // as a mid-session logout, so the cockpit offers Reconnect instead of "turning on remote control…".
@@ -154,5 +176,15 @@ describe("atContextLimit — the context-overflow stuck state", () => {
     expect(atContextLimit("Context low (25% remaining) · Run /compact to compact & continue")).toBe(false);
     expect(atContextLimit("❯ ")).toBe(false);
     expect(atContextLimit("⏵⏵ bypass permissions on (shift+tab to cycle)")).toBe(false);
+  });
+});
+
+describe("rcDisabledByOrg — Claude's refusal on a Team/Enterprise org with Remote Control off", () => {
+  it("matches Claude's exact wording (a new user's pod, 2026-10-17), and nothing else", () => {
+    const pane = "❯ /remote-control Ulpan\n  ⎿  Remote Control is disabled by your organization's policy. Contact your\n     organization admin for access.";
+    expect(rcDisabledByOrg(pane)).toBe(true);
+    expect(rcDisabledByOrg("Remote Control is disabled by your organisation’s policy.")).toBe(true);
+    expect(rcDisabledByOrg("❯ /remote-control Ulpan\n  ⎿  Remote Control active")).toBe(false);
+    expect(rcDisabledByOrg("")).toBe(false);
   });
 });

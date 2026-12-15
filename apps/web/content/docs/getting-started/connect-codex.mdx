@@ -1,0 +1,59 @@
+---
+title: Connect ChatGPT (Codex)
+description: Add OpenAI's Codex to a pod, sign in with your ChatGPT plan, and pair the ChatGPT app.
+---
+
+{/* Sources (checked 2026-11-24): components/launch-configure.tsx (cloud: no Codex at create; self-host
+    offers it); components/agent-cards.tsx ("Enable Codex…"); components/connect-agent.tsx BRAND.codex
+    (Sign in with ChatGPT, error page, Paste link), CODEX_METHODS (With a link: computer default; With a
+    code: phone default), device-code step 1 (Settings → Security → Device code login; Team/Business admin),
+    "ChatGPT Plus, Pro or Business plan"; components/codex-pair-panel.tsx STEPS (phone and desktop). */}
+
+**Codex** is OpenAI's coding agent. It can work on a pod instead of Claude, or next to it. It uses
+your own ChatGPT Plus, Pro or Business plan, paid to OpenAI.
+
+## 1. Add Codex to a pod
+
+On podway.io, new pods start with Claude. To add Codex, open the pod's **Control** tab and choose
+**Enable Codex…**. (On a self-hosted install, you can also pick Codex when you create the pod.)
+
+## 2. Sign in to ChatGPT
+
+Podway offers two ways. Pick one with the switch at the top of the sign-in step.
+
+**With a link** (the default on a computer):
+
+1. Choose **Sign in with ChatGPT** and sign in.
+2. You land on an error page that says the site can't be reached. This is expected.
+3. Copy that page's address from the address bar, and come back to Podway.
+4. Choose **Paste link**.
+
+**With a code** (the default on a phone):
+
+1. Turn on **Device code login** in ChatGPT, once: **Settings → Security → Device code login**. On a
+   work (Team or Business) account, your admin turns it on.
+2. Copy the code Podway shows.
+3. Choose **Open OpenAI sign-in**, sign in, and enter the code. The Podway page continues by itself.
+
+## 3. Pair the ChatGPT app
+
+You talk to Codex from the ChatGPT app. On the pod's **Control** tab, choose **Pair a device** on the
+Codex card, then **Generate pairing code**. Then:
+
+**On a phone** (ChatGPT app):
+
+1. Tap the **☰** menu and choose **Codex**.
+2. Tap **Codex ⌄** at the top of the screen.
+3. Tap **Add connection**. If Podway is open on a computer, scan the QR code it shows. Otherwise tap
+   **Pair manually** and enter the code.
+
+**On a computer** (ChatGPT desktop app):
+
+1. Click your name, then **Settings**.
+2. Go to **Connections → Control other devices**.
+3. Click **Add** and enter the 8-digit code Podway shows.
+
+## Good to know
+
+- One pod can run Claude and Codex together. Each uses its own plan.
+- Most pages in this manual say "Claude". What they say the AI does goes for Codex too.

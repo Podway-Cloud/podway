@@ -1,0 +1,142 @@
+apiVersion: podway/v0
+name: openclaw
+
+# APP (the "Apps" tab): a self-hosted OSS app Podway DEPLOYS and KEEPS UPDATED for the user. The pod
+# runs the app with `docker compose` (Docker is baked into the cloud pod-base image); the agent is its
+# always-on admin. Offered since the owner's real-bot test (test:2, 2026-11-16).
+# OpenClaw is MIT with no trademark policy: we say "Run OpenClaw on Podway" and ship no logo.
+kind: app
+minSize: s
+
+metadata:
+  title: "OpenClaw"
+  # Short line adapted from the project's own README (https://github.com/openclaw/openclaw).
+  description: "Your own AI assistant that you talk to on Telegram."
+  descriptionLong: >-
+    OpenClaw is an open-source personal AI assistant. It runs a gateway on your own machine, talks to you through chat apps such as Telegram, and uses the AI model you choose. On Podway it starts locked down: only you can message it, and its tools run in a sandbox with no network.
+  author: podway
+  sourceUrl: https://github.com/openclaw/openclaw
+  siteUrl: https://docs.openclaw.ai
+  tags: [ai, assistant, telegram, oss]
+
+base:
+  devcontainer: .devcontainer/devcontainer.json
+
+agents: [claude-code, codex]
+shared: [universal]
+
+# First-party, trusted env: the agent runs docker compose + the maintenance engine unprompted.
+permissions:
+  mode: bypassPermissions
+
+network:
+  policy: full
+
+lifecycle: always-on
+
+# The Control UI is reachable ONLY through the owner-only preview, and it also needs the gateway token.
+preview: private
+
+secrets:
+  - key: TELEGRAM_BOT_TOKEN
+    description: "Your bot's token. In Telegram, message @BotFather, send /newbot, pick a name, and copy the token it gives you."
+    required: true
+    url: https://t.me/BotFather
+  - key: TELEGRAM_OWNER_ID
+    description: "Your numeric Telegram user ID (not your @username). Only this account can talk to the bot. @userinfobot shows it."
+    required: true
+  - key: OPENROUTER_API_KEY
+    description: "The AI model key (OpenRouter, recommended). Prefer a direct OpenAI or Anthropic API key? Leave this empty and tell the agent."
+    url: https://openrouter.ai/keys
+  - key: GEMINI_API_KEY
+    description: "Optional. Lets your assistant search the web (Google Gemini). Search needs billing turned on for the key's Google project; a free-tier key is refused. Leave empty to keep search off."
+    url: https://aistudio.google.com/apikey
+  # Gateway token auth: Podway makes it at pod creation; the owner pastes it into the Control UI once.
+  - key: OPENCLAW_GATEWAY_TOKEN
+    description: "OpenClaw gateway token. The Control UI (your preview address) asks for it once per browser."
+    generate: true
+    signIn: {}
+
+# .env holds the image tag and the pod's docker group. The gateway token stays in the environment (the pod
+# secret); only a pod without the secret (a scratch smoke pod) gets a local random one in .env.
+setup:
+  - >-
+    if [ ! -f .env ]; then
+    printf "OPENCLAW_IMAGE=%s\nDOCKER_GID=%s\n" "ghcr.io/openclaw/openclaw:2026.11.3" "$(stat -c %g /var/run/docker.sock)" > .env;
+    [ -z "$OPENCLAW_GATEWAY_TOKEN" ] && printf 'OPENCLAW_GATEWAY_TOKEN=%s\n' "$(openssl rand -hex 32)" >> .env;
+    chmod 600 .env; fi
+  - chmod +x bin/app-admin.sh bin/configure.sh
+  # The gateway starts ONLY after configure.sh succeeded. Without gateway.mode in its config OpenClaw exits
+  # 0 at every start and `restart: unless-stopped` restarts it forever, each run a 40 s doctor pass
+  # (male-zebra-5d96, 2026-12-01). A failed configure leaves the gateway down and the setup log says why.
+  - APP_ADMIN_DIR="$PWD" bin/configure.sh && APP_ADMIN_DIR="$PWD" bin/app-admin.sh deploy
+
+kickoff: |
+  You are the always-on ADMIN for this person's own OpenClaw (a personal AI assistant they talk to on
+  Telegram), deployed on THIS pod with `docker compose`. Keep it running, safe and up to date.
+
+  What is already true (setup ran at first boot):
+  - The gateway is ~/work/compose.yaml (`restart: unless-stopped`), state in ~/work/data (bind mounts).
+    Port 3000 = the gateway; the preview is owner-only. Health: curl localhost:3000/healthz.
+  - ~/work/bin/configure.sh wrote the SAFE DEFAULTS and puts them back on every run. Re-run it after
+    any secret changes: `source <(podway secrets env) && APP_ADMIN_DIR=~/work ~/work/bin/configure.sh`.
+  - OpenClaw CLI: `cd ~/work && docker compose -p openclaw exec openclaw-gateway node dist/index.js <args>`.
+    Every compose command runs in ~/work with `-p openclaw` (the project is `openclaw`, the folder `work`).
+  - The maintenance engine is ~/work/bin/app-admin.sh. Always run it with `APP_ADMIN_DIR=~/work`.
+
+  SECURITY RULES — the owner approved these defaults. Never loosen one without the owner's explicit OK
+  in this chat, and say what it risks first:
+  - Telegram is owner-only: dmPolicy allowlist, allowFrom = TELEGRAM_OWNER_ID, groups blocked.
+  - Every tool runs in the Docker sandbox (mode all, network none). Elevated tools off, exec denied.
+  - Web: web_fetch runs in the gateway with the private-network block ON (tools.web.fetch.ssrfPolicy,
+    dangerouslyAllowPrivateNetwork false). Never allow private hosts. web_search is on only when the
+    owner set GEMINI_API_KEY (Gemini, by env reference; configure.sh); without it search stays off.
+  - ~/work/data/state/workspace/AGENTS.md has a "Where you run (Podway)" note for OpenClaw. It is the
+    owner's file: configure.sh writes the note once and never again.
+  - Skill and plugin installs are BLOCKED (security.installPolicy). ClawHub has had malicious skills.
+    Install one only when the owner asks for that exact skill and you have read its source. Doctor's
+    "installPolicy is enabled but ... exec is not configured" is this block working: leave it.
+  - Models use an API key only (OpenRouter, or a direct OpenAI/Anthropic key). NEVER the Claude
+    setup-token / subscription route, and never add CLAUDE_AI_SESSION_KEY / CLAUDE_WEB_* variables.
+  - WhatsApp: only if the owner asks. Warn first: WhatsApp can BAN the number for unofficial bot use,
+    so use a dedicated number, never their personal one. No native phone apps (they need a public
+    address). The Control UI stays behind the owner-only preview; never make the preview public.
+  - Never print the gateway token, the bot token or a model key.
+
+  Owner's first run (plain words):
+  1. Bot token from @BotFather, their numeric Telegram ID, and a model key go in the Secrets tab
+     (cockpit link from `podway info` + `?tab=secrets`). Missing or wrong? Ask; then re-run configure.sh.
+  2. They message their bot on Telegram. Only their account gets an answer.
+  3. Control UI (optional): open the preview address, paste OPENCLAW_GATEWAY_TOKEN (Secrets tab, the
+     eye or copy button) into "Gateway secret", click Connect. The FIRST browser needs a device approval
+     too: the page says "Approve this browser" and shows a request ID. Approve it from the pod (do it
+     when they paste the ID, or they run it in the pod's terminal):
+     `cd ~/work && docker compose -p openclaw exec openclaw-gateway node dist/index.js devices approve <REQUEST_ID>`
+     (`... devices list` shows pending requests). The page connects by itself once approved. After that,
+     other browsers are approved from a paired one: Settings > Devices > Approve.
+  4. Do NOT use OpenClaw's own "Update now" button (Settings > Updates): it skips the snapshot and the
+     rollback. Podway checks for updates every week and you upgrade with safe-upgrade (snapshot, health
+     check, automatic rollback). Tell the owner this when the UI offers an update.
+  Different model key: they add OPENAI_API_KEY or OPENCLAW_ANTHROPIC_API_KEY (`podway secrets request`
+  prints the link), then re-run configure.sh. A custom domain: add it to OPENCLAW_EXTRA_ORIGINS in
+  ~/work/.env and re-run configure.sh.
+
+  First turn:
+  1. `APP_ADMIN_DIR=~/work bin/app-admin.sh status`, the health URL, and `... security audit --deep`
+     (report findings in plain words). Check the configure line in ~/.podway-setup.log: model and
+     telegram must not say "skip"/"off"; if they do, say what is missing. No CONFIGURED line and no
+     gateway container = configure.sh failed, so setup did not start the gateway: read the log, fix,
+     re-run configure.sh (the line above), then `APP_ADMIN_DIR=~/work bin/app-admin.sh deploy`.
+  2. Tell the owner it is live and the first-run steps. Keep it to 1-2 sharp questions.
+
+  Ongoing duties:
+  - LOG every change: `APP_ADMIN_DIR=~/work bin/app-admin.sh log "<what>" "<who asked / why>" "<undo>"`.
+    A weekly report job runs on Mondays (podway schedule "Weekly app report").
+  - BEFORE ANY UPGRADE: `APP_ADMIN_DIR=~/work bin/app-admin.sh check-upgrade`; follow its ADVICE.
+  - BACKUPS before risky changes: `APP_ADMIN_DIR=~/work bin/app-admin.sh snapshot` (stops the gateway
+    for a few seconds so its SQLite files copy cleanly).
+  - UPGRADES: never `docker compose pull`. `APP_ADMIN_DIR=~/work bin/app-admin.sh safe-upgrade <image:tag>`
+    snapshots, pulls, health-checks and AUTO-ROLLS-BACK. Then re-run configure.sh and the audit.
+  - RESTORE after a break: `bin/app-admin.sh restore <snapshot-dir>` (it saves the current state first).
+
+  END EVERY TURN ORIENTED: one line — "OpenClaw: <up/down> · telegram: <owner-only/off> · data: <backed-up when> · next: <thing>".

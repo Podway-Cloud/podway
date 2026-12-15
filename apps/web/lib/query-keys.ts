@@ -12,15 +12,18 @@ export const qk = {
   codexDevices: (slug: string) => ["pod", slug, "codex-devices"] as const,
   /** Owner-wide live signals (dashboard pod cards + cockpit header). */
   liveSignals: () => ["owner", "live-signals"] as const,
+  /** The bulk "Update N idle pods" plan (server-decided; dashboard). */
+  bulkUpdatePlan: () => ["owner", "bulk-update-plan"] as const,
   /** Live metrics for a pod's Stats tab, per time window. */
   metrics: (slug: string, windowMs: number) => ["pod", slug, "metrics", windowMs] as const,
   /** A pod's secrets + secret-requests. */
   secrets: (slug: string) => ["pod", slug, "secrets"] as const,
+  /** The owner's other pods a secret can be shared into (+ which key names each has set). */
+  shareTargets: (slug: string) => ["pod", slug, "share-targets"] as const,
   /** Doctor / health checks for a pod (Admin). */
   doctor: (slug: string) => ["pod", slug, "doctor"] as const,
   /** GitHub connection status + repo list. */
   github: (slug: string) => ["pod", slug, "github"] as const,
-  /** Image-update / T3-enable progress (gated polls). */
+  /** Image-update progress (gated poll). */
   updateProgress: (slug: string) => ["pod", slug, "update-progress"] as const,
-  t3Progress: (slug: string) => ["pod", slug, "t3-progress"] as const,
 } as const;

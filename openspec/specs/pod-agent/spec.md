@@ -169,11 +169,34 @@ skipped when it cannot apply, so a healthy pod is never reported as failing.
   `:3000` via `podway startup`)
 - **THEN** the sidecar SHALL NOT also launch `pnpm dev`, so the two never race on the port
 
+### Requirement: Scroll-back through tmux history
+
+The sidecar SHALL accept a `scroll` client message (`lines` > 0 older, < 0 newer, 0 back to live)
+and drive tmux copy mode on the session's active pane, replying `scrolled { active }` when the state
+changes. Typed input SHALL first return the pane to live (copy mode would swallow it), and a pane
+left scrolled back SHALL return to live after 2 minutes without a scroll — the sidecar's own
+injections (scheduled jobs, pod messages) type into the same pane.
+
+#### Scenario: Typing while scrolled back
+
+- **GIVEN** the pane is scrolled back into history
+- **WHEN** input arrives
+- **THEN** the pane SHALL return to live before the input is written, so the agent receives it
+
 ### Requirement: Link extraction signal
 
 The sidecar SHALL extract the most recent URL(s) from the terminal using joined-line capture
-(so wrapped URLs are recovered whole) and make them available to the client, enabling link
-chips without relying on in-buffer link detection.
+(so wrapped URLs are recovered whole) and make them available to the client, which resolves a
+clicked or tapped piece of a URL to the full one. Rows of a TUI box indented at the URL's own
+indent (Claude Code's sign-in box) SHALL be rejoined; a URL cut off by a scroll arrow (`↓`) SHALL
+NOT be reported. The sidecar's tmux client SHALL run with `-T hyperlinks` so OSC 8 links (the exact
+URL a program marked) reach the web terminal intact (2026-10-22).
+
+#### Scenario: An indented, phone-width sign-in URL
+
+- **GIVEN** Claude's sign-in box on a 43-column pane, every row indented 2 spaces
+- **WHEN** the agent extracts links
+- **THEN** it SHALL report the complete URL; and when the box cuts the URL off with `↓`, NO URL
 
 #### Scenario: Wrapped URL is recovered whole
 
@@ -436,7 +459,10 @@ appeared to clear a finding that returned on the next page load. Doctor is a sup
 own report, never a competing opinion, and where it has run a fix its own result wins.
 
 Doctor SHALL run unprivileged. Everything it repairs lives on the home volume or in the terminal
-session; anything that would need root is the owner's restart/update instead. It SHALL NOT modify
+session; anything that would need root is the owner's restart/update instead — with two exceptions,
+taken only through `sudo -n` where the pod grants it (never on a locked-down egress pod): restarting
+`podway-agent` when it does not answer, and clearing package and log caches when the system disk `/`
+is low. Without sudo both are reported, not repaired. It SHALL NOT modify
 anything under the user's working directory, and it SHALL NOT attempt to repair credentials — those
 it reports and points at the sign-in flow.
 
@@ -477,6 +503,84 @@ healthy pod).
 
 - **WHEN** every check passes
 - **THEN** doctor SHALL report no findings
+
+#### Scenario: The pod-agent does not answer
+
+- **WHEN** doctor runs and the pod-agent's `/healthz` does not answer
+- **THEN** doctor SHALL report a critical `pod-agent-unreachable` finding (naming an out-of-memory stop
+  when systemd recorded one, with a resize hint) instead of "no problems found", and `--fix` SHALL
+  restart `podway-agent` and confirm it answers
+
+#### Scenario: The system disk is low
+
+- **WHEN** the system disk `/` has under 15% free
+- **THEN** doctor SHALL report `root-disk-low`, and `--fix` SHALL clear package and log caches only
+
+#### Scenario: Env skills in the home folder count when the repo has its own skills
+- **GIVEN** all of the environment's skills are in `~/.claude/skills` and the repo has its own `.claude/skills`
+- **WHEN** doctor runs
+- **THEN** it SHALL count a skill present in either folder and SHALL NOT report `env-layer-incomplete`
+  (ogo.co.il prod read "1 of 10 present", 2026-11-13)
+
+#### Scenario: A crash loop shows why
+
+- **WHEN** a supervised startup process keeps failing
+- **THEN** its finding SHALL carry the last exit code and the last 10 log lines, scrubbed of secret
+  values, in the terminal output; the cockpit text SHALL NOT show them
+
+#### Scenario: No fake "fixed" for an agent's job
+- **WHEN** `podway doctor --fix` runs while an agent-added startup job (not the dev server) is backed off
+- **THEN** doctor SHALL NOT restart it and SHALL NOT report it recovered; it reports the finding unfixed
+  (not fixable) with the fix-or-remove commands. A failing job counts as fixed only after it stayed up
+  10 minutes: until then its `/healthz` finding keeps the same `since` (episode start), even if a recovery
+  respawn kept it up for a moment
+
+#### Scenario: Podway's own files belong to the pod user
+- **WHEN** any entry under `~/.podway` is not owned by the pod user (a root-owned `~/.podway/jobs` made
+  every `podway job start` fail with Permission denied, emailprices.com 2026-11-23)
+- **THEN** doctor SHALL report `podway-dir-not-owned`, and `--fix` SHALL ask the pod-agent (root,
+  `POST /podway-ownership`) to chown `~/.podway` back to the pod user and SHALL report it fixed only when
+  a re-probe comes back clean
+
+### Requirement: The health report carries what doctor finds
+
+The pod-agent's `/healthz` `issues` SHALL include, under doctor's own ids, the conditions doctor used to
+be the only one to see, so the cockpit and ops alerts see them too: an agent whose window is a bare shell
+(`agent-dead:<agent>`), the system disk low (`root-disk-low`), and an agent — Claude or Codex — whose
+sign-in state is `needs-login` even with no credentials file (`agent-needs-signin:<agent>`, carrying the
+pod's cockpit link; a never-signed-in agent only once first-boot setup is done). Probes run about every
+30 seconds. "The dev server is not serving" stays the preview card's alone and is NOT added here.
+
+#### Scenario: A wiped sign-in
+
+- **WHEN** Codex's credentials file is gone after setup finished
+- **THEN** `/healthz` SHALL report `agent-needs-signin:codex` with the cockpit link, and the pod card SHALL
+  show its existing "Needs you" state
+
+### Requirement: The pod checks itself after an update
+
+When the pod-agent starts on a different release (bundle id, else image version) than the last one it
+recorded on the home volume, it SHALL check 5 minutes later that every signed-in agent runs and that
+Claude's remote control is active. For any that is not, it SHALL make ONE restore attempt (respawn the
+agent, or re-enable remote control), check again 3 minutes later, and report each still down as
+`post-update-down:<agent>` until it is back. A plain restart on the same release SHALL NOT trigger it.
+
+#### Scenario: Remote control did not come back
+
+- **WHEN** a bundle switch leaves Claude signed in with remote control not active for 5 minutes
+- **THEN** the pod-agent SHALL try one restore, and if it is still not active 3 minutes later report
+  `post-update-down:claude-code`
+
+### Requirement: A secret change reaches the running app
+
+The pod-agent SHALL restart the supervised dev server when `/etc/podway/secrets.env` changes (compared by
+fingerprint; values are never logged), so a secret the owner adds after boot is in the app's environment.
+It SHALL NOT restart on the first push after boot when the app waited for its secrets.
+
+#### Scenario: The owner adds a secret
+
+- **WHEN** the owner sets a new secret while the dev server runs
+- **THEN** the dev server SHALL restart once with the new value in its environment
 
 ### Requirement: Codex remote control serves the whole pod and is switchable
 
@@ -550,6 +654,9 @@ jobs config is user-owned; the scheduler only reads it.
 A job MAY carry a `kind` (absent = `chat`): `exec` (a shell command in `exec`), `agent` (a prompt file in
 `promptFile`), or `chat` (schedule-job-kinds, 2026-10-14). `exec` and `agent` runs are BACKGROUND runs:
 they start on time whatever the agent is doing, run as the pod user with `bash -lc` from `~/work` (or `~`),
+keeping the pod user's supplementary groups (e.g. `docker`; the pod-agent drops privilege with
+`setpriv --init-groups`, never a bare uid/gid switch, which clears them — the same holds for startup
+commands the supervisor relaunches),
 log their output to `~/.podway/jobs/runs/<id>/<runId>.log`, write their own terminal event, and are never
 typed into the chat. An `exec` run times out after 10 minutes; an `agent` run is a headless agent process
 (`claude -p … --no-session-persistence` / `codex exec … --ephemeral`, same auth and env rules as the
@@ -558,8 +665,17 @@ minutes, and only one runs at a time. When a background run ends, the main sessi
 `exec` run only on failure, an `agent` run unless its last line is exactly `OK` — delivered only when the
 agent can take a turn (never through the busy fallback). A `chat` run is typed in as ONE line that points
 at a copy of its instructions in `~/.podway/jobs/runs/<id>/<runId>.md` (written when it fires, so a one-shot
-job removed from the jobs file still has them) instead of pasting the instructions. A script job that keeps
-failing reports it ONCE, and once more when it works again. Every `started` event records the
+job removed from the jobs file still has them) instead of pasting the instructions. The pod-agent runs as
+root, so every directory it creates under `~/.podway` (run dirs, the run log's dir, startup logs,
+supervise-pause) SHALL be chowned to the pod user as it is created, and at boot it SHALL chown back any
+entry under `~/.podway` (except `trash/`) the pod user does not own. A script job that keeps
+failing reports it ONCE, and once more when it works again. Undelivered notices are queued ONE per job:
+a newer notice for a job replaces its queued one, and a notice typed more than 5 minutes after it was
+first queued (or replacing earlier ones) carries `[held <age>, since HH:MMZ; latest of N updates — …]`.
+While a failed job's notice waits more than 30 minutes, `/healthz` reports the `job-alert-held` issue
+(cockpit, and ops Telegram via fleet health) — the out-of-band path, because nothing can be typed while
+the agent sits at a question (crypto sail club, 2026-11-30: an AskUserQuestion open 20:03Z→08:04Z held a
+time-critical alert 12 h, then ~40 stale fail/works-again lines dripped in one per turn). Every `started` event records the
 run's `kind` and `lateMin` (minutes after its scheduled slot); `podway schedule list` shows each job's
 kind, last run, lateness and result.
 
@@ -570,11 +686,34 @@ into an open AskUserQuestion were lost AND their newlines picked the "(Recommend
 answering the owner's questions (merges, live-data writes) on the owner's behalf. A deferred run
 fires on a later tick.
 
+Claude's session file says `shell` both while a turn runs a command AND while Claude sits idle with a
+background task still running (a server it started). The pod-agent SHALL tell them apart from the
+agent pane — Claude prints "esc to interrupt" only while a turn runs — and report the idle case as
+`agentStatus: "idle"` with `agentBackgroundTasks` (the count from Claude's footer), so scheduled runs,
+notices and the dashboard treat it as idle (GTM pod, 2026-11-11: every job and a failed-run notice
+waited for days). The autopilot keeps the raw `shell` status and its own CPU test.
+
+#### Scenario: An idle Claude with a background server
+- **WHEN** the session file says `shell` and the agent pane shows "1 shell" but no "esc to interrupt"
+- **THEN** the pod-agent SHALL report `idle` with one background task, and a due notice SHALL be typed in
+
 #### Scenario: A question to the owner is never answered by the scheduler
 - **WHEN** a job is due while the agent shows an AskUserQuestion (status `waiting`, `waitingFor`
   "input needed")
 - **THEN** the scheduler SHALL defer and type nothing, and the run SHALL fire once the question is
   answered and the agent can take a turn
+
+#### Scenario: Failures held behind a question box
+- **WHEN** script jobs fail (one flapping fail/ok/fail) while the agent shows a question for hours
+- **THEN** nothing is typed, `job-alert-held` is reported after 30 minutes, and once the question is
+  answered each job gets ONE line with its latest result and when it was first held
+
+#### Scenario: A chat job held over an hour says which and why
+- **WHEN** a chat job is held back (a question box open, any waitingFor, or busy) for more than 60 minutes
+- **THEN** the scheduler SHALL keep ONE line in `ops-state.json` `deferredWhy` naming the first held job, how
+  many more, and what holds it ("Morning brief is waiting: Claude has an open question"), and `/healthz`
+  SHALL report it as the `job-held` issue (title = that line) until a chat job fires or nothing is due
+  (podway ops, 2026-12-02: the brief waited 05:30→08:16Z behind an AskUserQuestion opened at 01:14Z)
 
 #### Scenario: No config means no scheduling
 
@@ -600,12 +739,19 @@ fires on a later tick.
 
 #### Scenario: A finished run must be closable on any pod
 
-- **WHEN** the scheduler fires a job — recording a `started` run event and injecting the run turn
-- **THEN** the injected turn SHALL instruct the agent to close the run with `podway schedule done
-  <runId>` (or `… fail`) when it finishes; closing appends the terminal `succeeded`/`failed` event
+- **WHEN** the scheduler fires a job — recording a `started` run event (with the job's title) and typing the run turn
+- **THEN** the typed turn SHALL be ONE short readable line, `⏰ <job title> — podway job start` (≤ 70
+  characters, shell-safe; the title is the job's `title`, else derived from its name or `--do` text),
+  never a run id or a file path (owner, 2026-11-12). `podway job start` SHALL print the oldest open chat
+  run's title, its instructions and the close command; `podway job done [--fail]` (or the older
+  `podway schedule done <runId> [fail]`) closes it; closing appends the terminal `succeeded`/`failed` event
   the scheduler's dead-man reads. This close SHALL be available and required on EVERY pod — not only
   playbook environments that define their own report rules — so a run that finishes cleanly but is
   never closed (the only way it could be missed) is the sole cause of a dead-man, never a normal one
+- **AND** when `podway job start` cannot write `~/.podway/jobs/current` (a root-owned `~/.podway/jobs`
+  left by a pre-fix pod-agent, democratic tick 2026-11-29) it SHALL ask the pod-agent to re-own
+  `~/.podway` (`POST /podway-ownership`) and retry; if that fails it SHALL still print the job and name
+  the exact close command (`podway job done <runId>`) instead of aborting
 
 ### Requirement: Due-time evaluation
 
@@ -657,12 +803,20 @@ environment's reporting mechanism. Injection SHALL be performed by sending the l
 session followed by Enter.
 
 The scheduler SHALL only inject when the agent can take a turn: it SHALL defer to a later tick
-when the session is busy or in a shell, or when it is waiting on a dialog. At most one turn SHALL
+when the session is busy or in a shell, or when it is waiting on a dialog. "The session" here is ONLY the
+Claude in the agent window the turn is typed into (matched by its session file's `tmux` pane): another
+window's Claude — a leftover sign-in window stuck at /login, an added agent — SHALL NOT defer the job
+(TheAgenticWork, 2026-12-01: a sign-in window's "dialog open" held an idle agent's 08:30 job all day). At most one turn SHALL
 be injected per tick. A busy session SHALL NOT starve jobs forever: once due jobs have been deferred
 for 30 minutes ONLY because the session is busy or in a shell (chat jobs only — background
 jobs never wait) (no dialog, no `waitingFor`), the
 earliest one SHALL be typed in anyway (the agent queues it as its next message), and the 30-minute
 clock SHALL restart for the next job.
+
+While the main agent is not signed in (subscription mode with no live credential), a due chat job SHALL be
+PARKED, not deferred: nothing is typed, the job stays due, it SHALL NOT start or keep the held-back clock
+(`deferredSince` is cleared, so `/healthz` reports no `jobsOverdueMs`), and it fires on a later tick once an
+agent signs in (same-day for a daily-time job). Background jobs are unaffected.
 
 #### Scenario: Due job injects a run turn
 
@@ -675,6 +829,12 @@ clock SHALL restart for the next job.
 - **WHEN** a job is due but the session is busy, in a shell, or waiting on a dialog
 - **THEN** the scheduler SHALL inject nothing and re-evaluate the job on a later tick
 
+#### Scenario: Another window's dialog does not hold the agent's job
+
+- **WHEN** a chat job is due, the agent window's Claude is idle, and a second Claude in another window
+  (a leftover sign-in window) reports `waitingFor: "dialog open"`
+- **THEN** the scheduler SHALL inject the run into the agent window
+
 #### Scenario: A session that is busy for hours still runs its jobs
 
 - **WHEN** a job has been deferred for 30 minutes because the session is busy (a turn waiting on
@@ -682,6 +842,12 @@ clock SHALL restart for the next job.
 - **THEN** the scheduler SHALL type the job in as a queued message, and SHALL wait another 30 minutes
   before forcing the next due job
 - **AND** a session waiting on the owner (question box, dialog) SHALL never be typed into, however long
+
+#### Scenario: No agent signed in parks the chat job
+
+- **WHEN** a chat job is due on an app pod whose agent never signed in
+- **THEN** nothing is typed and `jobsOverdueMs` stays null
+- **AND** once the agent signs in that day, the job is typed in on the next tick
 
 #### Scenario: At most one turn per tick
 
@@ -709,6 +875,21 @@ interrupted by a pod restart (the agent was killed before it could append a term
 is an expected lifecycle event rather than a silently-hung run. The scheduler SHALL close such a run
 out silently — record it as handled so later ticks do not revisit it — and inject nothing. The
 dead-man remains for runs that started during the current boot and genuinely stopped reporting.
+
+The run log SHALL stay bounded: once it passes 1 MB the pod-agent SHALL rewrite it (at most hourly,
+and on the first scheduler tick after a pod-agent start) keeping only the last 20 runs of each job,
+with every event of a kept run, atomically (temp file + rename) and carrying over any line appended
+while it worked. A job's newest run SHALL always be kept, so `podway schedule list` never loses a
+job's last run, lateness or result. Readers of the log (`podway job start | done`, `podway schedule
+list`) SHALL be linear in its size; `podway job start | done` SHALL drop script/agent events before
+parsing, since only chat runs can be open for the agent.
+
+#### Scenario: A huge run log is compacted on the next tick
+
+- **WHEN** `ops-runs.jsonl` holds 100k lines from every-minute `--exec` jobs
+- **THEN** the next scheduler tick SHALL rewrite it to the last 20 runs per job in well under 2 s,
+  keeping each job's newest run and any half-written last line
+- **AND** `podway job start` and `podway job done` on such a log SHALL finish in under 2 s
 
 #### Scenario: Started run is logged
 
@@ -776,6 +957,12 @@ network, auth) SHALL leave `~/work` exactly as it was.
 - **WHEN** a clone is requested with the overwrite opt-in for a pod whose `~/work` already contains files
 - **THEN** the existing contents of `~/work` SHALL be replaced with the repository and the request SHALL
   report success
+- **AND** a plain (non-mount) `~/work/node_modules` — the old project's dependencies — SHALL be removed;
+  only the env's prebuilt `node_modules` bind mount SHALL be left in place
+- **AND** because the running agent still holds the old project's context (and its remote-control
+  session still advertises the old repo), the pod SHALL respawn the primary agent's pane the way
+  `/agent/restart` does, re-link remote control, and type one line telling it `~/work is now <owner/repo>;
+  the previous project's context is stale.` A clone into an EMPTY `~/work` SHALL NOT restart the agent
 
 #### Scenario: A failed forced clone preserves existing work
 
@@ -1007,6 +1194,90 @@ surfaced as "needs you".
 
 - **WHEN** the agent shows a confirmation the platform cannot safely answer on the owner's behalf
 - **THEN** the pod surfaces it as a "needs you" state so the owner decides, rather than hanging
+
+### Requirement: A stuck agent is unstuck automatically, and the owner is emailed only when it can't be
+
+Owners rarely open the cockpit, so the pod SHALL fix a wedged Claude agent itself and tell the owner
+only what it cannot fix (incident: The Observatory, 2026-11-25 → 30 — the greeter's resume-time
+`/remote-control` opened the "Disconnect this session / Show QR code / Continue" menu, the session file
+had not yet reported the dialog while the old bridge id was still on disk, so the greeter declared
+success and left the menu open; for 5 days the Claude app showed "thinking…" and every message was lost).
+
+- The greeter SHALL NOT type `/remote-control` into a Claude whose own session file (matched to the
+  greeted tmux pane, so an added Claude's link never counts) already reports a Remote Control link: on a
+  linked session the command only opens the Remote Control menu, which can render after the greeter has
+  looked away (emailprices.com, 2026-12-01: the resume watch re-ran the greeter after an incusd hang and
+  left the menu open 6 min). A dead link whose id persists is re-linked by the heartbeat restore
+  (disconnect first).
+- The greeter SHALL judge `/remote-control` from the pane as well as the session file: while the
+  Remote Control menu is on screen it answers it (Enter = Continue) and does not count remote control as
+  linked until the menu is gone.
+- While the Remote Control menu is open, /healthz SHALL report `agentWaitingFor: "remote control menu"`
+  (not the CLI's "dialog open"), and the dashboard SHALL show it as Idle ("Remote Control menu open,
+  closing it"), never "Needs you — asking to approve a command".
+- The Remote Control menu (recognized by "Disconnect this session" + "Esc to continue" or, from claude
+  2.1.332, "Esc to close" — never the
+  first-time consent modal, where Esc declines remote control) left open and unchanged for 60 s SHALL be
+  closed with Esc (re-checked just before the key, confirmed closed after), at most 4 times an hour per
+  agent; each close is reported as a self-repair (a `pod_repaired` event, reason `unstuck:rc-menu`).
+- A turn that has shown "busy" (with "esc to interrupt") for 15 min with no new transcript entry in any
+  session, subagents included, and no menu up, SHALL be restarted with the `--continue` respawn and given
+  a resume turn — at most once an hour and twice in 2 h (event reason `restarted:stalled`).
+- The pod SHALL never press keys on a question (AskUserQuestion), a permission prompt, or an unknown
+  screen. It raises an owner alert — the health issue `agent-stuck:<agent>:<issue>` — when an unknown
+  screen has been open 10 min (`unknown-screen`), when the Remote Control menu keeps reopening past its
+  hourly cap (`menu-loop`), or when a turn freezes again and the restart budget is spent (`stalled`). The
+  alert clears when its cause does. Questions and permission prompts are never alerted (they reach the
+  owner's Claude app).
+- An agent that is not signed in is never stuck: Claude's Login / paste-code screen, the theme picker and
+  other first-run screens are not "unknown", and the pod raises no `agent-stuck:` issue for an agent that
+  is not signed in. The control plane SHALL also send no `agent_stuck` event or email for a pod with no
+  `authedAt` (guards pods on an older bundle). (2026-11-30: three owners who had not signed in yet were
+  emailed "Claude is stuck".)
+- The control plane SHALL turn an `agent-stuck:` issue into one `agent_stuck` pod event and one owner
+  email per pod and issue per 24 h: what is wrong, that Podway tried and could not fix it, one line on
+  what to do, and a button to the pod's terminal. **Edition:** without a mail sender (self-host) only the
+  event and the cockpit issue appear.
+
+#### Scenario: The Remote Control menu the greeter opened is closed
+
+- **WHEN** the greeter types `/remote-control` on a session whose bridge id is already on disk and the
+  session file has not yet reported the dialog
+- **THEN** the greeter answers the menu it sees on screen and the agent is left at its prompt
+
+#### Scenario: The greeter never reopens the menu on a linked Claude
+
+- **WHEN** the greeter runs (boot, resume, restart) and the Claude in its pane already reports a Remote
+  Control link
+- **THEN** it types no `/remote-control`, counts remote control as active, and the menu never opens
+
+#### Scenario: A lingering Remote Control menu is closed after a minute, not before
+
+- **WHEN** the Remote Control menu has been open and unchanged for 60 s
+- **THEN** the pod presses Esc once and records the fix; before 60 s, or while the screen is changing,
+  it does nothing
+
+#### Scenario: A question is never answered and never emailed
+
+- **WHEN** the agent shows an AskUserQuestion box for any length of time
+- **THEN** the pod sends no keys and raises no owner alert
+
+#### Scenario: An unknown screen reaches the owner once
+
+- **WHEN** an unrecognized screen has blocked the agent for 10 min
+- **THEN** the pod raises `agent-stuck:<agent>:unknown-screen` and the owner gets one email (not another
+  for the same issue within 24 h) linking to the pod's terminal
+
+#### Scenario: A pod waiting for its first sign-in is not stuck
+
+- **WHEN** Claude shows its Login screen ("Paste code here if prompted") for hours on a pod never signed in
+- **THEN** no `agent-stuck:` issue is raised and the owner gets no stuck email
+
+#### Scenario: A frozen turn is restarted once, then handed to the owner
+
+- **WHEN** a turn freezes for 15 min
+- **THEN** the pod restarts the agent with `--continue`; **WHEN** it freezes again within the restart
+  budget, **THEN** it does not restart again and raises `agent-stuck:<agent>:stalled` instead
 
 ### Requirement: A context-overflowed agent is recovered automatically
 
@@ -1279,6 +1550,21 @@ than always answering as if an attempt were accepted.
 - **THEN** doctor SHALL NOT report it as a confirmed failure and SHALL NOT translate a historical
   session URL or the pre-`rcState` heuristic into a false `down`/`active` claim
 
+#### Scenario: An unknown RC state that never resolves is reported
+
+- **GIVEN** each agent on `/healthz` carries `rcStateSince` (epoch ms of its last `rcState` change), and Claude's
+  `rcState` has been `unknown` for 15 minutes or more on a login that can run remote control (`rcCapable` not false)
+- **WHEN** `podway doctor` runs
+- **THEN** it SHALL report `remote-control-unconfirmed` (warn, "Remote control not confirmed for N min"), and
+  `--fix` SHALL try the same restore as for `down` and report `fixed` from the re-read state; an `unknown` younger
+  than 15 minutes (early boot) or on a login that cannot run RC SHALL stay silent
+
+#### Scenario: An added Claude on a pod whose main agent is Codex
+
+- **GIVEN** the pod's main agent is Codex (so there is no greeter) and its pod-spec says `agentAuth: setup-token`
+- **WHEN** `/healthz` reports the added Claude
+- **THEN** its `rcCapable` SHALL be false, read from the pod-spec, not defaulted to true (test:2, 2026-11-04)
+
 ### Requirement: The greeter does not attempt remote-control against a logged-out agent
 
 Enabling remote control types `/remote-control` into the agent and waits for a success signal. When
@@ -1370,7 +1656,13 @@ this, `podway bug --help` filed a real bug report and `msg send <pod> --help` wo
 
 `podway schedule add` SHALL accept exactly one of `--exec "<shell>"` (script job), `--prompt-file <path>`
 (agent job) or `--do "<text>"` (chat job), with the existing calendar flags. A script job SHALL run on time
-without waiting for the agent and SHALL message the agent only on a non-zero exit or timeout. An agent job
+without waiting for the agent and SHALL message the agent only on a non-zero exit or timeout. Exit code 75 from
+a script job means "needs attention", not failure: the run SHALL be logged with event `attention`, and SHALL
+send `🔔 <job name>: <first non-empty output line, ≤200 chars>` plus the log path on EVERY such run; it SHALL
+NOT count toward a failing streak, the `job-alert-held` age, or failure alerts, and SHALL end a failing streak.
+A failing streak SHALL suppress only repeats of the same error (digits ignored); a different error notifies.
+Held notices for one job coalesce into one line showing the latest text and a count, attention notices
+separately from failure notices, so neither overwrites the other. An agent job
 SHALL run as a separate headless agent process with the file as its prompt, SHALL NOT type into the main
 session, and SHALL post one summary line when it ends unless its result is `OK`. A chat job keeps today's
 behavior, with a one-line trigger. Every run SHALL be logged with its scheduled and started time.
@@ -1389,6 +1681,13 @@ behavior, with a one-line trigger. Every run SHALL be logged with its scheduled 
 - **WHEN** a job is added with `--every 60 --exec "curl -fsS …"` and the agent is busy
 - **THEN** it runs on time, nothing appears in the chat, and a failed call sends one short message
 
+#### Scenario: A watcher reports an event with exit 75
+
+- **WHEN** an `--exec` watcher exits 75 with `New order #12` as its first output line, twice in a row, and
+  once more right after a failing run
+- **THEN** each run types `🔔 <name>: New order #12 Log: …` (never "Script … failed"), is logged as
+  `attention`, and no failure alert or `job-alert-held` is raised for it
+
 #### Scenario: A daily AI routine
 
 - **WHEN** a job is added with `--at 08:30 --prompt-file ~/ops/daily-routine.md`
@@ -1399,3 +1698,47 @@ behavior, with a one-line trigger. Every run SHALL be logged with its scheduled 
 
 - **WHEN** a chat job waits 30 minutes on a busy session
 - **THEN** it is typed in as today; script and agent jobs never use this fallback
+
+### Requirement: The pod reports update holds
+
+`/healthz` SHALL report `updateHolds: [{ reason, since, until }]` — every active hold, so the control plane
+can keep automatic updates off a pod whose work an update restart would kill. Explicit holds live in
+`~/.podway/update-holds.json` (written by `podway hold`, so they survive a pod-agent restart); a hold
+SHALL count only before its `until`, never more than 24 hours after its `since`, and — when it names a
+holder `pid` — only while that process is alive, so a crashed or killed holder releases it. A scheduled
+background run (`exec` / `agent` kind) SHALL hold updates while it is in flight, with the job's name as
+the reason and its run timeout as `until`. A malformed or missing hold file SHALL mean no holds and never
+break `/healthz`.
+
+#### Scenario: A holder process dies
+- **WHEN** the process named by a hold's `pid` is no longer alive
+- **THEN** `/healthz` SHALL NOT report that hold
+
+#### Scenario: A scheduled script is running
+- **WHEN** an `exec` job's run has started and not finished
+- **THEN** `/healthz` SHALL report a hold named after the job, and none once the run ends
+
+
+### Requirement: /healthz reports the app bundle in use
+
+`/healthz` SHALL include `bundleId`: the content of `/usr/local/lib/podway/current/VERSION` (a 16-hex
+content ID, or `image` for an image's own files saved by the first bundle install), read ONCE when the process
+starts (so the old process never reports a bundle switched in before its restart),
+or null when the image has no releases. The control plane SHALL accept only those forms and store the value
+on the pod (`pods.bundle_id`).
+
+#### Scenario: A pod on an image without bundles
+- **WHEN** `/usr/local/lib/podway/current/VERSION` does not exist
+- **THEN** `/healthz` reports `bundleId: null`
+
+### Requirement: The autopilot follows the owner's wake schedule and question setting
+
+The pod-agent's autopilot (`autopilot.ts`) SHALL read `relentless.schedule` and `relentless.questions` from
+the live pod spec and decide wakes, picks and defers with `@podway/shared/wake-schedule` — the same code the
+dashboard uses for its summary and worked example — as specified in `relentless/spec.md`. Either key absent
+or unparseable SHALL mean the previous behaviour exactly (the fixed back-off; pick iff `autopick`, defer iff
+`wake`), so a pod whose dashboard never saved the new setting is unchanged.
+
+#### Scenario: No saved schedule
+- **WHEN** the spec's `relentless` block has only `hold`, `wake`, `autopick`
+- **THEN** wakes SHALL come 20 idle minutes, then 20, 40, 80, 160 minutes, then every 4 hours, every day

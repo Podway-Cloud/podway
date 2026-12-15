@@ -159,16 +159,43 @@ add() {
 
 # ---- checks ---------------------------------------------------------------
 
+# The pod-agent answers every other check. When it is down, each of those used to return 0 on the failed
+# curl, and doctor said "no problems found" on a pod with no health reporting at all (135 OOM kills of
+# podway-agent.service in 30 days, 2026-11-05). Say so, loudly, and restart it with --fix.
+AGENT_UP=1
+check_pod_agent() {
+  curl -fsS -m 5 "$AGENT_URL/healthz" >/dev/null 2>&1 && return 0
+  AGENT_UP=0
+  local fixed=false
+  if [ "$FIX" = 1 ] && sudo -n true 2>/dev/null; then
+    sudo -n systemctl restart podway-agent >/dev/null 2>&1 || true
+    local n=0
+    while [ $n -lt 20 ]; do
+      curl -fsS -m 3 "$AGENT_URL/healthz" >/dev/null 2>&1 && { fixed=true; AGENT_UP=1; break; }
+      sleep 1; n=$((n + 1))
+    done
+  fi
+  local why=""
+  [ "$(systemctl show podway-agent -p Result --value 2>/dev/null)" = "oom-kill" ] &&
+    why=" It was last stopped for running out of memory; if that keeps happening, resize the pod."
+  add "pod-agent-unreachable" "critical" "The pod's health service isn't answering" \
+      "podway-agent does not answer on $AGENT_URL, so nothing on this pod is being watched or reported.$why 'podway doctor --fix' restarts it." "$fixed" false \
+      "The service that watches this pod is not answering, so problems are not reported or repaired.$why Use Repair below to restart it."
+}
+
 check_codex_runtime() {
   has_agent codex || return 0
   [ -f "$CODEX_AUTH" ] || return 0                       # not signed in: nothing to run
   [ -x "$CODEX_SA_DEST/current/codex" ] && return 0      # present: pass
   local fixed=false
   if [ "$FIX" = 1 ] && [ -d "$CODEX_SA_STAGING" ]; then
-    mkdir -p "$(dirname "$CODEX_SA_DEST")"
-    if cp -a "$CODEX_SA_STAGING" "$CODEX_SA_DEST" 2>/dev/null; then
+    # Same seed as init.sh: copy the CONTENTS (`cp -a SRC DST` onto an existing DST nests it as
+    # DST/standalone), relative `current`, owned by the home volume's owner (dev), as init.sh does.
+    rm -rf "$CODEX_SA_DEST/standalone"; mkdir -p "$CODEX_SA_DEST"
+    if cp -a "$CODEX_SA_STAGING/." "$CODEX_SA_DEST/" 2>/dev/null; then
       local rel; rel=$(ls -1 "$CODEX_SA_DEST/releases/" 2>/dev/null | head -1)
       [ -n "$rel" ] && ln -sfn "releases/$rel" "$CODEX_SA_DEST/current"
+      chown -R "$(stat -c %u:%g "$HOME_DIR")" "$(dirname "$CODEX_SA_DEST")" 2>/dev/null || true
       [ -x "$CODEX_SA_DEST/current/codex" ] && fixed=true
     fi
   fi
@@ -277,7 +304,31 @@ check_remote_control() {
   # established either way) — not a confirmed problem, so — matching this script's own "green is
   # empty" rule (see the header comment) — say nothing rather than raise a low-confidence finding that
   # would just add noise most of the time.
-  [ "$state" = "unknown" ] && return 0
+  # …but an "unknown" that never resolves is a problem doctor used to hide (test:2 sat at unknown for 2+ h
+  # after a bundle switch, "no problems found", 2026-11-04). Past 15 min on an RC-capable login it is a
+  # finding, and --fix tries the same restore as "down". A login that cannot run RC (setup-token / API
+  # key, rcCapable false) stays silent: the cockpit already says why.
+  if [ "$state" = "unknown" ]; then
+    local mins; mins=$(echo "$h" | python3 -c '
+import sys, json, time
+try: d = json.load(sys.stdin)
+except Exception: print(0); sys.exit()
+a = next((x for x in d.get("agents", []) if x.get("id") == "claude-code"), None) or {}
+since = a.get("rcStateSince")
+print(int((time.time() * 1000 - since) / 60000) if a.get("rcCapable", True) and isinstance(since, (int, float)) else 0)
+' 2>/dev/null)
+    [ "${mins:-0}" -ge 15 ] 2>/dev/null || return 0
+    local ufixed=false
+    if [ "$FIX" = 1 ]; then
+      curl -fsS -m 20 -X POST "$AGENT_URL/agent/rc-restore" -H 'Content-Type: application/json' -d '{}' >/dev/null 2>&1 || true
+      sleep 4
+      local hu; hu=$(curl -fsS -m 5 "$AGENT_URL/healthz" 2>/dev/null)
+      [ -n "$hu" ] && [ "$(_rc_state "$hu")" = "active" ] && ufixed=true
+    fi
+    add "remote-control-unconfirmed" "warn" "Remote control not confirmed for $mins min" \
+        "Claude is signed in, but no remote-control session has been seen for $mins minutes, so the Claude app may not reach this pod. Running doctor with --fix tries to restore it." "$ufixed"
+    return 0
+  fi
   # state == "down": a valid login, RC confirmed unavailable, not yielded — the one state --fix may
   # repair. Re-read the classifier after attempting (never declare success from mere submission).
   local fixed=false
@@ -378,42 +429,6 @@ except Exception: print("no")' 2>/dev/null)
       "Your app isn't responding on its preview port. Podway restarts it automatically; use Repair below if it stays down."
 }
 
-check_startup_procs() {
-  # Startup procs (`podway startup add`) the supervisor BACKED OFF on. --fix recovers each via the
-  # pod-agent: POST /startup restart clears the cap, kills any port-holding survivor (the EADDRINUSE
-  # crash-loop), and respawns on the latest code. Runs BEFORE import_agent_issues so a successful
-  # recovery also clears the (now stale) healthz finding — no "restart the pod" dead-ends.
-  local json; json=$(curl -fsS -m 5 "$AGENT_URL/healthz" 2>/dev/null) || return 0
-  local slugs; slugs=$(printf '%s' "$json" | python3 -c '
-import json,sys
-try: d=json.load(sys.stdin)
-except Exception: sys.exit(0)
-for t in d.get("repairGaveUp") or []:
-    if isinstance(t,str) and t.startswith("startup:"):
-        s=t[len("startup:"):]
-        if s and s!="dev-server": print(s)' 2>/dev/null)
-  [ -n "$slugs" ] || return 0
-  [ "$FIX" = 1 ] || return 0   # without --fix, import_agent_issues already surfaces the finding + fix hint
-  while IFS= read -r slug; do
-    [ -n "$slug" ] || continue
-    curl -fsS -m 30 -X POST "$AGENT_URL/startup" -H 'Content-Type: application/json' \
-      -d "$(printf '{"action":"restart","slug":"%s"}' "$slug")" >/dev/null 2>&1 && sleep 3
-    local still; still=$(curl -fsS -m 5 "$AGENT_URL/healthz" 2>/dev/null | python3 -c '
-import json,sys
-s=sys.argv[1]
-try: d=json.load(sys.stdin)
-except Exception: print("yes"); sys.exit(0)
-print("no" if ("startup:"+s) not in (d.get("repairGaveUp") or []) else "yes")' "$slug" 2>/dev/null)
-    if [ "$still" = "no" ]; then
-      add "startup-$slug-recovered" "warn" "'$slug' was recovered" \
-        "It had been backing off; a clean restart cleared the stuck instance and brought it back on the latest code." true
-    fi
-    # If it still won't stay up, import_agent_issues surfaces the "keeps failing" finding — no dup here.
-  done <<EOF
-$slugs
-EOF
-}
-
 check_stale_setup_lock() {
   # The REAL stale case is running-WITHOUT-done: setup crashed, and every agent boot
   # then burns up to 10 minutes waiting for a marker that will never arrive.
@@ -436,20 +451,30 @@ check_env_layer() {
   # onto the volume at first boot. When that copy is missing the pod LOOKS fine and
   # the agent silently has none of its environment's skills — invisible until
   # someone tries to use one.
-  local src=/etc/podway/claude
+  local src=${PODWAY_ENV_LAYER:-/etc/podway/claude}
   [ -d "$src/skills" ] || return 0
   local want; want=$(find "$src/skills" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | wc -l)
   [ "${want:-0}" -gt 0 ] || return 0
+  # A skill counts when it is in ~/.claude/skills OR the repo's own .claude/skills. Counting only the repo's
+  # folder when it existed read 1 of 10 on ogo.co.il prod (its own site-copy skill), whose 10 env skills
+  # were all in ~/.claude, and Repair would have copied them into the owner's repo (2026-11-13).
   local dest="$HOME_DIR/.claude"
-  [ -d "$HOME_DIR/work/.claude/skills" ] && dest="$HOME_DIR/work/.claude"
-  local have; have=$(find "$dest/skills" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | wc -l)
+  env_skills_have() {
+    local n=0 d
+    for d in "$src"/skills/*/; do
+      d=$(basename "$d")
+      { [ -d "$HOME_DIR/.claude/skills/$d" ] || [ -d "$HOME_DIR/work/.claude/skills/$d" ]; } && n=$((n+1))
+    done
+    echo "$n"
+  }
+  local have; have=$(env_skills_have)
   [ "${have:-0}" -ge "$want" ] && return 0
   local fixed=false
   if [ "$INVASIVE" = 1 ]; then
     mkdir -p "$dest"
     if backup_then "$dest/skills"; then
       cp -r "$src/." "$dest/" 2>/dev/null
-      have=$(find "$dest/skills" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | wc -l)
+      have=$(env_skills_have)
       [ "${have:-0}" -ge "$want" ] && fixed=true
     fi
   fi
@@ -484,6 +509,50 @@ check_dependencies() {
   fi
   add_invasive "dependencies-missing" "warn" "The project's dependencies aren't installed" \
       "package.json is present but node_modules is not, so the app can't start." "$fixed"
+}
+
+# Everything under ~/.podway is the pod user's. Older pod-agents (root) created ~/.podway/jobs as root, and every
+# `podway job start` then failed with Permission denied (emailprices.com, 2026-11-23). Doctor runs as dev and may
+# have no sudo (egress-locked pods), so --fix asks the pod-agent (root) to hand the files back.
+check_podway_ownership() {
+  local dir="$HOME_DIR/.podway" uid=${PODWAY_UID:-$(id -u)} gid=${PODWAY_GID:-$(id -g)}
+  [ -d "$dir" ] || return 0
+  probe() { find "$dir" -xdev \( ! -uid "$uid" -o ! -gid "$gid" \) -print 2>/dev/null | wc -l; }
+  local n; n=$(probe)
+  [ "${n:-0}" -gt 0 ] || return 0
+  local fixed=false
+  if [ "$FIX" = 1 ] && [ "$AGENT_UP" = 1 ]; then
+    curl -fsS -m 30 -X POST "$AGENT_URL/podway-ownership" >/dev/null 2>&1 || true
+    [ "$(probe)" -eq 0 ] && fixed=true
+  fi
+  add "podway-dir-not-owned" "warn" "Some of Podway's own files belong to root" \
+      "$n entries under ~/.podway are not owned by $(id -un 2>/dev/null || echo dev), so podway commands (job start, schedule) fail with Permission denied. 'podway doctor --fix' hands them back." "$fixed" false \
+      "Some of Podway's own files on this pod belong to the wrong user, so scheduled jobs can fail to start. Use Repair below to fix them."
+}
+
+# The system disk `/`: packages, logs and caches live there, not on the home volume. Same id as the
+# pod-agent's finding, so a --fix here replaces it.
+check_root_disk() {
+  local pct; pct=$(df -P / 2>/dev/null | awk 'NR==2{gsub("%","",$5); print $5}')
+  [ -n "${pct:-}" ] || return 0
+  local free_pct=$((100 - pct))
+  [ "$free_pct" -ge "$DISK_WARN_PCT" ] && return 0
+  local fixed=false
+  if [ "$FIX" = 1 ] && sudo -n true 2>/dev/null; then
+    # Package and log caches only — never anything a user or app keeps.
+    sudo -n apt-get clean >/dev/null 2>&1 || true
+    sudo -n journalctl --vacuum-size=100M >/dev/null 2>&1 || true
+    sudo -n rm -rf /root/.npm/_cacache /root/.cache/pnpm /var/cache/apt/archives/*.deb 2>/dev/null || true
+    # Old app-bundle releases + CLI parts (the previous release only once its rollback window is over or the
+    # disk is low): ~1.3 GB on a pod whose post-update cleanup never ran.
+    sudo -n podway-bundle-apply gc >/dev/null 2>&1 || true
+    local after; after=$(df -P / | awk 'NR==2{gsub("%","",$5); print $5}')
+    [ $((100 - after)) -ge "$DISK_WARN_PCT" ] && fixed=true
+  fi
+  local sev="warn"; [ "$free_pct" -lt 5 ] && sev="critical"
+  add "root-disk-low" "$sev" "The system disk is low (${free_pct}% free)" \
+      "The system disk (/) holds packages and logs; installs and logging fail when it fills. 'podway doctor --fix' clears package and log caches." "$fixed" false \
+      "The pod's system disk is nearly full, so package installs and logs start failing. Use Repair below to clear package and log caches."
 }
 
 check_disk() {
@@ -521,16 +590,24 @@ import json,sys
 try: d=json.load(sys.stdin)
 except Exception: sys.exit(0)
 for i in d.get("issues") or []:
+    detail = (i.get("detail") or "")
+    ev = i.get("evidence") or ""
+    if ev:  # a crash loop: exit code + last log lines, on one line (doctor output is line-based)
+        detail += " Evidence: " + " ⏎ ".join(l for l in ev.splitlines() if l)
     print("|".join([i.get("id",""), i.get("severity","warn"),
                     (i.get("title") or "").replace("|"," "),
-                    (i.get("detail") or "").replace("|"," "), "false", "false"]))' 2>/dev/null)
+                    detail.replace("|"," ").replace("\n"," "), "false", "false",
+                    (i.get("detail") or "").replace("|"," ").replace("\n"," ")]))' 2>/dev/null)
   [ -n "$lines" ] || return 0
   while IFS= read -r l; do [ -n "$l" ] && FOUND+=("$l"); done <<<"$lines"
 }
 
 # Findings the pod already knows about come first; our own checks add to them and
 # may mark theirs fixed by id.
-check_startup_procs   # --fix recovers a backed-off startup proc BEFORE we import the (now-stale) finding
+check_pod_agent       # FIRST: every check below asks the pod-agent; a dead one must not read as healthy
+# No check_startup_procs (alerts option B, 2026-11-15): --fix used to restart an agent's backed-off
+# `podway startup` job and report "recovered" — a fake fix for a job that exits at once. Those jobs are
+# the agent's to fix (podway messages it once); import_agent_issues still reports them, unfixed.
 import_agent_issues
 check_codex_runtime
 check_codex_daemon
@@ -543,6 +620,8 @@ check_env_layer
 check_credentials
 check_dependencies
 check_disk
+check_root_disk
+check_podway_ownership
 
 # ---- report ---------------------------------------------------------------
 

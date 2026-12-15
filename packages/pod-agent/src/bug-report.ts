@@ -62,10 +62,14 @@ export function buildReport(input: ReportInput, bundle: Record<string, string>, 
   const area = (REPORT_AREAS as readonly string[]).includes(input.area) ? (input.area as ReportArea) : "other";
   const clean: Record<string, string> = {};
   for (const [k, v] of Object.entries(bundle)) clean[k] = scrub(String(v ?? ""), secretValues);
+  const summary = scrub(input.summary, secretValues);
+  let detail = scrub(input.detail ?? "", secretValues);
+  // The summary is capped for the triage list; a longer one keeps its full text in detail.
+  if (summary.length > 300) detail = detail ? `${summary}\n\n${detail}` : summary;
   const report: Report = {
-    summary: scrub(input.summary, secretValues).slice(0, 300),
+    summary: summary.slice(0, 300),
     area,
-    detail: scrub(input.detail ?? "", secretValues).slice(0, 4000),
+    detail: detail.slice(0, 4000),
     source: input.source,
     at,
     bundle: clean,

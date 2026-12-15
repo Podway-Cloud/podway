@@ -1,4 +1,4 @@
-export const LANDING_VARIANTS = ["outcomes", "agent-computer", "agent-home", "selfhost"] as const;
+export const LANDING_VARIANTS = ["outcomes", "agent-computer", "agent-home", "selfhost", "business"] as const;
 export type LandingVariant = (typeof LANDING_VARIANTS)[number];
 
 export const LANDING_EVENT_TYPES = [
@@ -176,7 +176,7 @@ export const COMPUTER_VS_SELFHOST_LANDING = {
   hypothesis:
     "Some visitors activate more when Podway is presented as an AI admin that runs and safely upgrades their self-hosted apps, rather than as a cloud computer for their coding agent.",
   variants: ["agent-computer", "selfhost"],
-  deliveryMode: "measured" as LandingDeliveryMode,
+  deliveryMode: "historical" as LandingDeliveryMode,
   allocation: { "agent-computer": 50, selfhost: 50 },
   fallbackVariant: "agent-computer",
   validationVariant: "agent-computer",
@@ -188,6 +188,58 @@ export const COMPUTER_VS_SELFHOST_LANDING = {
   cookie: {
     visitor: "pb_landing_visitor",
     variant: "pb_landing_computer_vs_selfhost_variant",
+    maxAgeSeconds: 60 * 60 * 24 * 90,
+  },
+} as const satisfies LandingExperimentDefinition;
+
+// Owner, 2026-10-26: the small-business landing (/business) becomes the homepage. A new id, because
+// a new variant is a material change. Business gets 100% by default; the admin split can move traffic
+// to the other two arms at any time. All three stay open on their own URLs.
+export const BUSINESS_ABC_LANDING = {
+  ...common,
+  id: "landing-business-abc-2026-10",
+  label: "Landing: small business vs agent computer vs self-host",
+  hypothesis:
+    "Small-business owners activate more when Podway is presented as an AI employee with its own computer, rather than as a cloud computer for a coding agent or a self-host admin.",
+  variants: ["business", "agent-computer", "selfhost"],
+  deliveryMode: "historical" as LandingDeliveryMode,
+  allocation: { business: 100, "agent-computer": 0, selfhost: 0 },
+  fallbackVariant: "business",
+  validationVariant: "business",
+  crawlerVariant: "business",
+  observationWindow:
+    "Minimum 14 full measured days and 100 eligible exposures per variant once traffic is split; treat this as an operational floor, not automatic statistical proof.",
+  minimumExposuresPerVariant: 100,
+  baseline: "The 2026-10 agent-computer vs selfhost measured A/B.",
+  cookie: {
+    visitor: "pb_landing_visitor",
+    variant: "pb_landing_business_abc_variant",
+    maxAgeSeconds: 60 * 60 * 24 * 90,
+  },
+} as const satisfies LandingExperimentDefinition;
+
+// Owner, 2026-11-10: the agent-computer landing (now on a white page) becomes the homepage again. A new id
+// and cookie, so returning visitors pinned to "business" by the old 90-day cookie get it too. The other two
+// arms stay open on their own URLs and in the admin split.
+export const COMPUTER_DEFAULT_LANDING = {
+  ...common,
+  id: "landing-computer-default-2026-11",
+  label: "Landing: agent computer (default) vs small business vs self-host",
+  hypothesis:
+    "Visitors activate more when Podway is presented as a computer that never sleeps for their AI agent, rather than as an AI employee for a small business or a self-host admin.",
+  variants: ["agent-computer", "business", "selfhost"],
+  deliveryMode: "measured" as LandingDeliveryMode,
+  allocation: { "agent-computer": 100, business: 0, selfhost: 0 },
+  fallbackVariant: "agent-computer",
+  validationVariant: "agent-computer",
+  crawlerVariant: "agent-computer",
+  observationWindow:
+    "Minimum 14 full measured days and 100 eligible exposures per variant once traffic is split; treat this as an operational floor, not automatic statistical proof.",
+  minimumExposuresPerVariant: 100,
+  baseline: "The 2026-10 business vs agent computer vs self-host A/B/C (business at 100%).",
+  cookie: {
+    visitor: "pb_landing_visitor",
+    variant: "pb_landing_computer_default_variant",
     maxAgeSeconds: 60 * 60 * 24 * 90,
   },
 } as const satisfies LandingExperimentDefinition;
@@ -224,10 +276,12 @@ export const LANDING_EXPERIMENTS = [
   AGENT_COMPUTER_LANDING_TAXONOMY_2026_08,
   AGENT_COMPUTER_LANDING,
   COMPUTER_VS_SELFHOST_LANDING,
+  BUSINESS_ABC_LANDING,
+  COMPUTER_DEFAULT_LANDING,
   SELFHOST_HOMEPAGE_CONTROL,
 ] as const satisfies readonly LandingExperimentDefinition[];
 
-export const ACTIVE_LANDING_EXPERIMENT = COMPUTER_VS_SELFHOST_LANDING;
+export const ACTIVE_LANDING_EXPERIMENT = COMPUTER_DEFAULT_LANDING;
 // Compatibility alias for call sites that only operate on the active acquisition experiment.
 export const LANDING_EXPERIMENT = ACTIVE_LANDING_EXPERIMENT;
 
@@ -314,6 +368,7 @@ export function crawlerLandingVariant(
 export function landingPreviewPath(variant: LandingVariant): string {
   if (variant === "selfhost") return "/selfhost";
   if (variant === "agent-computer") return "/agent-computer";
+  if (variant === "business") return "/business";
   return `/preview/landing/${variant}`;
 }
 
@@ -334,6 +389,10 @@ export const LANDING_VARIANT_META: Record<LandingVariant, { name: string; pitch:
   selfhost: {
     name: "Self-host",
     pitch: "The self-hosted admin, promoted to the homepage when pinned.",
+  },
+  business: {
+    name: "Small business",
+    pitch: "An AI employee with its own computer that does the office work while you sleep.",
   },
 };
 

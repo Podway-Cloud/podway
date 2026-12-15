@@ -82,6 +82,10 @@ export interface FreePodOffer {
   label: string;
 }
 export const FREE_POD_OFFERS: Record<string, FreePodOffer> = {
+  // Support restore (owner, 2026-12-13): a post-card-cutoff account that wrote to support gets its free
+  // Small back WITHOUT a card. Set by hand (user.free_offer), never claimed from a link. Exempt from the
+  // cutoff in freePodNeedsCard.
+  "support-restored": { ramGb: 2, cap: 10000, label: "Free pod · restored by support" },
   "selfhst-insider": { ramGb: 2, cap: 100, label: "Free for life · selfh.st insider" },
   "noted-jeremy": { ramGb: 4, cap: 100, label: "Free pod · Noted.lol partner" },
   "selfhst-ethan": { ramGb: 4, cap: 100, label: "Free pod · selfh.st partner" },
@@ -115,6 +119,12 @@ export const FREE_POD_OFFERS: Record<string, FreePodOffer> = {
       "creator-rsgm",
       "creator-brennan",
       "creator-phunky",
+      // 5 creators (owner, 2026-12-13; GTM outreach): same deal, and no card step (freePodNeedsCard).
+      "creator-webshanks",
+      "creator-pimylifeup",
+      "creator-mervin",
+      "creator-tonyteachestech",
+      "creator-kunaal",
     ].map((k) => [k, { ramGb: 4, cap: 1, label: "Free pod · Podway creator" }]),
   ),
 };
@@ -124,18 +134,22 @@ export function offerRamGb(offer: string | null | undefined): number {
   return (offer && Object.hasOwn(FREE_POD_OFFERS, offer) ? FREE_POD_OFFERS[offer]!.ramGb : 0);
 }
 
+/** The early-access free pod's size. The public offer (owner, 2026-11-23) is worded from it, ONE way:
+ * "During early access, one Small pod is free." (apps/web/lib/free-offer.ts). */
+export const EARLY_ACCESS_FREE_SIZE: PodSize = "s";
+
 /**
  * Grandfathered free pod (owner, 2026-10-12): an account created during early access keeps ONE free pod
- * for life — a Mini (a Small for an email- or selfhst-tile- lead) — even after it adds a card and pays for
+ * for life — a Small (create-wizard-v1, owner 2026-10-18; was a Mini) — even after it adds a card and pays for
  * more. Early access ends when PODWAY_EARLY_ACCESS_ENDED_AT (ISO date) is set; accounts created before it
  * stay grandfathered. Server-side only.
  */
-export function earlyAccessFreeGb(ref: string | null | undefined, createdAt: Date | null | undefined): number {
+export function earlyAccessFreeGb(_ref: string | null | undefined, createdAt: Date | null | undefined): number {
   if (!createdAt) return 0;
   const raw = typeof process !== "undefined" ? process.env?.PODWAY_EARLY_ACCESS_ENDED_AT : undefined;
   const ended = raw ? Date.parse(raw) : NaN;
   if (!Number.isNaN(ended) && createdAt.getTime() >= ended) return 0;
-  return LEAD_REF_PREFIXES.some((p) => ref?.startsWith(p)) ? LEAD_RAM_GB : POD_TIERS.mini.memoryGb;
+  return POD_TIERS[EARLY_ACCESS_FREE_SIZE].memoryGb;
 }
 
 /** The free pod's size (GB) an account gets for life: the bigger of its claimed offer and early access. */
@@ -143,9 +157,30 @@ export function freePodGb(u: { ref?: string | null; offer?: string | null; creat
   return Math.max(offerRamGb(u.offer), earlyAccessFreeGb(u.ref, u.createdAt));
 }
 
+/**
+ * The free pod needs a card (owner, 2026-12-13): an account created at or after
+ * PODWAY_FREE_POD_NEEDS_CARD_FROM (ISO date) can run nothing without a card on file — its free pod
+ * (freePodGb) is still free once the card is there. Unset = the old no-card budget. Server-side only.
+ * The "support-restored" offer and creator-* offers are exempt (their free pod runs with no card).
+ */
+export function freePodNeedsCard(createdAt: Date | null | undefined, offer?: string | null): boolean {
+  // Creator links skip the card step too (owner, 2026-12-13): the first account on a creator-* link.
+  if (offer === "support-restored" || offer?.startsWith("creator-")) return false;
+  const raw = typeof process !== "undefined" ? process.env?.PODWAY_FREE_POD_NEEDS_CARD_FROM : undefined;
+  const from = raw ? Date.parse(raw) : NaN;
+  return !Number.isNaN(from) && !!createdAt && createdAt.getTime() >= from;
+}
+
 /** The no-card RAM budget (GB) for an account with this first-touch ref (+ any claimed offer's free pod)
- * — what it may run, and what it runs for free. One rule for the launch gate (web) and billing (dunning). */
-export function noCardRamGb(ref: string | null | undefined, offerGb = 0): number {
+ * — what it may run, and what it runs for free. One rule for the launch gate (web) and billing (dunning).
+ * 0 for an account created after the card cutoff (freePodNeedsCard); a signed-out visitor passes `new Date()`. */
+export function noCardRamGb(
+  ref: string | null | undefined,
+  offerGb = 0,
+  createdAt?: Date | null,
+  offer?: string | null,
+): number {
+  if (freePodNeedsCard(createdAt, offer)) return 0;
   const lead = LEAD_REF_PREFIXES.some((p) => ref?.startsWith(p));
   return Math.max(ACCOUNT_RAM_GB, lead ? LEAD_RAM_GB : 0, offerGb);
 }

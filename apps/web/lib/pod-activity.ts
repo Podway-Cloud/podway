@@ -1,6 +1,6 @@
 "use server";
 
-import { classifyEvent, SEVERITY_RANK, type Severity } from "@podway/control-plane";
+import { classifyEvent, SEVERITY_RANK, updateFailureSuperseded, type Severity } from "@podway/control-plane";
 import { requireUser } from "./session";
 import { getPodService } from "./pod-service";
 import { dedupeRestartNoise } from "./activity-dedup";
@@ -63,6 +63,7 @@ export async function getPodActivity(slug: string): Promise<PodActivity | { erro
           e.unplanned &&
           !e.dismissedAt && // owner dismissed it → stays gone (server-side, cross-device)
           SEVERITY_RANK[e.severity] >= SEVERITY_RANK.warn &&
+          !updateFailureSuperseded(e, deduped) && // a later update succeeded → that failure is over
           now - new Date(e.at).getTime() < FRESH_MS,
       ) ?? null;
 

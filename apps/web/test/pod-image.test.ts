@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from "vitest";
-import { imageState, shortDigest, sameDigest, imageVersionLabel } from "@/lib/pod-image";
+import { imageState, shortDigest, sameDigest, imageVersionLabel, imageVersionName, releaseVersion } from "@/lib/pod-image";
 
 const pod = (over: Record<string, unknown> = {}) =>
   ({ provider: "incus", imageDigest: "abc", updatingSince: null, ...over }) as never;
@@ -91,5 +91,25 @@ describe("imageVersionLabel — version alongside the digest, never instead of i
   it("degrades sanely when the digest is unknown", () => {
     expect(imageVersionLabel("0.1.0", null)).toBe("v0.1.0");
     expect(imageVersionLabel(null, null)).toBe("—");
+  });
+});
+
+describe("releaseVersion — an older bundle never names the pod's release", () => {
+  // Prod, 2026-11-18 ("ogo.co.il dev"): image d4c4530f = 0.8.123 + quick-update bundle e0e14934 = 0.8.116,
+  // updating to image 97b9b00c = 0.8.124 (current bundle still 0.8.116). The Software row read
+  // "v0.8.116 → v0.8.116" because the bundle's version replaced the image's on both sides.
+  it("labels the 0.8.123 + bundle 0.8.116 → 0.8.124 update as v0.8.123 → v0.8.124", () => {
+    const from = imageVersionName(releaseVersion("0.8.123", "0.8.116"));
+    const to = imageVersionName(releaseVersion("0.8.124", "0.8.116"));
+    expect(`${from} → ${to}`).toBe("v0.8.123 → v0.8.124");
+  });
+  it("a bundle NEWER than the image does name the release", () => {
+    expect(releaseVersion("0.8.123", "0.8.125")).toBe("0.8.125");
+    expect(releaseVersion("0.8.77", "0.8.77.2")).toBe("0.8.77.2");
+  });
+  it("falls back to whichever side is known", () => {
+    expect(releaseVersion(null, "0.8.116")).toBe("0.8.116");
+    expect(releaseVersion("v0.8.123", undefined)).toBe("0.8.123");
+    expect(releaseVersion(null, null)).toBeNull();
   });
 });

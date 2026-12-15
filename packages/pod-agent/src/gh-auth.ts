@@ -262,7 +262,7 @@ export interface CloneOpts {
 export async function cloneRepo(
   repo: string,
   opts: CloneOpts = {},
-): Promise<{ ok: true; dest: string } | { ok: false; reason: "not-empty" | "invalid" }> {
+): Promise<{ ok: true; dest: string; replaced: boolean } | { ok: false; reason: "not-empty" | "invalid" }> {
   if (!REPO_RE.test(repo)) return { ok: false, reason: "invalid" };
   const work = opts.workDir ?? `${DEV_HOME}/work`;
   const entries = await readdir(work).catch(() => [] as string[]);
@@ -275,13 +275,31 @@ export async function cloneRepo(
   // node_modules is a BIND MOUNT (init.sh mounts the env's prebuilt deps there), so `rm` on it
   // fails "Device or resource busy" and aborted the whole overwrite (velsa). Skip it in the clear
   // AND the overlay — the mount stays put and the repo's files land around it. (`.git` is copied so
-  // the clone is a real working tree.)
+  // the clone is a real working tree.) It is only a mount when the env's deps matched: init.sh leaves
+  // a PLAIN dir when package.json drifted, and that one is the old project's deps — delete it.
   await runShell(
     `set -e; rm -rf '${work}/.podway-clone'; ` +
       `git clone --depth 1 '${url}' '${work}/.podway-clone'; ` +
+      `mountpoint -q '${work}/node_modules' || rm -rf '${work}/node_modules'; ` +
       `find '${work}' -mindepth 1 -maxdepth 1 ! -name .podway-clone ! -name node_modules -exec rm -rf {} +; ` +
       `find '${work}/.podway-clone' -mindepth 1 -maxdepth 1 ! -name node_modules -exec cp -a {} '${work}/' \\; ; ` +
       `rm -rf '${work}/.podway-clone'`,
   );
-  return { ok: true, dest: work };
+  return { ok: true, dest: work, replaced: entries.length > 0 };
+}
+
+/**
+ * After a clone that REPLACED a non-empty ~/work, the running agent still holds the old repo's
+ * context (and its remote-control session still advertises the old repo). Restart it and tell it.
+ * A clone into an empty workspace is a first clone — the agent is left alone.
+ */
+export async function onRepoCloned(
+  repo: string,
+  replaced: boolean,
+  deps: { restartAgent: () => Promise<void>; typeNote: (text: string) => Promise<void> },
+): Promise<boolean> {
+  if (!replaced) return false;
+  await deps.restartAgent();
+  await deps.typeNote(`~/work is now ${repo}; the previous project's context is stale.`);
+  return true;
 }

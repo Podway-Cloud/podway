@@ -12,10 +12,12 @@ import { ThemeProvider as NextThemesProvider } from "next-themes";
  * current look and lays the plumbing for the neutral `dark` and `light` themes
  * (added in later phases) plus a user-facing switcher.
  *
- * Three themes: "podway" (the default navy dark), "dark" (neutral), "light". The
- * dashboard re-themes; the marketing landing stays podway by design (it keeps the
- * legacy landing vars, which these themes don't touch). enableSystem stays OFF —
- * podway is a deliberate default, not "whatever the OS is".
+ * Three themes: "podway" (navy dark), "dark" (neutral), "light". The dashboard re-themes; the
+ * marketing landing keeps its own look (legacy landing vars, which these themes don't touch).
+ * enableSystem stays OFF — the default is a deliberate choice, not "whatever the OS is".
+ *
+ * Default: LIGHT (owner, 2026-10-27: new users start on white). Accounts created before that keep
+ * podway dark unless they chose a theme — LegacyThemePin in the dashboard layout stores it for them.
  */
 export const THEMES = ["podway", "dark", "light"] as const;
 export const THEME_LABELS: Record<(typeof THEMES)[number], string> = {
@@ -28,7 +30,7 @@ export default function ThemeProvider({ children }: { children: React.ReactNode 
   return (
     <NextThemesProvider
       attribute="data-theme"
-      defaultTheme="podway"
+      defaultTheme="light"
       themes={[...THEMES]}
       enableSystem={false}
       disableTransitionOnChange

@@ -1,47 +1,49 @@
 ---
-title: Your workspace and data
-description: Understand what Claude has in a pod, what survives a restart, and what still needs a backup.
+title: Pods, updates and data
+description: What a pod keeps, how it is updated, and what to back up.
 ---
 
-A pod is a private, project-scoped cloud computer. It gives Claude enough of a real machine to build
-and operate useful software without giving it your entire laptop.
+{/* Sources (checked 2026-11-26): components/pod-cockpit.tsx ("Include in pod updates", "Automatic app
+    updates", Suspend, "Delete this pod"); components/night-update-card.tsx (Settings → Updates). */}
 
-## What Claude can keep together
+## What a pod keeps
 
-- **The project:** source code, working notes, configuration, and repository history.
-- **The toolchain:** project packages and the language or framework tools supplied by the chosen
-  environment.
-- **Supporting software:** development servers, workers, Postgres, and other local services.
-- **Working data:** development databases, generated reports, and files stored in the persistent
-  workspace.
-- **The agent's context:** project instructions, skills, and the Claude session attached to the pod.
+Everything in the pod's **home folder** (the pod's main folder, `/home/dev`) is kept: your project,
+its data, installed project packages,
+the Postgres database, and the agent's login and memory. It survives restarts, updates and
+suspend/resume.
 
-Keeping these parts in one place is what lets Claude verify a complete result instead of handing you
-code that still needs to be assembled elsewhere.
+Outside the home folder, the pod resets on every restart: system packages installed by hand,
+the temporary folder (`/tmp`), and running programs. Claude knows this and keeps durable work in the home folder. Programs
+that must stay up become [startup commands](/docs/automation/services-and-processes).
 
-## What survives
+## Updates
 
-Files in the pod's home workspace survive a restart, suspension, and image update. Claude keeps the
-repository and important local data there.
+Podway improves the pod's base system regularly. When an update is ready, the pod's **Admin** tab
+shows it with a short note of what changed. **Update** restarts the pod on the new version and keeps
+everything in the home folder. A restart interrupts the agent's current session.
 
-Running processes do not survive by themselves. Tell Claude which application, worker, or helper
-must come back automatically; Podway can supervise those services and relaunch them after a restart.
-Scheduled work is stored durably as well, but it only runs while the pod is on.
+- **Night updates.** By default, idle pods update themselves between 03:00 and 05:00 your time, and
+  you get one email. Busy pods are skipped and retried the next night. Turn this off in the
+  dashboard's **Settings → Updates**.
+- **Auto-update per pod.** Turn **Include in pod updates** off on a pod's **Settings** tab (under **Advanced**) to skip
+  it in night and bulk updates. You then update it yourself.
+- **App updates are separate.** On an app pod, **Automatic app updates** updates the app itself, not
+  the pod's system. See [Hosting an app](/docs/hosting-an-app).
+- **Update hold.** A long job can hold off automatic updates so a restart doesn't kill it. Claude
+  does this for long tasks, and scheduled jobs do it while they run. A hold lasts at most 24 hours.
+  You can still update by hand; Podway warns you which job is running.
 
-Temporary files and changes to the underlying operating-system image may disappear after an update.
-Claude has live information about these boundaries and should choose a durable project-level setup
-when the result needs to last.
+## Suspend and delete
 
-## What to put in Git or another backup
+Pods run 24/7 and never sleep on their own. **Suspend** (on the **Admin** tab) stops the pod and
+everything on it, keeps its data, and costs $1 a month. **Resume** brings it back. **Delete this pod**
+removes the pod, its data and its custom domain for good. Before you delete, see
+[Your data and leaving](/docs/core-concepts/your-data).
 
-The persistent workspace is convenient state, not an independent backup. Commit and push valuable
-source changes. Export databases, uploaded files, generated reports, or other data that would be
-costly to recreate.
+## Back up what matters
 
-Deleting a pod removes its persistent workspace. Suspension does not.
-
-<Callout type="warning" title="A pod is not production hosting by default">
-  A pod is excellent for development, prototypes, internal tools, and small always-on workflows.
-  Use independently backed-up services when the application needs production availability,
-  compliance, or data guarantees beyond one project machine.
-</Callout>
+On podway.io, every pod's home folder is copied every night to separate storage, and app pods save a
+snapshot before every app upgrade. Podway restores a copy for you on request; see
+[Backups and restores](/docs/core-concepts/backups). Still push code to GitHub and export data that
+would be costly to recreate.

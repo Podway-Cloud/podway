@@ -1,0 +1,15 @@
+# wallabag per-app config for the shared app-admin engine (environments/_shared/app-admin).
+APP_PROJECT=wallabag
+APP_SERVICE=wallabag
+APP_IMAGE_VAR=WALLABAG_IMAGE
+# /login is rendered by Symfony + the database (the root only redirects there). First start runs
+# `composer install` + the schema install, so give it longer than the default 120 s.
+APP_HEALTH_URL=http://localhost:3000/login
+APP_HEALTH_RETRIES=100
+# Postgres is a SIDECAR so snapshots are a real pg_dump, not a tar of a live SQLite file.
+DB_TYPE=postgres
+DB_SERVICE=db
+DB_USER=wallabag
+DB_NAME=wallabag
+# Saved articles' downloaded images.
+APP_DATA_VOLUMES="images"

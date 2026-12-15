@@ -1,18 +1,20 @@
 import { redirect } from "next/navigation";
-import { requireApprovedUser } from "@/lib/access";
+import { catalogCopy } from "@/lib/app-catalog";
 import { getEnvironmentDetail } from "@/lib/environments";
-import { getPodService, isProvisioningEnabled, hostCapacity } from "@/lib/pod-service";
+import { getPodService, isProvisioningEnabled, hostCapacity, incusBoxList } from "@/lib/pod-service";
+import { isAdmin } from "@/lib/access-rules";
 import LaunchConfigure from "@/components/launch-configure";
 import DashboardPage from "@/components/dashboard-page";
 import HideSupportChat from "@/components/hide-support-chat";
-import { editionOss } from "@/lib/session";
-import { harnessEnabled } from "@/lib/agent-harness";
+import { editionOss, requireUser } from "@/lib/session";
 import { getBillingSummary } from "@/lib/billing-actions";
-import { accountRamCapGb } from "@/lib/account-limits";
-import { accountFreePodGb, accountOffer } from "@/lib/attribution";
+import { accountRamCapGb, freePodTaken } from "@/lib/account-limits";
+import { accountFreePodGb, accountMeta, accountOffer } from "@/lib/attribution";
 import { FREE_POD_OFFERS } from "@podway/shared";
 import { sanitizeRef } from "@podway/shared";
-import { POD_SIZES, type PodSize } from "@podway/shared/tiers";
+import { POD_SIZES, freePodNeedsCard, type PodSize } from "@podway/shared/tiers";
+import { agreementIdFrom, getLandingAgreement } from "@/lib/landing-agreement-store";
+import { catalogIntro } from "@/components/catalog-intro";
 
 export const dynamic = "force-dynamic";
 
@@ -27,19 +29,19 @@ export const metadata = { title: "New pod" };
 export default async function NewPodPage({
   searchParams,
 }: {
-  searchParams: Promise<{ env?: string; step?: string; from?: string; ref?: string; name?: string; size?: string }>;
+  searchParams: Promise<{ env?: string; step?: string; from?: string; ref?: string; name?: string; size?: string; agreement?: string; go?: string }>;
 }) {
-  const user = await requireApprovedUser();
-  const { env, step, from, ref: rawRef, name: rawName, size: rawSize } = await searchParams;
+  const user = await requireUser();
+  const { env, step, from, ref: rawRef, name: rawName, size: rawSize, agreement: rawAgreement, go } = await searchParams;
   if (!env) redirect("/dashboard/create");
   const detail = await getEnvironmentDetail(env);
   if (!detail) redirect("/dashboard/create");
   // Deep-link create (deeplink-onboarding, /start): pre-generate a pod name so the wizard opens
-  // fully prefilled — the user's only remaining decision is to confirm (Create is never
-  // auto-submitted). `ref` is the attribution source active for THIS launch, carried through to
+  // fully prefilled. Create is sent by itself only after a "Sign in and create" tap (go=1 + the saved
+  // draft from before sign-in); otherwise the user confirms. `ref` is the attribution source active for THIS launch, carried through to
   // launchPod; re-sanitized here since it arrived over a URL.
   const deeplink = from === "deeplink";
-  // Friendly, app-based default the user recognises ("my n8n"), not a random slug — and the
+  // Friendly, app-based default the user recognises ("my Baserow"), not a random slug — and the
   // wizard focuses + selects it so they can just type a new name. The durable pod slug is still
   // generated server-side at create; this is only the display name.
   // Deep link may preset a pod name (?name=…); otherwise the friendly "my <app>" default. Light
@@ -47,7 +49,11 @@ export default async function NewPodPage({
   const presetName = rawName?.trim().replace(/\s+/g, " ").slice(0, 60);
   // Every create path, not only deep links: an empty required name kept Next grey until the visitor
   // typed something (launch-readiness test on podway.io, 2026-10-13).
-  const initialName = presetName || `my ${detail.title}`;
+  const copy = catalogCopy(detail);
+  // A signed landing agreement (landing-agreement spec) names the pod after its role.
+  const agreementId = agreementIdFrom(rawAgreement);
+  const signedTitle = agreementId ? (await getLandingAgreement(agreementId).catch(() => null))?.agreement.title : undefined;
+  const initialName = presetName || signedTitle || copy.podName;
   const ref = sanitizeRef(rawRef);
   // A pricing card / campaign link can preselect a size (?size=m). Validate against the tier list;
   // LaunchConfigure floors it to the env's minSize. Unknown ⇒ ignored (env default stands).
@@ -67,13 +73,19 @@ export default async function NewPodPage({
   // on the Review step. `getBillingSummary()` is null when billing is off — then the wizard shows the
   // advertised signup-credit figure and no card prompt. Self-host has no per-pod price.
   const billing = oss ? null : await getBillingSummary();
+  // Card cutoff (shared/tiers.ts freePodNeedsCard): a no-card account created after it runs nothing until
+  // it adds a card; the wizard says "Add a card to start your free pod" and shows that pod as free.
+  const cardRequired =
+    !!billing && !billing.hasCard && billing.creditCents <= 0 && (await accountMeta(user.id)
+      .then((m) => freePodNeedsCard(m.createdAt, m.offer))
+      .catch(() => false));
 
   return (
     <DashboardPage
       backHref={detail.kind === "app" ? "/dashboard/create?tab=apps" : "/dashboard/create"}
       backLabel="Create a pod"
-      title={`New pod — ${detail.title}`}
-      intro={detail.kind === "app" ? detail.descriptionLong || undefined : undefined}
+      title={`New pod — ${copy.title}`}
+      intro={detail.kind === "app" ? catalogIntro(detail.descriptionLong) : undefined}
     >
       {/* On a phone the fixed support launcher sits on top of the wizard's sticky Next/Create
           button; hide it on small screens only (desktop keeps it). */}
@@ -82,6 +94,7 @@ export default async function NewPodPage({
         env={detail.name}
         secrets={detail.secrets}
         byoRepo={detail.byoRepo}
+        publicRepo={detail.publicRepo}
         minSize={detail.minSize}
         sizeNote={detail.sizeNote}
         appName={detail.kind === "app" ? detail.title : undefined}
@@ -90,20 +103,27 @@ export default async function NewPodPage({
         initialStep={step}
         ram={{ used: ram.usedGb, cap: ramCap, unlimited: ramCap === Infinity }}
         oss={oss}
-        t3Enabled={harnessEnabled("t3")}
         capacity={capacity}
         initialName={initialName}
         initialSize={initialSize}
         deeplink={deeplink}
+        // Design A: back from "Sign in and create" — the wizard sends the saved draft once, no second tap.
+        autoCreate={deeplink && go === "1"}
         refSource={ref ?? undefined}
+        agreementId={agreementId ?? undefined}
         billingEnabled={billing !== null}
         creditCents={billing?.creditCents ?? 0}
         hasCard={billing?.hasCard ?? false}
+        freePodTaken={await freePodTaken(user.id, user.email)}
         // A no-card account's cap IS its free-in-alpha budget (one Mini; one Small for an email-* lead).
-        // A carded account keeps its grandfathered free pod (billing.ts syncSubscription → freePodGb).
+        // A carded (or credited) account keeps its grandfathered free pod (billing.ts syncSubscription →
+        // freePodGb) — its higher cap is NOT free.
         freeRamGb={
-          ramCap === Infinity ? 0 : billing?.hasCard ? await accountFreePodGb(user.id).catch(() => 0) : ramCap
+          ramCap === Infinity ? 0 : cardRequired || billing?.hasCard || (billing?.creditCents ?? 0) > 0 ? await accountFreePodGb(user.id).catch(() => 0) : ramCap
         }
+        cardRequired={cardRequired}
+        // Admin-only box pin (multi-box-us): only with a second box, to put test pods on it. The action re-checks.
+        boxes={ramCap === Infinity && isAdmin(user.email) && user.emailVerified && incusBoxList().length > 1 ? incusBoxList() : undefined}
         freeOffer={await (async () => {
           const o = oss ? null : await accountOffer(user.id).catch(() => null);
           return o && Object.hasOwn(FREE_POD_OFFERS, o) ? FREE_POD_OFFERS[o] : undefined;

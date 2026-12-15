@@ -3,7 +3,7 @@
 import { useState } from "react";
 import { Eye, EyeOff } from "lucide-react";
 import { Input } from "@/components/ui/input";
-import { looksLikeEnvBlob, parseEnvBlob, type EnvPair } from "@/lib/env-paste";
+import { looksLikeEnvBlob, parsePastedEnv, type EnvPair } from "@/lib/env-paste";
 
 /**
  * Masked secret input with a show/hide eye toggle. Selects all on focus so a
@@ -24,7 +24,6 @@ export function SecretInput({
   placeholder,
   disabled,
   id,
-  autoComplete = "off",
   autoFocus,
   className,
   defaultShow = false,
@@ -38,8 +37,8 @@ export function SecretInput({
   onPasteEnv?: (pairs: EnvPair[]) => void;
   placeholder?: string;
   disabled?: boolean;
+  /** Never put the key name here: Safari reads ids, and a key like GOOGLE_PASSWORD made it a password field. */
   id?: string;
-  autoComplete?: string;
   autoFocus?: boolean;
   className?: string;
   /** Start revealed — when the owner already chose to see this value before editing it. */
@@ -47,6 +46,10 @@ export function SecretInput({
 }) {
   const [show, setShow] = useState(defaultShow);
   const hasValue = value.length > 0;
+  // Masked by a dots FONT (.secret-mask, globals.css) on a plain text field. type="password" (owner,
+  // 2026-11-16 and 11-20) and then -webkit-text-security (11-22) each made iOS Safari / Chrome / Bitwarden
+  // treat the field as a password and offer to save or generate one for every pasted secret.
+  const masked = !(show && hasValue);
   return (
     // ph-no-capture: the eye toggle can turn this into a PLAINTEXT field, so masking
     // by input type is not enough — session replay must never record this wrapper.
@@ -54,10 +57,19 @@ export function SecretInput({
       <Input
         id={id}
         // Empty always masks — a reveal only ever applies to what the user typed.
-        type={show && hasValue ? "text" : "password"}
-        className="pr-9"
+        type="text"
+        className={`pr-9 ${masked ? "secret-mask" : ""}`}
+        data-secret-masked={masked ? "true" : "false"}
+        // Password managers: this is not a login. (Bitwarden, 1Password, LastPass, Dashlane-style hints.)
+        data-bwignore="true"
+        data-1p-ignore="true"
+        data-lpignore="true"
+        data-form-type="other"
+        spellCheck={false}
+        autoCapitalize="none"
+        autoCorrect="off"
         placeholder={placeholder}
-        autoComplete={autoComplete}
+        autoComplete="off"
         autoFocus={autoFocus}
         value={value}
         disabled={disabled}
@@ -69,7 +81,7 @@ export function SecretInput({
           const text = e.clipboardData.getData("text");
           if (looksLikeEnvBlob(text)) {
             e.preventDefault();
-            onPasteEnv(parseEnvBlob(text));
+            onPasteEnv(parsePastedEnv(text));
           }
         }}
         // Select-all on focus (click or tab) so a paste replaces the value.

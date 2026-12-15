@@ -34,13 +34,18 @@ export function parseLoginPane(
   pane: string,
   urls: string[] = [],
 ): { value: string | null; exited: boolean } {
+  // Codex: the device code after the last device prompt, or — the browser login — the last ChatGPT
+  // authorize link (`urls`, pre-filtered by the caller), whichever attempt printed last.
+  const deviceIdx = agent === "codex" ? pane.lastIndexOf("codex/device") : -1;
+  const browserIdx = agent === "codex" ? pane.lastIndexOf("oauth/authorize") : -1;
   const promptIdx =
     agent === "codex"
-      ? pane.lastIndexOf("codex/device")
+      ? Math.max(deviceIdx, browserIdx)
       : Math.max(pane.lastIndexOf("Paste code"), pane.lastIndexOf("oauth/authorize"));
   const exited = promptIdx === -1 ? EXIT_RE.test(pane) : EXIT_RE.test(pane.slice(promptIdx));
   if (agent === "codex") {
     if (promptIdx === -1) return { value: null, exited: false };
+    if (browserIdx > deviceIdx) return { value: urls.length ? urls[urls.length - 1] : null, exited };
     const m = pane.slice(promptIdx).match(CODEX_CODE_RE);
     return { value: m ? m[0] : null, exited };
   }

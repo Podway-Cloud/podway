@@ -1,7 +1,7 @@
 schema: spec-driven
 
 context: |
-  Podway (podway.cloud): marketplace of one-click agent environments delivered as persistent
+  Podway (podway.io): marketplace of one-click agent environments delivered as persistent
   cloud pods running the UNMODIFIED official Claude Code / Codex CLIs on the user's own
   subscription. Terminology: "environment" = shareable definition (image + Claude config +
   repo + network policy); "pod" = running instance (container + persistent volume + lifecycle).

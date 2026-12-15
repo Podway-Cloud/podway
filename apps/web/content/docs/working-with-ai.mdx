@@ -1,0 +1,63 @@
+---
+title: Working with your AI
+description: Direct your pod from the Claude or ChatGPT app, choose how much it does on its own, and get results you can open.
+---
+
+{/* Sources (checked 2026-11-24): components/agentic-behavior-dialog.tsx (Relentless, Wake to work: 20 min,
+    doubling up to 4 h, pauses after two wakes that changed nothing, 20-min asks; Always choose recommended:
+    10 min); components/claude-settings-dialog.tsx (Unattended operation, Git identity groups);
+    components/codex-pair-panel.tsx (Codex in the ChatGPT app). */}
+
+The pod runs Claude Code in the cloud. The Claude desktop and mobile apps connect to it through
+**Remote Control**, Anthropic's link between the app and a running session. Your phone or laptop is
+only the screen. Builds, databases and jobs run on the pod. With Codex, the ChatGPT app plays the same
+part ([pairing](/docs/getting-started/connect-codex#3-pair-the-chatgpt-app)).
+
+## What keeps running when you leave
+
+The pod runs 24/7. When you close the app, services the AI set up to stay running keep running, and
+scheduled jobs run on time. A normal request does not keep going by itself after the AI replies. So
+say when something should keep running or repeat:
+
+> Keep the app and the worker running after we finish. If one of them fails, bring it back.
+
+## Agentic behavior
+
+On the **Control** tab, **Agentic behavior** sets how much the pod does while you are away. There
+are three switches:
+
+- **Relentless**: the AI keeps working while there is work left, instead of stopping to report.
+- **Wake to work**: after 20 idle minutes, the pod nudges the AI with "next?". If you don't reply,
+  it waits longer each time (20 minutes, 40, 80, up to 4 hours). Your next message resets it. It
+  pauses after two nudges that changed nothing.
+- **Always choose recommended**: if you don't answer a question within 10 minutes, the pod picks
+  the option the AI marked "(Recommended)". The AI only marks routine choices you can undo that way.
+
+With Wake to work on, a question you leave for 20 minutes does not stop the AI. It writes the
+question on its **asks list** (a to-do list of things only you can do) and goes on with other work.
+It names new asks in its replies, and you can ask to see the whole list at any time.
+
+## Getting results you can open
+
+The pod is a separate computer, so a file path on it means nothing on your phone. Ask for the result
+in a form you can open:
+
+- a [preview link](/docs/connectivity/previews) for an app or dashboard;
+- a GitHub link or a pushed branch for code (the AI asks before it pushes);
+- a summary or table right in the conversation.
+
+## Claude settings
+
+On the **Settings** tab, **Claude settings** changes how Claude Code behaves on the pod:
+
+- **Unattended operation**: how long Claude waits on a question you haven't answered, how long an
+  approval request on your phone stays open, push notifications from the Claude app, and a recap
+  of what happened while you were away.
+- **Git identity**: whether commits and pull requests credit Claude, and whether they link to the
+  Claude session.
+
+## Claude and ChatGPT are separate services
+
+Claude, the Claude apps and Remote Control come from Anthropic, and are billed by Anthropic on your
+Claude plan. Codex and the ChatGPT app come from OpenAI, on your ChatGPT plan. If the app cannot
+reach the pod, see [Troubleshooting](/docs/reference/troubleshooting).

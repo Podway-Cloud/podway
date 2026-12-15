@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
+import { RelayHealthNote } from "@/components/relay-health-note";
 import { myRelayLive, type MyRelayLive } from "@/lib/relay-actions";
 
 /**
@@ -90,6 +91,10 @@ export function RelayStatus({ initial, settingsHref }: { initial: MyRelayLive; s
             dropped {Math.max(1, Math.round((Date.now() - Date.parse(live.lastDroppedAt)) / 60_000))}m ago · unstable
           </span>
         )}
+      {/* Only the actionable flags (memory high / update available) — the detail is in Settings. */}
+      <span className="text-[11px]">
+        <RelayHealthNote health={live.relayHealth} flagsOnly />
+      </span>
       {/* Usage only when there's something to say. A healthy, idle relay is just
           "Connected" — no clutter. The row's desc already says "through your
           computer", so the number stands alone. */}

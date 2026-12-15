@@ -74,12 +74,22 @@ export function rollup(samples: MetricSample[], bucketMs: number): MetricSample[
       memTotalMb: last.memTotalMb,
       diskUsedMb: last.diskUsedMb,
       diskTotalMb: last.diskTotalMb,
+      // Per-core takes the max per core, like cpuPct. Samples without cores (a bucket straddling an
+      // agent upgrade) are skipped, so an old-only bucket stays core-less rather than reading 0%.
+      ...coresMax(group),
       agentStatus: group.some((g) => g.agentStatus === "busy")
         ? "busy"
         : (group.find((g) => g.agentStatus)?.agentStatus ?? last.agentStatus),
     });
   }
   return out;
+}
+
+function coresMax(group: MetricSample[]): { cpuCores?: number[] } {
+  const withCores = group.filter((g) => g.cpuCores && g.cpuCores.length > 0);
+  if (withCores.length === 0) return {};
+  const n = Math.min(...withCores.map((g) => g.cpuCores!.length));
+  return { cpuCores: Array.from({ length: n }, (_, i) => Math.max(...withCores.map((g) => g.cpuCores![i]))) };
 }
 
 /**

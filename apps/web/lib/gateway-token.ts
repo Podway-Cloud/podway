@@ -1,6 +1,6 @@
 /**
  * Fetch a fresh cross-domain gateway bridge token (domain split — the app on podway.io, the gateway
- * on podway.cloud, no shared cookie). Same-origin call to /api/gateway-token, which mints it from the
+ * on podway.site / gw.podway.site, no shared cookie). Same-origin call to /api/gateway-token, which mints it from the
  * current session. Returns null on any failure so the caller can fall back to a token-less connect
  * (the shared cookie still works during the transition). Client-safe (browser fetch only).
  */

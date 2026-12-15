@@ -49,3 +49,32 @@ export async function fetchRepoMeta(sourceUrl: string | null): Promise<RepoMeta>
 }
 
 // formatStars / formatUpdated live in @/lib/catalog-tags (client-safe, shared with the card).
+
+export interface StableRelease {
+  tag: string;
+  /** ISO date the release was published. */
+  publishedAt: string;
+}
+
+/** The newest STABLE release: not a draft or pre-release, and a plain version tag (v1.2.3 / 1.2.3) — the
+ * same rule the weekly app update uses, so "v7.0.0-beta.2" (not flagged pre-release upstream) is skipped.
+ * For the /host pages' "latest release, as of <date>" line. Same 6 h cache and soft failure as above. */
+export async function fetchLatestStableRelease(sourceUrl: string, plainTagIsStable = false): Promise<StableRelease | null> {
+  if (process.env.PODWAY_TEST_LOGIN === "1") return null;
+  const parsed = parseRepo(sourceUrl);
+  if (!parsed) return null;
+  try {
+    const res = await fetch(`https://api.github.com/repos/${parsed.owner}/${parsed.repo}/releases?per_page=20`, {
+      headers: { Accept: "application/vnd.github+json", "User-Agent": "podway-catalog" },
+      signal: AbortSignal.timeout(4000),
+      next: { revalidate: 21600 },
+    });
+    if (!res.ok) return null;
+    const list = (await res.json()) as { tag_name?: string; draft?: boolean; prerelease?: boolean; published_at?: string }[];
+    // plainTagIsStable: the app flags every release pre-release (LibreChat), so a plain tag counts as stable.
+    const r = list.find((x) => !x.draft && (plainTagIsStable || !x.prerelease) && /^v?\d+(\.\d+)*$/.test(x.tag_name ?? "") && x.published_at);
+    return r ? { tag: r.tag_name!, publishedAt: r.published_at! } : null;
+  } catch {
+    return null;
+  }
+}

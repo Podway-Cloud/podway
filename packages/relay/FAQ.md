@@ -33,24 +33,49 @@ normal login shell. If `npx` works after you log in but fails in a script, set
 
 ## How do I make the relay survive a reboot?
 
-The relay itself does not need root. Use whichever startup mechanism your host
-provides:
+The relay itself does not need root. For a machine that starts it at boot, **install it once** instead
+of running it through `npx`: `npx` unpacks the package into a cache on every start, and a start that is
+cut off (a reboot, two starts at once) can leave that cache broken so the next start fails with
+`ENOTEMPTY`.
 
-- **Synology DSM**: Go to Control Panel → Task Scheduler → Create →
-  Triggered Task → User-defined script, then choose **Boot-up**. Run:
+```bash
+npm i -g @podway/relay@latest      # update later with the same command
+relay status                       # check it runs
+```
 
-  ```bash
-  export PATH=/path/to/node/bin:$PATH   # wherever npx actually lives, see above
-  npx @podway/relay@latest start --gateway <url> --accept
-  ```
+If `npm i -g` says "permission denied", give npm a folder in your home first:
 
-- **A systemd host**: If you have root, create a service that runs the same
-  command at boot.
-- **A host with a user crontab**: Run `crontab -e` and add the same command as
-  an `@reboot` entry. Not every NAS includes a user crontab.
+```bash
+npm config set prefix ~/.npm-global
+echo 'export PATH=$HOME/.npm-global/bin:$PATH' >> ~/.profile && . ~/.profile
+```
 
-The scheduler only needs to run the command once. `start` moves the relay into
-the background and exits.
+Pair it once (`relay start --code <code> --accept`), then:
+
+```bash
+relay install-service
+```
+
+It uses what your host has, with no sudo:
+
+- **Linux with systemd**: a user service (`~/.config/systemd/user/podway-relay.service`), and
+  `loginctl enable-linger` so it starts at boot before you log in. If linger needs root, it prints the
+  one `sudo` line to run. As root it installs a system service instead. Logs: `journalctl --user -u podway-relay`.
+- **macOS**: a LaunchAgent (`~/Library/LaunchAgents/cloud.podway.relay.plist`), logging to
+  `~/.podway/relay/service.log`.
+- **Synology DSM, or no systemd user session**: two lines in your crontab, one at boot and one every
+  5 minutes that starts the relay if it is not running. If the host has no `crontab`, it prints the
+  command to put in Control Panel → Task Scheduler → Create → Triggered Task → User-defined script →
+  Boot-up.
+
+`relay status` shows whether the service is installed and running. `relay uninstall-service` removes
+exactly what `install-service` added. While the service is installed, `relay stop` only stops the relay
+until the service starts it again; use `relay uninstall-service` to stop it for good.
+
+`relay start` is safe to run when a relay already runs: it says so and exits.
+
+It is safe to run `relay stop` first, "just in case": it returns within a few seconds even on a
+slow NAS (it waits up to 5 s for the old relay to exit, then force-stops it).
 
 ## Do I need to pass `--code` again every time it starts?
 
@@ -85,3 +110,33 @@ every authorized SSH user, not only Podway, and requires administrator access:
 sudo sed -i 's/^AllowTcpForwarding no/AllowTcpForwarding yes/' /etc/ssh/sshd_config
 sudo systemctl restart sshd   # or: synosystemctl restart sshd, on some DSM versions
 ```
+
+## `npm error code ENOTEMPTY` when I run `npx @podway/relay`
+
+A previous `npx` run was cut off and left its cache folder half-written. Delete the cache (npm downloads
+it again) and switch to the installed relay (see "How do I make the relay survive a reboot?"):
+
+```bash
+rm -rf ~/.npm/_npx
+npm i -g @podway/relay@latest
+relay status
+```
+
+## How do I see what the relay did without the web dashboard?
+
+`relay status` prints it as tables — useful on a NAS where the dashboard's local page is out of reach:
+
+```
+STATE     UPTIME    LINK           REQ 24h   OK%  DATA
+running   2d 4h     connected          412   98%  61 MB
+
+POD                          REQ   OK%  LAST
+afisha crawler               301   99%  12 s ago
+crypto sail club              88   93%  3 min ago
+
+SITE                         REQ   OK%  LAST ERROR
+polymarket.com               145   97%  403 refused, 26 min ago
+```
+
+`--since 1h|24h|7d` changes the window, `--all` shows every row, `--json` is for scripts. DATA counts
+tunnel traffic only (plain fetches have no size recorded).

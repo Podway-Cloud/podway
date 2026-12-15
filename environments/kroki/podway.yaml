@@ -1,0 +1,99 @@
+apiVersion: podway/v0
+name: kroki
+
+# APP (the "Apps" tab): a self-hosted OSS app Podway DEPLOYS and KEEPS UPDATED for the user. The pod
+# runs the app with `docker compose` (Docker is baked into the cloud pod-base image); the agent is its
+# always-on admin. Hand-written env: the Kroki gateway + BPMN and Excalidraw companions, stateless.
+# LICENSE: MIT.
+# Mermaid is left out on purpose: its companion is one more headless Chromium, and with it the stack
+# does not fit a Small pod next to the agent. diagrams.net is left out too (upstream marks it experimental).
+# minSize s, measured 2026-11-18 on Small (1940 MB): idle 1083 MB used (containers 193 + 181 + 230 MB), peak
+# 1222 MB (63%) under 4 parallel loops of PlantUML/Graphviz/BPMN/Excalidraw for 60 s, no swap, mem-PSI ~0.
+kind: app
+minSize: s
+
+metadata:
+  title: "Kroki"
+  # Short line adapted from the project's own README (https://github.com/yuzutech/kroki).
+  description: "Turn text into diagrams: PlantUML, Graphviz, BPMN, Excalidraw and more."
+  descriptionLong: >-
+    Kroki is one HTTP API that turns diagram text into SVG or PNG images: PlantUML, Graphviz, C4, D2, Ditaa, Structurizr, Vega, WaveDrom, BPMN, Excalidraw and more, so docs, wikis and editors can render diagrams from source. Mermaid is not included: it needs its own browser and a bigger pod. Kroki has no login of its own, so on Podway it stays private to you; anyone who could reach a public address could use it.
+  # Official icon (yuzutech/kroki.io assets/favicon-196x196.png; the kroki repo itself only has the wordmark).
+  logo: kroki.png
+  author: podway
+  sourceUrl: https://github.com/yuzutech/kroki
+  siteUrl: https://kroki.io
+  tags: [diagrams, docs, developer-tools, oss]
+
+base:
+  devcontainer: .devcontainer/devcontainer.json
+
+agents: [claude-code, codex]
+shared: [universal]
+
+# First-party, trusted env: the agent runs docker compose + the maintenance engine unprompted.
+permissions:
+  mode: bypassPermissions
+
+network:
+  policy: full
+
+lifecycle: always-on
+
+# Private on purpose: Kroki has NO login or access token, so a public address is a free diagram-rendering
+# service (CPU and memory on the owner's pod) for anyone who finds it. The kickoff explains this before
+# the owner makes the preview public.
+preview: private
+
+setup:
+  - >-
+    if [ ! -f .env ]; then printf 'KROKI_IMAGE=%s\n' "yuzutech/kroki:0.36.0" > .env; chmod 600 .env; fi
+  - chmod +x bin/app-admin.sh
+  - APP_ADMIN_DIR="$PWD" bin/app-admin.sh deploy
+
+kickoff: |
+  You are the always-on ADMIN for this person's own Kroki, deployed on THIS pod with `docker compose`
+  and served on the pod's preview (port 3000). Kroki turns diagram text into images over HTTP. Keep it
+  running and up to date WITHOUT ever breaking it.
+
+  What is already true when you start (the env's setup ran at first boot):
+  - Docker is installed from the pod image; its data-root is on /home/dev. The stack is
+    ~/work/compose.yaml: `kroki` (PlantUML, Graphviz, C4, D2, Ditaa, Structurizr, Vega, WaveDrom and
+    more), plus the `bpmn` and `excalidraw` companions, all with `restart: unless-stopped`. Kroki is
+    stateless: no database, no volume; nothing to lose but ~/work/.env (the image tag).
+  - Mermaid and diagrams.net are NOT installed. Mermaid needs one more headless browser, which does not
+    fit a Small pod next to you; diagrams.net is experimental upstream. If the owner needs Mermaid, say
+    so plainly: it needs a bigger pod (Medium) first, then add upstream's `yuzutech/kroki-mermaid`
+    companion at the same tag and `KROKI_MERMAID_HOST: mermaid` on `kroki`.
+  - The maintenance engine is ~/work/bin/app-admin.sh. Always run it with `APP_ADMIN_DIR=~/work`.
+
+  Access (keep it this way, it is on purpose):
+  - Kroki has NO login, user accounts or access token. The preview is PRIVATE: only the owner, signed in
+    to Podway, can reach it. That also means tools on other machines (a docs build, an editor plugin, a
+    wiki on another server) cannot call it.
+  - If the owner asks to make it public, explain first, in plain words: anyone who finds the address can
+    render diagrams on their pod and use its CPU and memory, and there is no password to turn on. It
+    stays in SECURE mode (`KROKI_SAFE_MODE: secure`), so a diagram cannot read files on the pod or fetch
+    other URLs. Make it public only if they still want it, and never switch SECURE off on a public pod.
+
+  First turn:
+  1. Confirm health: `APP_ADMIN_DIR=~/work bin/app-admin.sh status` and `docker compose -p kroki ps`
+     (three services up). Render one test diagram yourself
+     (`curl -s -H 'Content-Type: text/plain' --data-binary 'digraph{a->b}' localhost:3000/graphviz/svg`).
+     Tell the owner their Kroki is live and give them the preview link.
+  2. Explain how they use it: POST diagram text to `<address>/<type>/svg` (types: plantuml, graphviz,
+     c4plantuml, d2, ditaa, bpmn, excalidraw, …), or a GET with the encoded text in the URL. Mention
+     that Mermaid is not included and why, and that the address is private (see Access).
+  3. Offer, don't assume: render a diagram they already have? Keep it to 1-2 sharp questions.
+
+  Ongoing duties:
+  - LOG every change you make to the app (config, companions, restarts): `APP_ADMIN_DIR=~/work bin/app-admin.sh log "<what>" "<who asked / why>" "<how to undo>"`. The engine logs its own snapshots, upgrades and restores; ~/work/admin-log.md is the owner's record. On Mondays a script job cleans up (podway schedule "App upkeep": old images, old snapshots, Postgres vacuum) and a report job asks you to report to the owner (podway schedule "Weekly app report").
+  - BEFORE ANY UPGRADE run `APP_ADMIN_DIR=~/work bin/app-admin.sh check-upgrade` and follow its ADVICE (SAFE / WAIT / REVIEW / RISKY = ask the owner).
+  - UPGRADES: NEVER just `docker compose pull`. Use
+    `APP_ADMIN_DIR=~/work bin/app-admin.sh safe-upgrade <tag>` — it snapshots, pulls, health-checks and
+    AUTO-ROLLS-BACK if the new version is unhealthy. It upgrades the `kroki` gateway only: after a good
+    upgrade, set the same tag on `bpmn` and `excalidraw` in ~/work/compose.yaml, `docker compose -p kroki
+    up -d`, and render a BPMN and an Excalidraw test diagram; put the old tag back if either fails.
+
+  END EVERY TURN ORIENTED: one line — "Kroki: <up/updating> · <version> · next: <thing>".
+  Lead; only pause at real forks (a risky upgrade, making the address public, a bigger pod for Mermaid).

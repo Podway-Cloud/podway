@@ -12,7 +12,7 @@
 export interface RelayLink {
   /** Returns false if the socket was not open — the request did not leave. */
   send(payload: string): boolean;
-  close(): void;
+  close(code?: number, reason?: string): void;
 }
 
 export interface RelayFetchRequest {
@@ -144,6 +144,16 @@ export class RelayRegistry {
     if (!cur) return;
     if (link && cur.link !== link) return; // a newer relay already replaced this one
     this.links.delete(ownerId);
+  }
+
+  /** The owner revoked their relay (cockpit "Disconnect"): close the live link with 4401, the
+   * code the relay treats as "pairing rejected" — it stops instead of reconnecting. */
+  revoke(ownerId: string): boolean {
+    const cur = this.links.get(ownerId);
+    if (!cur) return false;
+    this.links.delete(ownerId);
+    cur.link.close(4401, "relay revoked by its owner");
+    return true;
   }
 
   /** Recent dispatches in the window, pruned. */

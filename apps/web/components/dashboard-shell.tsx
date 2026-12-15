@@ -4,8 +4,11 @@ import { useState, useEffect } from "react";
 import posthog from "posthog-js";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { LayoutGrid, Boxes, SquarePlus, Settings, UserCheck, Users, ArrowLeft, Menu, HardDrive, Sparkles, ChartNoAxesCombined, Globe, Radio, TriangleAlert, CreditCard, Bug, Filter, CircleDollarSign } from "lucide-react";
+import { LayoutGrid, Boxes, SquarePlus, Settings, UserCheck, Users, ArrowLeft, Menu, HardDrive, Sparkles, ChartNoAxesCombined, Globe, Radio, TriangleAlert, CreditCard, Bug, Filter, CircleDollarSign, MessagesSquare } from "lucide-react";
+import { Dialog as DialogPrimitive } from "radix-ui";
 import UserMenu from "@/components/user-menu";
+import SupportChatButton from "@/components/support-chat-button";
+import { Dialog, DialogOverlay, DialogPortal, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
 import { useAppHeight } from "@/lib/use-app-height";
 
@@ -14,7 +17,7 @@ import { useAppHeight } from "@/lib/use-app-height";
  * Server Component layout can't pass a function/component across the boundary.
  * Add a nav icon here, then reference it by key from a layout's NavItem.
  */
-const ICONS = { LayoutGrid, Boxes, SquarePlus, Settings, UserCheck, Users, ArrowLeft, HardDrive, Sparkles, ChartNoAxesCombined, Globe, Radio, TriangleAlert, CreditCard, Bug, Filter, CircleDollarSign } as const;
+const ICONS = { LayoutGrid, Boxes, SquarePlus, Settings, UserCheck, Users, ArrowLeft, HardDrive, Sparkles, ChartNoAxesCombined, Globe, Radio, TriangleAlert, CreditCard, Bug, Filter, CircleDollarSign, MessagesSquare } as const;
 
 export interface NavItem {
   href: string;
@@ -32,10 +35,73 @@ export interface NavItem {
  * The nav items and home link are passed in so both the user dashboard and the
  * backoffice render the same chrome with their own menus.
  */
+/** A swipe opens the menu on a phone on every page that shows it (owner, 2026-11-08: pods, create, chat,
+ * settings, billing, …) — except a pod's own pages, where the terminal and preview own horizontal gestures. */
+const NO_SWIPE_PAGES = /^\/dashboard\/pods\/[^/]+/;
+const NO_SWIPE = "input, textarea, select, [contenteditable], pre, code, table, .xterm, [data-no-swipe]";
+
+/** Phone only: a horizontal swipe on the page opens (right) or closes (left) the menu drawer. Starts within
+ * 16 px of the left edge are left to Safari's back gesture; starts in fields or sideways-scrolling blocks are
+ * theirs. */
+export function useSwipeMenu(enabled: boolean, setOpen: (open: boolean) => void) {
+  useEffect(() => {
+    if (!enabled) return;
+    let start: { x: number; y: number } | null = null;
+    // The last finger position from touchmove: a page that can scroll may end the touch with touchcancel
+    // (the browser took the pan), which carries no usable position.
+    let last: { x: number; y: number } | null = null;
+    // Decided on the FIRST move: sideways → this touch is a menu swipe, and the page must not scroll with it
+    // (owner, 2026-11-10: a right swipe scrolled the page a bit first). Mobile browsers only honour
+    // preventDefault on the first touchmove, so the call is made there, not after a distance threshold.
+    let sideways: boolean | null = null;
+    const scrollsSideways = (el: Element | null): boolean => {
+      for (let n = el; n && n !== document.body; n = n.parentElement) {
+        const ox = getComputedStyle(n).overflowX;
+        if ((ox === "auto" || ox === "scroll") && n.scrollWidth > n.clientWidth) return true;
+      }
+      return false;
+    };
+    const onStart = (e: TouchEvent) => {
+      const t = e.touches[0];
+      const el = e.target as Element | null;
+      start = last = sideways = null;
+      if (e.touches.length !== 1 || !t || !window.matchMedia("(max-width: 767px)").matches) return;
+      if (t.clientX < 16 || el?.closest(NO_SWIPE) || scrollsSideways(el)) return;
+      start = { x: t.clientX, y: t.clientY };
+    };
+    const onMove = (e: TouchEvent) => {
+      const t = e.touches[0];
+      if (!start || !t) return;
+      if (sideways === null) sideways = Math.abs(t.clientX - start.x) > Math.abs(t.clientY - start.y);
+      if (!sideways) return void (start = null); // a vertical scroll: leave it to the page
+      if (e.cancelable) e.preventDefault();
+      last = { x: t.clientX, y: t.clientY };
+    };
+    const onEnd = () => {
+      if (!start || !last) return void (start = null);
+      const dx = last.x - start.x;
+      const dy = last.y - start.y;
+      start = last = null;
+      if (Math.abs(dx) > 60 && Math.abs(dx) > 2 * Math.abs(dy)) setOpen(dx > 0);
+    };
+    document.addEventListener("touchstart", onStart, { passive: true });
+    document.addEventListener("touchmove", onMove, { passive: false });
+    document.addEventListener("touchend", onEnd, { passive: true });
+    document.addEventListener("touchcancel", onEnd, { passive: true });
+    return () => {
+      document.removeEventListener("touchstart", onStart);
+      document.removeEventListener("touchmove", onMove);
+      document.removeEventListener("touchend", onEnd);
+      document.removeEventListener("touchcancel", onEnd);
+    };
+  }, [enabled, setOpen]);
+}
+
 export default function DashboardShell({
   userName,
   userId,
   supportIdentityHash,
+  supportChat = false,
   nav,
   homeHref = "/dashboard",
   children,
@@ -45,12 +111,15 @@ export default function DashboardShell({
   /** Server-computed HMAC of userId for PostHog Support verified-identity mode. Absent
    * until POSTHOG_SUPPORT_SECRET is set; the widget then runs unverified (per-browser). */
   supportIdentityHash?: string;
+  /** Show the Support item (Chatwoot support chat) above the account menu — cloud + configured only. */
+  supportChat?: boolean;
   nav: NavItem[];
   homeHref?: string;
   children: React.ReactNode;
 }) {
   const pathname = usePathname();
-  const [drawer, setDrawer] = useState(false);
+  const [drawer, openMenu] = useState(false);
+  useSwipeMenu(!NO_SWIPE_PAGES.test(pathname ?? ""), openMenu);
 
   // Re-fit the 100svh shell after a bfcache/tab-return (the frozen render iOS restores at a stale
   // height — the "dead band on a stale page"). No-op unless actually stale. See use-app-height.
@@ -92,7 +161,7 @@ export default function DashboardShell({
     <Link
       className="inline-flex items-center gap-2.5"
       href={homeHref}
-      onClick={() => setDrawer(false)}
+      onClick={() => openMenu(false)}
     >
       {/* eslint-disable-next-line @next/next/no-img-element */}
       <img className="block h-[30px] w-auto" src="/podway-mark.svg" alt="Podway" />
@@ -114,9 +183,9 @@ export default function DashboardShell({
               href={item.href}
               data-testid="nav-link"
               aria-current={active ? "page" : undefined}
-              onClick={() => setDrawer(false)}
+              onClick={() => openMenu(false)}
               className={cn(
-                "flex items-center gap-2.5 rounded-lg px-3 py-2.5 text-[15px] text-muted-foreground transition-colors hover:text-foreground",
+                "flex w-full items-center gap-2.5 rounded-lg px-3 py-2.5 text-left text-[15px] text-muted-foreground transition-colors hover:text-foreground",
                 active && "bg-secondary font-medium text-foreground",
               )}
             >
@@ -127,6 +196,17 @@ export default function DashboardShell({
         );
       })}
     </nav>
+  );
+
+  const sidebar = (
+    <>
+      <div className="px-2 py-2.5">{brand}</div>
+      <div className="mt-4 flex-1">{navMenu}</div>
+      {supportChat && <SupportChatButton onOpen={() => openMenu(false)} />}
+      <div className="border-t border-border pt-3">
+        <UserMenu userName={userName} />
+      </div>
+    </>
   );
 
   return (
@@ -141,42 +221,43 @@ export default function DashboardShell({
     // is the fix because it needs no recompute at all.)
     <div
       id="app-shell"
-      className="fixed inset-x-0 top-0 flex h-[100svh] overflow-hidden bg-background text-foreground"
+      className="fixed inset-x-0 top-0 flex h-[calc(100svh-var(--consent-h,0px))] overflow-hidden bg-background text-foreground"
     >
-      {/* Mobile top bar */}
-      <header className="fixed inset-x-0 top-0 z-30 flex h-[60px] items-center gap-3 border-b border-border bg-card px-3 md:hidden">
-        <button
-          className="grid size-10 place-items-center rounded-lg border border-border"
-          aria-label="Menu"
-          aria-expanded={drawer}
-          onClick={() => setDrawer((d) => !d)}
-        >
-          <Menu className="size-4.5" />
-        </button>
-        {brand}
-      </header>
+      {/* Phone: a top bar whose ☰ opens the menu as a modal sheet on the shared Dialog primitive (QA F09) —
+          Escape and a tap outside close it, it is announced as a dialog, focus moves into it and back to ☰. */}
+      <Dialog open={drawer} onOpenChange={openMenu}>
+        <header className="fixed inset-x-0 top-0 z-30 flex h-[60px] items-center gap-3 border-b border-border bg-card px-3 md:hidden">
+          <DialogTrigger
+            className="grid size-10 place-items-center rounded-lg border border-border"
+            aria-label="Menu"
+          >
+            <Menu className="size-4.5" />
+          </DialogTrigger>
+          {brand}
+        </header>
+        <DialogPortal>
+          {/* No cookie-bar offset here: the open sheet and its backdrop cover the bar (same z-50, portalled after
+              it), so the account item sits at the sheet's bottom. Lifting it over the bar left a blank band
+              under it (owner, 2026-11-25). */}
+          <DialogOverlay className="md:hidden" />
+          <DialogPrimitive.Content
+            data-testid="mobile-menu"
+            aria-describedby={undefined}
+            className="fixed inset-y-0 left-0 z-50 flex w-[264px] flex-col border-r border-border bg-card p-4 text-foreground shadow-lg outline-none data-[state=closed]:animate-out data-[state=closed]:slide-out-to-left data-[state=open]:animate-in data-[state=open]:slide-in-from-left motion-reduce:animate-none md:hidden"
+          >
+            <DialogTitle className="sr-only">Menu</DialogTitle>
+            {sidebar}
+          </DialogPrimitive.Content>
+        </DialogPortal>
+      </Dialog>
 
-      {/* Backdrop for the mobile drawer */}
-      {drawer && (
-        <div
-          className="fixed inset-0 z-40 bg-black/50 md:hidden"
-          onClick={() => setDrawer(false)}
-        />
-      )}
-
+      {/* Desktop: the fixed left rail. The shell above is shortened by the cookie bar's height while it shows,
+          so the account menu at the bottom is never under it (QA F10). */}
       <aside
         data-testid="sidebar"
-        data-drawer={drawer ? "open" : "closed"}
-        className={cn(
-          "fixed inset-y-0 left-0 z-50 flex w-[264px] -translate-x-full flex-col border-r border-border bg-card p-4 transition-transform md:static md:translate-x-0",
-          drawer && "translate-x-0",
-        )}
+        className="hidden w-[264px] flex-col border-r border-border bg-card p-4 md:flex"
       >
-        <div className="px-2 py-2.5">{brand}</div>
-        <div className="mt-4 flex-1">{navMenu}</div>
-        <div className="border-t border-border pt-3">
-          <UserMenu userName={userName} />
-        </div>
+        {sidebar}
       </aside>
 
       {/* The only scroll container; pages render into DashboardPage inside it. */}

@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { ArrowUpRight, Info, Loader2, X } from "lucide-react";
+import { AlertCircle, ArrowUpRight, CheckCircle2, Circle, Info, Loader2, RefreshCw, X } from "lucide-react";
 import { AgentLogo } from "@/components/agent-logo";
 import { Button } from "@/components/ui/button";
 import {
@@ -18,7 +18,6 @@ import { SettingRow } from "@/components/setting-row";
 import { RowSkeleton } from "@/components/ui/skeleton";
 import { useConfirm } from "@/components/ui/use-confirm";
 import { SESSION_INTERRUPT_WARNING } from "@/lib/pod-copy";
-import { claudeReauthMode } from "@/lib/agent-reauth";
 import { useQuery, useQueryClient, keepPreviousData } from "@tanstack/react-query";
 import { qk } from "@/lib/query-keys";
 import {
@@ -39,7 +38,19 @@ const label = (a: string) => LABELS[a] ?? a;
  * dashboard ribbon window (pod-visual-state.ts) so the card and the ribbon agree. */
 const EXPIRING_SOON_MS = 7 * 24 * 60 * 60 * 1000;
 
-import { agentCardState, isManagedableState, type CardState, type LiveAgent } from "@/lib/agent-card-state";
+import {
+  agentCardState,
+  agentProgress,
+  anyAgentOp,
+  markAgentOp,
+  orgPlanRcOff,
+  readAgentOp,
+  writeAgentOp,
+  ORG_RC_ADMIN_URL,
+  type CardState,
+  type LiveAgent,
+  type ProgressStep,
+} from "@/lib/agent-card-state";
 
 
 function Dot({ tone }: { tone: "ok" | "warn" | "bad" | "spin" | "mute" }) {
@@ -53,6 +64,33 @@ function Dot({ tone }: { tone: "ok" | "warn" | "bad" | "spin" | "mute" }) {
           ? "bg-destructive"
           : "bg-muted-foreground/50";
   return <span className={`size-2 shrink-0 rounded-full ${cls}`} aria-hidden />;
+}
+
+/** Design B (owner, 2026-11-12): one compact, forward-only line while a sign-in/reconnect/restart runs. */
+function AgentSteps({ step, failed }: { step: ProgressStep; failed: boolean }) {
+  const names = ["Sign in", "Start", "Connect"];
+  return (
+    <ol data-testid="agent-steps" className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[12px] text-muted-foreground">
+      {names.map((n, i) => {
+        const state = i < step ? "done" : i === step ? (failed ? "failed" : "now") : "todo";
+        return (
+          <li key={n} data-state={state} className={`flex items-center gap-1 ${state === "now" ? "text-foreground" : ""}`}>
+            {i > 0 && <span aria-hidden className="mr-0.5 h-px w-2.5 bg-border" />}
+            {state === "done" ? (
+              <CheckCircle2 className="size-3.5 text-success" aria-hidden />
+            ) : state === "now" ? (
+              <Loader2 className="size-3.5 animate-spin" aria-hidden />
+            ) : state === "failed" ? (
+              <AlertCircle className="size-3.5 text-destructive" aria-hidden />
+            ) : (
+              <Circle className="size-3.5" aria-hidden />
+            )}
+            {n}
+          </li>
+        );
+      })}
+    </ol>
+  );
 }
 
 /**
@@ -81,12 +119,13 @@ export default function AgentCards({
   authedAt,
   updateAvailable = false,
   onConfirm,
-  externalControl = false,
   onPairCodex,
   onSignin,
-  agentAuth,
-  onRenewToken,
+  optionalSignin = false,
+  backgroundTasks = null,
 }: {
+  /** "1 background task" while an idle Claude still runs one (design A, owner 2026-11-11). */
+  backgroundTasks?: string | null;
   slug: string;
   podName: string | null;
   status: string;
@@ -110,22 +149,19 @@ export default function AgentCards({
     confirmLabel: string;
     run: () => void;
   }) => void;
-  /** An external harness (T3 Code) owns the agents' remote-control right now, so Podway's own
-   * connect surfaces (Open in Claude, Codex pairing) are inert — hide them to avoid dead controls. */
-  externalControl?: boolean;
   /** Open the full-page Codex pairing wizard (cockpit takeover). Falls back to the inline panel if
    * not provided (e.g. a harness rendering AgentCards standalone). */
   onPairCodex?: () => void;
   /** Open the full-page Claude sign-in / reconnect wizard (cockpit takeover) for that agent. */
   onSignin: (agentId: string, mode: "signin" | "reconnect") => void;
-  /** The pod's Claude auth MODE — a setup-token pod renews non-destructively (§5.1) rather than doing
-   * the subscription reconnect's full, session-interrupting re-login. */
-  agentAuth?: "subscription" | "api-key" | "setup-token" | null;
-  /** Open the full-page setup-token RENEW wizard (cockpit takeover). Used for setup-token pods. */
-  onRenewToken?: () => void;
+  /** App-first pod whose Claude was never signed in: Claude is optional there — a calm, neutral row. */
+  optionalSignin?: boolean;
 }) {
   const running = status === "running";
   const queryClient = useQueryClient();
+  // The op lives in sessionStorage: read it only after mount so the server render and hydration agree.
+  const [mounted, setMounted] = useState(false);
+  useEffect(() => setMounted(true), []);
   const [pairOpen, setPairOpen] = useState(false);
   const [toggling, setToggling] = useState(false);
   const [starting, setStarting] = useState<string | null>(null);
@@ -154,7 +190,8 @@ export default function AgentCards({
     queryKey: qk.agents(slug),
     queryFn: () => getAgentStates(slug),
     enabled: running,
-    refetchInterval: running ? 10_000 : false,
+    // Every 2 s while a sign-in/reconnect/restart runs (its stepper must not lag the pod), else 10 s.
+    refetchInterval: running ? (anyAgentOp(slug, agentsOnPod) ? 2_000 : 10_000) : false,
     placeholderData: keepPreviousData,
   });
   const live: LiveAgent[] | null = liveData ?? null;
@@ -251,7 +288,10 @@ export default function AgentCards({
     void addPodAgent(slug, id) // idempotent + healing: respawns the lost window
       .then((r) => {
         if (r?.error) setError(`Couldn't start ${label(id)}: ${r.error}`);
-        else missingSinceRef.current[id] = Date.now(); // restart the "starting" grace
+        else {
+          missingSinceRef.current[id] = Date.now(); // restart the "starting" grace
+          markAgentOp(slug, id, 1);
+        }
       })
       .finally(() => setStarting(null));
   };
@@ -321,28 +361,30 @@ export default function AgentCards({
   };
 
   /** Reconnect a login that is expiring but STILL VALID. No confirm (owner call, 2026-10-07): the click
-   * goes straight to the one full-page sign-in wizard, which states the session interrupt itself. A
-   * setup-token pod renews NON-destructively instead (fresh ~1-year token, no sign-out) — §5.1. */
-  const reconnectExpiring = (id: string) => {
-    if (id === "claude-code" && externalControl && claudeReauthMode(agentAuth) === "renew" && onRenewToken) {
-      onRenewToken();
-      return;
-    }
-    onSignin(id, "reconnect");
-  };
+   * goes straight to the one full-page sign-in wizard, which states the session interrupt itself. */
+  const reconnectExpiring = (id: string) => onSignin(id, "reconnect");
 
   const card = (id: string) => {
     const st = !running ? "unknown" : stateFor(id);
     const name = label(id);
-    // T3 owns the agents' sessions while it's in control — the agent's own controls are inert, so
-    // the row dims to a "Managed by T3" state (only for an otherwise-healthy agent; a not-signed-in
-    // or expired agent still needs attention regardless). isManagedableState is the SAME predicate a
-    // unit test can pin down (see its own doc comment for why this moved out of an inline array).
-    const managed = externalControl && isManagedableState(st);
-    const dotTone = managed
-      ? "mute"
+    const orgPlan = id === "codex" ? null : orgPlanRcOff(live?.find((s) => s.id === id));
+    // A sign-in/reconnect/restart in progress: one forward-only stepper instead of the raw state, so the row
+    // never flips green → yellow → grey on a lagging poll. Storing the advanced op here is idempotent.
+    const storedOp = running && mounted ? readAgentOp(slug, id) : null;
+    const { progress, op: nextOp } = agentProgress(st, storedOp, Date.now());
+    if (running && mounted && JSON.stringify(nextOp) !== JSON.stringify(storedOp)) writeAgentOp(slug, id, nextOp);
+    const inOp = progress.view === "steps";
+    const failed = progress.view === "steps" && progress.failed;
+    const dotTone = inOp
+      ? failed
+        ? "bad"
+        : "mute"
+      : orgPlan && (st === "claude-ready" || st === "claude-rc-unknown" || st === "claude-down")
+        ? "warn"
       : st === "starting" || st === "claude-recovering"
         ? "spin"
+        : st === "needs-signin" && optionalSignin && id === "claude-code"
+          ? "mute"
         : st === "needs-signin" || st === "login-expired" || st === "needs-subscription-signin"
           ? "warn"
           : st === "codex-off" || st === "not-running" || st === "claude-down"
@@ -352,18 +394,36 @@ export default function AgentCards({
               : "ok";
 
     // One honest description line per state (mirrors the Settings rows).
-    const desc: React.ReactNode = managed ? (
-      <>T3 Code is driving this session — Podway&rsquo;s controls are paused while T3 is on.</>
+    const desc: React.ReactNode = inOp ? (
+      <>
+        {failed && <span className="text-destructive">Remote control didn&rsquo;t start</span>}
+        <AgentSteps step={progress.view === "steps" ? progress.step : 0} failed={failed} />
+      </>
     ) : st === "starting" ? (
       <>Starting in a new terminal tab…</>
     ) : st === "not-running" ? (
-      <>Not running — its terminal window is gone; Podway is restarting it.</>
+      live?.find((s) => s.id === id)?.exited ? (
+        <>Stopped — its terminal is a plain shell now. Start it again.</>
+      ) : (
+        <>Not running — its terminal window is gone; Podway is restarting it.</>
+      )
+    ) : st === "needs-signin" && optionalSignin && id === "claude-code" ? (
+      <>Not connected · Optional</>
     ) : st === "needs-signin" ? (
       <>Not signed in yet — open the link and paste the code below.</>
     ) : st === "login-expired" ? (
       <><span className="text-warning">Sign-in expired</span> — reconnect to keep {name} working.</>
     ) : st === "needs-subscription-signin" ? (
-      <><span className="text-warning">Signed in with a setup token</span> — sign in with your Claude account to enable remote control.</>
+      <>Ready · remote control off (setup token)</>
+    ) : orgPlan && (st === "claude-ready" || st === "claude-rc-unknown" || st === "claude-down") ? (
+      <>
+        <span className="text-warning">Remote control is off on your Claude {orgPlan} plan</span> — an Owner of
+        your Claude organization must turn it on in{" "}
+        <a href={ORG_RC_ADMIN_URL} target="_blank" rel="noopener noreferrer" className="underline">
+          Claude Code admin settings
+        </a>
+        , then click Restore. Until then, use the terminal in the Admin tab.
+      </>
     ) : st === "claude-ready" ? (
       <>Signed in — turning on remote control…</>
     ) : st === "claude-down" ? (
@@ -371,11 +431,11 @@ export default function AgentCards({
     ) : st === "claude-recovering" ? (
       <>Restoring remote control…</>
     ) : st === "claude-rc-unknown" ? (
-      <>Remote control status couldn&rsquo;t be verified right now — not a failure, but not confirmed on either.</>
+      <>Ready · checking remote control</>
     ) : st === "claude-linked" ? (
-      <>Remote control is on — open the live session in the Claude app or browser.</>
+      <>Ready · open it in the Claude app</>
     ) : st === "codex-on" ? (
-      <>Remote control is on — paired devices can reach this pod.</>
+      <>Ready · paired devices can reach this pod</>
     ) : st === "codex-off" ? (
       updateAvailable ? (
         <>Codex remote control needs a newer image — update this pod (Settings → Update).</>
@@ -388,25 +448,27 @@ export default function AgentCards({
       <>Pod isn&rsquo;t running.</>
     );
 
-    const rightAction = managed ? null : st === "not-running" ? (
+    const retry = () => {
+      markAgentOp(slug, id, 2);
+      if (id === "codex") toggleCodexRc(true);
+      else doRestoreRc(id);
+    };
+    const rightAction = inOp ? (
+      failed ? (
+        <Button size="sm" variant="outline" onClick={retry}>
+          Retry
+        </Button>
+      ) : null
+    ) : st === "not-running" ? (
       <Button size="sm" variant="outline" disabled={starting !== null} onClick={() => startAgent(id)}>
         {starting === id ? (<><Loader2 className="size-3.5 animate-spin" /> Starting…</>) : (<>Start {name}</>)}
       </Button>
     ) : st === "login-expired" ? (
-      // A setup-token pod RENEWS (mints a fresh 1-year token) instead of a subscription re-login — but
-      // only while T3 drives it: the token is inference-only, so without T3 renewing it can never fix the
-      // card (t3tt, 2026-09-24; that case now classifies as wrong-mode anyway). Both paths open a wizard;
-      // the login is already dead so neither needs a confirm (§5.1).
-      (() => {
-        const renew =
-          id === "claude-code" && externalControl && claudeReauthMode(agentAuth) === "renew" && !!onRenewToken;
-        return (
-          <Button size="sm" variant="outline" onClick={() => (renew ? onRenewToken!() : onSignin(id, "reconnect"))}>
-            {renew ? "Renew" : "Reconnect"} {name}
-          </Button>
-        );
-      })()
-    ) : st === "claude-down" ? (
+      // The login is already dead, so the wizard needs no confirm (§5.1).
+      <Button size="sm" variant="outline" onClick={() => onSignin(id, "reconnect")}>
+        Reconnect {name}
+      </Button>
+    ) : st === "claude-down" || (orgPlan && (st === "claude-ready" || st === "claude-rc-unknown")) ? (
       <Button size="sm" variant="outline" disabled={restoringFor !== null} onClick={() => doRestoreRc(id)}>
         {restoringFor === id ? (<><Loader2 className="size-3.5 animate-spin" /> Restoring…</>) : (<>Restore remote control</>)}
       </Button>
@@ -463,14 +525,13 @@ export default function AgentCards({
     ) : null;
 
     return (
-      <div key={id} className={`border-t border-border/60 py-3.5 first:border-t-0 ${managed ? "opacity-55" : ""}`}>
+      <div key={id} data-testid={`agent-row-${id}`} className="border-t border-border/60 py-3.5 first:border-t-0">
         <div className="flex items-start justify-between gap-4">
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2 text-sm font-medium">
               <Dot tone={dotTone} />
               {name}
-              {managed && <span className="rounded-full bg-surface-3 px-2 py-0.5 text-[11.5px] font-normal text-muted-foreground">Managed by T3</span>}
-              {!managed && st === "codex-on" && deviceList.map((d) => (
+              {st === "codex-on" && deviceList.map((d) => (
                 <span key={d.name} className="inline-flex items-center gap-1.5 rounded-full bg-muted px-2.5 py-0.5 text-[12px] font-normal text-foreground">
                   {d.name}
                   {/* ✕ edits only OUR note (Codex exposes no revoke; pairing lives in the user's OpenAI
@@ -502,19 +563,26 @@ export default function AgentCards({
               ))}
             </div>
             <div className="mt-0.5 text-[12.5px] text-muted-foreground">{desc}</div>
+            {id === "claude-code" && backgroundTasks && (
+              <div data-testid="background-tasks" className="mt-1 flex items-center gap-1.5 text-[12px] text-muted-foreground">
+                <RefreshCw className="size-3" aria-hidden />
+                {backgroundTasks}
+              </div>
+            )}
           </div>
           {rightAction && <div className="shrink-0">{rightAction}</div>}
         </div>
 
         {/* Rich states + the (i) popover live full-width below the header. */}
+        {!inOp && (
         <div className="mt-2.5 flex flex-col gap-2.5 empty:mt-0 empty:hidden">
-          {!managed && st === "needs-signin" && (
+          {st === "needs-signin" && (
             // Sign-in is ONE full-page wizard for both agents (cockpit takeover); the card just opens it.
             <Button variant="outline" size="sm" className="self-start" onClick={() => onSignin(id, "signin")}>
-              Sign in to {name}…
+              {optionalSignin && id === "claude-code" ? `Connect ${name}…` : `Sign in to ${name}…`}
             </Button>
           )}
-          {!managed && id === "codex" && pairOpen && st === "codex-on" && (
+          {id === "codex" && pairOpen && st === "codex-on" && (
             <CodexPairPanel
               slug={slug}
               podName={podName}
@@ -526,7 +594,7 @@ export default function AgentCards({
               }}
             />
           )}
-          {!managed && expiringInMs(id) != null && (
+          {expiringInMs(id) != null && (
             // The login still WORKS but hard-expires soon. An optional reconnect (straight into the wizard) so the
             // dashboard's "reconnect soon in the Control tab" ribbon actually has an action here — the
             // gap an owner hit on a signed-in-but-expiring pod (2026-08-26).
@@ -547,6 +615,7 @@ export default function AgentCards({
           )}
           {id === "codex" && error && <p className="text-[12.5px] text-destructive">{error}</p>}
         </div>
+        )}
       </div>
     );
   };
@@ -573,8 +642,7 @@ export default function AgentCards({
 
   // Always show the supported agents in a FIXED order (Claude, then Codex, then any future agents),
   // the SAME on every pod — not whatever order this pod happens to list them in. On the pod → its
-  // state; supported but not on the pod → an Enable row. (T3 Code is rendered as the last row by the
-  // cockpit, after this.)
+  // state; supported but not on the pod → an Enable row.
   const AGENT_ORDER = ["claude-code", "codex"];
   const supported = (id: string) => agentsOnPod.includes(id) || addableAgents.includes(id);
   const ordered = [

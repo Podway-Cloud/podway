@@ -1,4 +1,4 @@
-import { and, eq, gte, asc } from "@podway/db";
+import { and, eq, gte, asc, desc, like } from "@podway/db";
 import { agentMessages, type Database } from "@podway/db";
 
 /**
@@ -176,6 +176,18 @@ export class AgentMessages {
       .update(agentMessages)
       .set({ status: "delivered", deliveredAt: at })
       .where(eq(agentMessages.id, id));
+  }
+
+  /** When podway last sent this pod a system notice whose id starts with `prefix` (null = never) —
+   * "Claude was told · 2 h ago" in Admin › Pod health. `prefix` is built by us, never user input. */
+  async lastSystemNotice(toPod: string, prefix: string): Promise<Date | null> {
+    const rows = await this.db
+      .select({ at: agentMessages.createdAt })
+      .from(agentMessages)
+      .where(and(eq(agentMessages.toPod, toPod), eq(agentMessages.fromPod, SYSTEM_SENDER), like(agentMessages.id, `${prefix}%`)))
+      .orderBy(desc(agentMessages.createdAt))
+      .limit(1);
+    return rows[0]?.at ?? null;
   }
 
   /** How many messages this sender→recipient pair produced since `since` — the rate

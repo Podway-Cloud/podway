@@ -3,12 +3,46 @@
 // this can't live under `_harness`). Renders it open with realistic notes so
 // wrapping and balance can be checked at real widths — now with a multi-build range
 // and a long changelog, to prove the modal caps its height and pins its footer.
-import { UpdateInfoDialog, UpdateBasicsDialog } from "@/components/update-info-dialog";
+import { Suspense } from "react";
+import { useSearchParams } from "next/navigation";
+import { UpdateInfoDialog, UpdateBasicsDialog, UpdateAction } from "@/components/update-info-dialog";
 
 const N = (lines: string[]) => lines.map((l) => `- ${l}`).join("\n");
 
+/** `?kind=quick|full`: the cockpit's real UpdateAction (one Update button) for that kind of update. */
+function KindHarness({ kind }: { kind: "quick" | "full" }) {
+  return (
+    <main className="flex items-center gap-2 p-6">
+      <UpdateAction
+        onConfirm={() => {}}
+        info={{
+          kind,
+          targetDigest: kind === "quick" ? "0123456789abcdef" : "8298d6135b5aef5ba05d31238c8a2e915228de440fa99d7bc8209f3ec248ddb4",
+          currentDigest: "60a5bc7ca2931cdec5e7fa70b9daa19c850253ada38b7ab420125ed0bf0977b5",
+          target: { alias: null, notes: null, sizeBytes: null, builtAt: "2026-11-02T18:00:00.000Z", version: "0.8.78",
+            summary: kind === "quick" ? "Remote sign-in fits small phones." : "Newer Chrome for remote sign-in." },
+          current: { alias: null, notes: null, summary: null, sizeBytes: null, builtAt: "2026-11-01T18:00:00.000Z", version: "0.8.77" },
+        }}
+      />
+    </main>
+  );
+}
+
+function Pick() {
+  const kind = useSearchParams().get("kind");
+  return kind === "quick" || kind === "full" ? <KindHarness kind={kind} /> : <Default />;
+}
+
 export default function Harness() {
   if (process.env.NODE_ENV === "production") return null;
+  return (
+    <Suspense>
+      <Pick />
+    </Suspense>
+  );
+}
+
+function Default() {
   return (
     <main className="flex items-center gap-2 p-6">
       <UpdateBasicsDialog />

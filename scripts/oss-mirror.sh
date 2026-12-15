@@ -115,6 +115,6 @@ if git diff --cached --quiet; then
   echo "== no changes since last sync — nothing to push =="
   exit 0
 fi
-git -c user.name="podway" -c user.email="oss@podway.cloud" commit -q -m "sync: podway OSS mirror @ $SHA"
+git -c user.name="podway" -c user.email="oss@podway.io" commit -q -m "sync: podway OSS mirror @ $SHA"
 git push origin main
 echo "== pushed OSS mirror ($SHA) to $PUBLIC_REMOTE =="

@@ -9,7 +9,8 @@ export const dynamic = "force-dynamic";
  * The pod's secrets + still-open agent secret-requests, in ONE owner-scoped read (the secrets tab).
  * A Route Handler rather than two server actions, so the tab load runs on the parallel HTTP lane and
  * can't be starved by the live poll (see apps/web/lib/api-fetch.ts). Returns only `set: boolean` per
- * secret, never a value. Requests already-declared by the env are dropped (declared ones render below).
+ * secret, never a value. ALL open requests are returned — including ones for a key the env already
+ * declares (the panel marks that row). Dropping those hid real asks and kept the tab dot dark.
  */
 export async function GET(
   _req: Request,
@@ -21,9 +22,7 @@ export async function GET(
   const svc = getPodService();
   try {
     const secrets = await svc.listSecrets(user.id, slug);
-    const rawRequests = await svc.secretRequests(user.id, slug).catch(() => []);
-    const declared = new Set(secrets.map((s) => s.key));
-    const requests = rawRequests.filter((r) => !declared.has(r.key));
+    const requests = await svc.secretRequests(user.id, slug).catch(() => []);
     return NextResponse.json({ secrets, requests });
   } catch (e) {
     return NextResponse.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });

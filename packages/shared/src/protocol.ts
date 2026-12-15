@@ -73,6 +73,17 @@ export interface PodAgentState {
    * Optional so an OLDER pod image that never sends it doesn't break a newer consumer — absent
    * is treated as capable (the common case), same back-compat posture as `rcState`. */
   rcCapable?: boolean;
+  /** Its window is a bare shell — the agent exited (PODWAY-AGENT-EXITED). Signed in but not running.
+   * Optional: older images do not send it. */
+  exited?: boolean;
+  /** The Claude login's plan, lower-case ("pro", "max", "team", "enterprise"), read from ONE field of the
+   * credentials file (never the token). On Team/Enterprise, Remote Control stays off until an Owner of the
+   * Claude organization turns it on — the cockpit says so instead of "couldn't be verified" (2026-10-17).
+   * Null/absent = unknown (Codex, API key, older image). */
+  plan?: string | null;
+  /** Claude refused Remote Control with "disabled by your organization's policy" (primary Claude only).
+   * A restore then restarts Claude, which re-reads the policy. Absent on older images. */
+  rcOrgDisabled?: boolean;
 }
 
 /** A problem the pod is reporting about itself (pod-agent health checks). Empty
@@ -91,6 +102,26 @@ export interface PodIssue {
   ownerDetail?: string;
   fixable: boolean;
   agent?: string;
+  /** Raw evidence for a terminal reader (doctor, bug reports): a crash loop's exit code and last log
+   * lines, scrubbed on the pod. Never rendered in the cockpit. */
+  evidence?: string;
+  /** When this problem started (epoch ms), stable for the whole episode — a job that flaps between
+   * "running for a second" and "backed off" keeps one value until it has stayed up 10 minutes. The
+   * agent-job notice is keyed on it (once per problem). Absent on older pod bundles. */
+  since?: number;
+}
+
+/**
+ * The startup job behind an AGENT-ONLY issue, or null (alerts option B, owner 2026-11-15).
+ *
+ * `repair-gave-up:startup:<slug>` for anything but the dev server is a background job the agent added
+ * (`podway startup add`): only the agent can fix it, so it is never an owner alert — the agent gets one
+ * pod message instead. Classified from the issue ID alone, so a pod on an older bundle (which still
+ * reports these as critical) is treated the same.
+ */
+export function agentJobOf(issueId: string): string | null {
+  const m = /^repair-gave-up:startup:(.+)$/.exec(issueId);
+  return m && m[1] !== "dev-server" ? m[1]! : null;
 }
 
 export type ClientMessage =
@@ -101,6 +132,9 @@ export type ClientMessage =
   | { type: "select-window"; index: number }
   /** Open a new tmux window (the tab strip's "+"), then make it active. */
   | { type: "new-window" }
+  /** Scroll the pane's tmux history (copy mode): `lines` > 0 = older, < 0 = newer, 0 = back to
+   *  live. tmux draws in the alternate screen, so the browser terminal has no scrollback of its own. */
+  | { type: "scroll"; lines: number }
   | { type: "ping" };
 
 export type AgentMessage =
@@ -126,6 +160,8 @@ export type AgentMessage =
    * changes, so the client can render/refresh its tab strip. */
   | { type: "windows"; windows: WindowInfo[] }
   | { type: "exit"; code: number }
+  /** Whether the pane is scrolled back into history (copy mode) — the client shows "Back to live". */
+  | { type: "scrolled"; active: boolean }
   | { type: "pong" };
 
 export type ProtocolMessage = ClientMessage | AgentMessage;
@@ -144,6 +180,8 @@ export function isClientMessage(x: unknown): x is ClientMessage {
       return typeof x.index === "number";
     case "new-window":
       return true;
+    case "scroll":
+      return typeof x.lines === "number" && Number.isInteger(x.lines) && Math.abs(x.lines) <= 500;
     case "ping":
       return true;
     default:
@@ -185,6 +223,8 @@ export function isAgentMessage(x: unknown): x is AgentMessage {
       return Array.isArray(x.windows) && x.windows.every(isWindowInfo);
     case "exit":
       return typeof x.code === "number";
+    case "scrolled":
+      return typeof x.active === "boolean";
     case "pong":
       return true;
     default:

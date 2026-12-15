@@ -24,7 +24,9 @@ export function credentialState(agent: string, credsPath: string): {
     const hash = createHash("sha256").update(content).digest("hex").slice(0, 16);
     if (content.trim().length === 0) return { agent, authed: false, hash, expired: false, expiresAt: null };
     const expiresAt = credentialExpiresAt(agent, content);
-    const expired = expiresAt != null && expiresAt < Date.now();
+    // A rejected refresh (invalid_grant) makes Claude blank the tokens but KEEP refreshTokenExpiresAt,
+    // so the hard expiry alone still reads healthy (owner investigation, 2026-11-04). Blank = dead.
+    const expired = (expiresAt != null && expiresAt < Date.now()) || credentialBlanked(agent, content);
     return { agent, authed: !expired, hash, expired, expiresAt };
   } catch {
     return { agent, authed: false, hash: "", expired: false, expiresAt: null };
@@ -48,6 +50,20 @@ export function reconnectLanded(
   if (curExpiresAt == null) return false; // no live credential yet — the reconnect is still in progress
   if (baseExpiresAt == null) return true; // there was no prior login to renew; any credential is the new one
   return curExpiresAt > baseExpiresAt + marginMs;
+}
+
+/** Claude wrote an emptied login after the server rejected its refresh token: refreshToken "" (and
+ * accessToken "", expiresAt 0). Only the Claude OAuth shape; any other shape reads as not blanked. */
+function credentialBlanked(agent: string, content: string): boolean {
+  if (agent === "codex") return false;
+  try {
+    const j = JSON.parse(content) as Record<string, unknown>;
+    const o = j.claudeAiOauth as Record<string, unknown> | undefined;
+    if (!o || typeof o !== "object") return false;
+    return o.refreshToken === "" || (o.accessToken === "" && o.expiresAt === 0);
+  } catch {
+    return false;
+  }
 }
 
 /** The hard-expiry epoch (ms) from a credential blob, or null when the shape doesn't expose one.
@@ -110,6 +126,12 @@ export function linksFromPaneText(text: string, limit = 5): string[] {
     let m: RegExpExecArray | null;
     while ((m = URL_RE.exec(line))) {
       let url = m[0];
+      let cut = false;
+      // Claude Code 2.1.x indents every row of its sign-in box (2 spaces on a phone, ogo.co.il dev
+      // 2026-10-22): continuation rows then start at the URL's OWN indent. Only when spaces alone
+      // precede the URL; the start row's `-J` padding is ignored in that case too.
+      const indent = /^ +$/.test(line.slice(0, m.index)) ? m.index : 0;
+      const lineEnd = indent ? line.trimEnd().length : line.length;
       // The claude /login TUI slices a long URL across consecutive rows, each cut at the pane boundary
       // — but ~2 chars SHORT of the full pane width, so the OLD gate `line.length >= paneWidth - 1`
       // never fired (and its `next.length < paneWidth - 1` broke on every middle row): the trailing
@@ -118,7 +140,7 @@ export function linksFromPaneText(text: string, limit = 5): string[] {
       // appending the following PURE-URL rows — with NO width math. A row that isn't wholly URL-charset
       // (empty, a shell prompt with its trailing space, or prose with spaces) ends the rejoin, which is
       // exactly the real URL's boundary.
-      if (m.index + m[0].length === line.length) {
+      if (m.index + m[0].length === lineEnd) {
         for (let row = i + 1; row < lines.length; row++) {
           // TRIM THE ROW FIRST. `capture-pane -J` PRESERVES trailing spaces, so the last row of a
           // wrapped URL — the short one — arrives padded to the pane width. URL_CONTINUATION is
@@ -129,8 +151,12 @@ export function linksFromPaneText(text: string, limit = 5): string[] {
           //
           // This is also the 'Missing state parameter' failure from 2026-08-22: that fix corrected the
           // width maths but not the padding, so the same final row was still being lost.
-          const raw = lines[row];
+          let raw = lines[row];
           if (!raw) break;
+          if (indent) {
+            if (!raw.startsWith(" ".repeat(indent)) || raw[indent] === " ") break;
+            raw = raw.slice(indent);
+          }
           // `capture-pane -J` PRESERVES trailing spaces, so the LAST row of a wrapped URL — being
           // short — arrives padded to the pane width and fails the anchored charset test. That lost
           // the trailing `&state=`, the URL never completed, and the cockpit sat on "Getting Claude's
@@ -144,7 +170,17 @@ export function linksFromPaneText(text: string, limit = 5): string[] {
           // neither; every real continuation of an OAuth URL has both.
           const trimmed = raw.replace(/\s+$/, "");
           const padded = trimmed.length !== raw.length;
-          const next = !padded || /[=&]/.test(trimmed) ? trimmed : raw;
+          // Inside an indented box no shell prompt can follow at that indent, so trim always.
+          // A padded row that is pure base64url is the tail of a wrapped param VALUE (state=…split by the
+          // wrap, ogo.co.il dev 2026-11-22): no `=`/`&`, but no prompt is ever made of only these chars
+          // either (prompts carry `$`, `#`, `>`, `@`, `:` or a space).
+          const next = indent || !padded || /[=&]/.test(trimmed) || /^[A-Za-z0-9_-]+$/.test(trimmed) ? trimmed : raw;
+          // A scroll arrow ending the row = the box cut the URL off: report nothing, never a
+          // truncated URL (it opens a wrong page).
+          if (/[↓▼…]$/.test(next) && URL_CONTINUATION.test(next.slice(0, -1))) {
+            cut = true;
+            break;
+          }
           if (!next || !URL_CONTINUATION.test(next)) break;
           url += next;
           i = row; // consumed — don't re-scan these rows as fresh fragments
@@ -155,7 +191,7 @@ export function linksFromPaneText(text: string, limit = 5): string[] {
       // includes that trailing `.`, so the captured session/sign-in URL 404s (velsa, n8n pod). None of
       // these chars ever legitimately end one of our URLs (query params end alphanumeric).
       url = url.replace(/[.,;:!?]+$/, "");
-      found.push(url);
+      if (!cut) found.push(url);
     }
   }
 
@@ -309,6 +345,23 @@ export async function selectWindow(
   }
 }
 
+/**
+ * Scroll a pane through tmux's own history (copy mode) and report whether it is still scrolled
+ * back. tmux draws in the terminal's ALTERNATE screen, so the browser has no scrollback of its own —
+ * the history lives here (owner, 2026-10-22: "can't scroll back"). `lines` > 0 = older (enters copy
+ * mode with -e, which leaves it again on reaching the bottom), < 0 = newer, 0 = back to live.
+ */
+export async function scrollPane(target: string, lines: number, opts: TmuxExecOpts = {}): Promise<boolean> {
+  const inMode = async () => (await tmux(["display", "-p", "-t", target, "#{pane_in_mode}"], opts)).trim() === "1";
+  if (lines > 0) {
+    if (!(await inMode())) await tmux(["copy-mode", "-e", "-t", target], opts);
+    await tmux(["send-keys", "-t", target, "-X", "-N", String(lines), "scroll-up"], opts);
+  } else if (await inMode()) {
+    await tmux(["send-keys", "-t", target, "-X", ...(lines < 0 ? ["-N", String(-lines), "scroll-down"] : ["cancel"])], opts);
+  }
+  return inMode();
+}
+
 /** Open a new shell window in the session, rooted at ~/work, and make it active
  * (the tab strip's "+"). Best-effort — a tmux hiccup shouldn't crash the client. */
 export async function newWindow(sessionName: string, opts: TmuxExecOpts = {}): Promise<void> {
@@ -379,14 +432,77 @@ function pidAlive(name: string): boolean {
  * sleeps) or its `bridgeSessionId` (we believe remote control is on when it
  * isn't, and hand out a dead URL).
  */
-export function sessionStateFromDisk(): { url?: string; status?: string; waitingFor?: string; startedAt?: number } {
+/**
+ * Claude's session file says "shell" both while a turn runs a command AND while Claude sits IDLE with a
+ * background task still running (a server it started, "1 shell still running" in its footer). Treating the
+ * idle case as busy deferred every scheduled job and notice on the GTM pod for days, showed "Working" on
+ * its card and kept it out of night updates (2026-11-11). The pane tells them apart: Claude prints
+ * "esc to interrupt" only while a turn runs. main.ts samples the agent pane while the file says "shell".
+ */
+export function readShellPane(text: string): { idle: boolean; bgTasks: number } {
+  const idle = !/esc to interrupt/i.test(text);
+  const m = /(\d+)\s+(?:background\s+)?shells?\b/i.exec(text);
+  return { idle, bgTasks: m ? Number(m[1]) : idle ? 1 : 0 };
+}
+let shellHint: { idle: boolean; bgTasks: number; at: number } | null = null;
+/** The Remote Control link of the live Claude running in ONE tmux pane ("main:@0.%0", as Claude writes it
+ * in its session file's `tmux` field), or undefined. Per pane, so an added Claude's link never reads as the
+ * primary's. The greeter uses it to never type `/remote-control` into an already-linked Claude: that only
+ * opens the "Disconnect this session / ❯ Continue" menu (emailprices.com, 2026-12-01). */
+export function bridgeUrlForPane(tmuxRef: string): string | undefined {
+  let files: string[];
+  try {
+    files = readdirSync(sessionsDir());
+  } catch {
+    return undefined;
+  }
+  for (const f of files) {
+    if (!f.endsWith(".json") || !pidAlive(f.slice(0, -".json".length))) continue;
+    try {
+      const j = JSON.parse(readFileSync(`${sessionsDir()}/${f}`, "utf8")) as { tmux?: unknown; bridgeSessionId?: unknown };
+      if (j.tmux === tmuxRef && typeof j.bridgeSessionId === "string" && j.bridgeSessionId.startsWith("session_")) {
+        return `https://claude.ai/code/${j.bridgeSessionId}`;
+      }
+    } catch {
+      // skip unreadable/partial files
+    }
+  }
+  return undefined;
+}
+
+/** How long a pane reading counts: a stale "idle" must never hide a turn that started since. */
+export const SHELL_HINT_MS = 45_000;
+export function noteShellPane(text: string, now = Date.now()): void {
+  shellHint = { ...readShellPane(text), at: now };
+}
+
+/** The agent pane's ref as Claude writes it in its session file's `tmux` field ("main:@0.%0"), or undefined. */
+export async function agentPaneRef(sessionName: string, opts: TmuxExecOpts = {}): Promise<string | undefined> {
+  const target = await agentWindowTarget(sessionName, opts);
+  const ref = await tmux(["display-message", "-p", "-t", target, "#{session_name}:#{window_id}.#{pane_id}"], opts).catch(() => "");
+  return ref.trim() || undefined;
+}
+
+/** `paneRef`: read only the Claude in that pane (a session file with no `tmux` field still counts). Without
+ * it every live Claude is merged — so a leftover sign-in window stuck at /login ("dialog open") read as the
+ * AGENT waiting on the owner, and held its chat jobs all day (TheAgenticWork, 2026-12-01). */
+export function sessionStateFromDisk(now = Date.now(), paneRef?: string): {
+  url?: string;
+  status?: string;
+  /** Claude's own status before the pane refinement ("shell" stays "shell" here). */
+  rawStatus?: string;
+  /** Background tasks of an IDLE Claude (status refined from "shell" to "idle"). */
+  bgTasks?: number;
+  waitingFor?: string;
+  startedAt?: number;
+} {
   let files: string[];
   try {
     files = readdirSync(sessionsDir());
   } catch {
     return {};
   }
-  const out: { url?: string; status?: string; waitingFor?: string; startedAt?: number } = {};
+  const out: { url?: string; status?: string; rawStatus?: string; bgTasks?: number; waitingFor?: string; startedAt?: number } = {};
   for (const f of files) {
     if (!f.endsWith(".json")) continue;
     if (!pidAlive(f.slice(0, -".json".length))) continue;
@@ -396,7 +512,9 @@ export function sessionStateFromDisk(): { url?: string; status?: string; waiting
         status?: unknown;
         waitingFor?: unknown;
         startedAt?: unknown;
+        tmux?: unknown;
       };
+      if (paneRef && typeof j.tmux === "string" && j.tmux !== paneRef) continue;
       // Newest live claude start (rc-heartbeat.ts: a just-restarted claude has no heartbeat yet).
       if (typeof j.startedAt === "number" && (out.startedAt == null || j.startedAt > out.startedAt)) out.startedAt = j.startedAt;
       // `waitingFor: "dialog open"` — the CLI telling us a modal is blocking the
@@ -414,6 +532,11 @@ export function sessionStateFromDisk(): { url?: string; status?: string; waiting
       // skip unreadable/partial files
     }
   }
+  out.rawStatus = out.status;
+  if (out.status === "shell" && shellHint?.idle && now - shellHint.at < SHELL_HINT_MS) {
+    out.status = "idle";
+    out.bgTasks = shellHint.bgTasks;
+  }
   return out;
 }
 
@@ -423,6 +546,84 @@ const CODEX_SESSIONS_DIR = "/home/dev/.codex/sessions";
 /** Parse the timestamp of the LAST entry in a Claude transcript. Reads only the file's TAIL so a huge
  * transcript costs a bounded read, not a full slurp. Claude appends one JSON object per line, each
  * with a top-level `"timestamp":"<ISO>"`. Returns epoch ms of the newest line that has one, else 0. */
+/**
+ * The last `maxBytes` of a text file, starting at a line boundary ("" if missing/unreadable).
+ * The autopilot read the WHOLE Claude transcript every 30 s to look at its last 400 lines; on the
+ * afisha crawler (2026-10-25) that file was 475 MB, so the pod-agent peaked at 2.75 GB and the pod
+ * hit out-of-memory when its crawl spiked too.
+ */
+/** PIDs of the live Claude sessions (~/.claude/sessions/<pid>.json). */
+export function claudeSessionPids(): number[] {
+  try {
+    return readdirSync(sessionsDir())
+      .filter((f) => f.endsWith(".json") && pidAlive(f.slice(0, -5)))
+      .map((f) => Number(f.slice(0, -5)))
+      .filter((n) => Number.isInteger(n) && n > 0);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Total CPU ms used by every DESCENDANT of `roots` (the agent's background shells and what they ran,
+ * incl. reaped children via cutime/cstime) — read from /proc. Undefined with no roots or no /proc.
+ * The autopilot uses it to tell a background job that works from one that only waits.
+ * ponytail: assumes USER_HZ = 100 (true on Linux x86/arm builds we ship).
+ */
+export function descendantsCpuMs(roots: number[], proc = "/proc"): number | undefined {
+  if (!roots.length) return undefined;
+  const kids = new Map<number, number[]>();
+  const cpu = new Map<number, number>();
+  let entries: string[];
+  try {
+    entries = readdirSync(proc).filter((d) => /^\d+$/.test(d));
+  } catch {
+    return undefined;
+  }
+  for (const d of entries) {
+    try {
+      const st = readFileSync(`${proc}/${d}/stat`, "utf8");
+      const f = st.slice(st.lastIndexOf(")") + 2).split(" "); // f[0]=state f[1]=ppid … f[11..14]=u/s/cu/cs time
+      const pid = Number(d);
+      const ppid = Number(f[1]);
+      cpu.set(pid, (Number(f[11]) + Number(f[12]) + Number(f[13]) + Number(f[14])) * 10);
+      kids.set(ppid, [...(kids.get(ppid) ?? []), pid]);
+    } catch {
+      /* the process exited mid-scan */
+    }
+  }
+  let total = 0;
+  const stack = roots.flatMap((r) => kids.get(r) ?? []);
+  const seen = new Set<number>();
+  while (stack.length) {
+    const p = stack.pop()!;
+    if (seen.has(p)) continue;
+    seen.add(p);
+    total += cpu.get(p) ?? 0;
+    stack.push(...(kids.get(p) ?? []));
+  }
+  return total;
+}
+
+export function readTail(file: string, maxBytes = 2 * 1024 * 1024): string {
+  let fd = -1;
+  try {
+    const size = statSync(file).size;
+    const n = Math.min(size, maxBytes);
+    if (n === 0) return "";
+    fd = openSync(file, "r");
+    const buf = Buffer.alloc(n);
+    readSync(fd, buf, 0, n, size - n);
+    const text = buf.toString("utf8");
+    // Started mid-file: drop the partial first line.
+    return n < size ? text.slice(text.indexOf("\n") + 1) : text;
+  } catch {
+    return "";
+  } finally {
+    if (fd >= 0) try { closeSync(fd); } catch { /* already closed */ }
+  }
+}
+
 function lastTimestampInJsonl(file: string): number {
   let fd = -1;
   try {
@@ -502,6 +703,106 @@ export function lastAgentActivityMs(
   });
   if (newest === 0) return null;
   return Math.max(0, now - newest);
+}
+
+/**
+ * The text of an OWNER's turn in one transcript line, or null (activation funnel: "agent first message").
+ * Claude: a `user` entry that is not meta, not a subagent's, and not a tool result. Codex: an
+ * `event_msg` of type `user_message`. Turns Podway itself typed are not the owner's: the kickoff/resume
+ * triggers and the kickoff text (`ignore`), slash commands and harness tags (`<…>`), `[podway…]` notices and
+ * autopilot nudges.
+ */
+export function ownerTurn(line: string, ignore: ReadonlySet<string>): { text: string; at: number } | null {
+  let d: Record<string, any>;
+  try {
+    d = JSON.parse(line);
+  } catch {
+    return null;
+  }
+  let text: string | null = null;
+  if (d?.type === "user" && !d.isMeta && !d.isSidechain && d.message?.role === "user") {
+    const c = d.message.content;
+    if (typeof c === "string") text = c;
+    else if (Array.isArray(c) && !c.some((b) => b?.type === "tool_result")) {
+      text = c.filter((b) => b?.type === "text").map((b) => String(b.text ?? "")).join(" ");
+    }
+  } else if (d?.type === "event_msg" && d.payload?.type === "user_message") {
+    text = String(d.payload.message ?? "");
+  }
+  const t = text?.trim();
+  if (!t || t.startsWith("<") || t.startsWith("/") || t.startsWith("[podway") || t.includes("(Autopilot:") || ignore.has(t)) return null;
+  const at = Date.parse(String(d.timestamp ?? ""));
+  return Number.isFinite(at) ? { text: t, at } : null;
+}
+
+/**
+ * When the owner first typed to the agent (epoch ms), or null — read incrementally: each file from where
+ * the last call stopped, and never again once found (a first turn never changes). The reader is stateful;
+ * the pod-agent keeps one.
+ */
+export function firstOwnerTurnReader(
+  ignore: () => string[],
+  claudeRoot = CLAUDE_PROJECTS_DIR,
+  codexRoot = CODEX_SESSIONS_DIR,
+): () => number | null {
+  let found: number | null = null;
+  const offsets = new Map<string, number>();
+  const scan = (file: string, skip: ReadonlySet<string>): number | null => {
+    let fd = -1;
+    try {
+      const size = statSync(file).size;
+      const from = offsets.get(file) ?? 0;
+      if (size <= from) return null;
+      fd = openSync(file, "r");
+      // ponytail: at most 4 MB per call per file; a bigger backlog is read over the next calls.
+      const buf = Buffer.alloc(Math.min(size - from, 4 << 20));
+      readSync(fd, buf, 0, buf.length, from);
+      const end = buf.lastIndexOf(10); // only whole lines; a half-written one is read next time
+      if (end < 0) return null;
+      offsets.set(file, from + end + 1);
+      let first: number | null = null;
+      for (const line of buf.subarray(0, end).toString("utf8").split("\n")) {
+        const turn = line.includes('"user') ? ownerTurn(line, skip) : null;
+        if (turn && (first === null || turn.at < first)) first = turn.at;
+      }
+      return first;
+    } catch {
+      return null;
+    } finally {
+      if (fd >= 0) try { closeSync(fd); } catch { /* already closed */ }
+    }
+  };
+  const walk = (dir: string, depth: number, onFile: (p: string) => void): void => {
+    let names: string[];
+    try {
+      names = readdirSync(dir);
+    } catch {
+      return;
+    }
+    for (const n of names) {
+      const p = `${dir}/${n}`;
+      try {
+        if (statSync(p).isDirectory()) {
+          if (depth < 5) walk(p, depth + 1, onFile);
+        } else if (n.endsWith(".jsonl")) onFile(p);
+      } catch {
+        /* skip */
+      }
+    }
+  };
+  return () => {
+    if (found !== null) return found;
+    const skip = new Set(ignore().map((s) => s.trim()).filter(Boolean));
+    let first: number | null = null;
+    const onFile = (p: string) => {
+      const t = scan(p, skip);
+      if (t !== null && (first === null || t < first)) first = t;
+    };
+    walk(claudeRoot, 0, onFile);
+    walk(codexRoot, 0, onFile);
+    found = first;
+    return found;
+  };
 }
 /**
  * The newest Claude transcript .jsonl for a given working directory, or null if none.
@@ -643,3 +944,43 @@ export function repairEmptyJsonFile(p: string, fallback: string, uid?: number, g
   if (uid != null && gid != null) chownSync(p, uid, gid);
   return true;
 }
+
+/** The Claude login's plan ("pro", "max", "team", "enterprise"), from `claudeAiOauth.subscriptionType`
+ * only — the token is never read out. null when unknown or unreadable. */
+export function credentialPlan(credsPath: string): string | null {
+  try {
+    const t = (JSON.parse(readFileSync(credsPath, "utf8")) as { claudeAiOauth?: { subscriptionType?: unknown } })
+      .claudeAiOauth?.subscriptionType;
+    return typeof t === "string" && t ? t.toLowerCase() : null;
+  } catch {
+    return null;
+  }
+}
+
+/** A captured OAuth URL is only usable once the WHOLE thing has painted. The claude TUI hard-wraps
+ * the sign-in URL across ~6 pane lines, so a health tick that samples MID-RENDER can grab a partial —
+ * and the partial is CACHED STICKILY, so a truncated URL sticks forever. `redirect_uri` alone is not
+ * enough: it appears EARLY (line 2), so a 5-of-6-line capture ending at `…code_challenge_method=S256`
+ * still has it but is missing the trailing `&state=…`, which OAuth requires — Claude then rejects it
+ * as "Missing state parameter" (velsa hit this on afisha, 2026-08-22). `state` is the LAST param, so
+ * requiring BOTH redirect_uri AND state proves the URL painted end-to-end before we cache it. We keep
+ * re-capturing each tick until then. Non-oauth `/login` URLs pass through unchanged. */
+export const isCompleteAuthUrl = (u: string): boolean => {
+  if (!/oauth/i.test(u)) return true;
+  // Claude Code 2.1.330 prints a SHORT link (canary, 2026-11-23): `claude.ai/oauth/authorize?<token>`,
+  // no params. Its encoder (`tZe` in the 2.1.330 binary) writes the scope set as a base64url bitmask
+  // (2 chars for /login's scopes) followed by the 43-char code_challenge: 45 chars. Only a full-length
+  // token is complete, so a link cut mid-paint is never cached. A new scope would make it 46 and the
+  // CLI-drift canary goes red before the pin moves. Keep in sync: apps/web/lib/sign-in-link.ts,
+  // scripts/incus/golden-path-probe.mjs.
+  const short = /^https:\/\/claude\.ai\/oauth\/authorize\?([^=&]*)$/.exec(u);
+  if (short) return /^[A-Za-z0-9_-]{45}$/.test(short[1]);
+  if (!/[?&]redirect_uri=/.test(u) || !/[?&]state=/.test(u)) return false;
+  // Claude's PKCE values are 32 random bytes in base64url: exactly 43 chars. A shorter one means the
+  // rejoin lost a row (a 26-char state reached the owner, ogo.co.il dev 2026-11-22): never cache it.
+  if (/claude\.(com|ai)\//.test(u)) {
+    const param = (k: string) => new URL(u).searchParams.get(k) ?? "";
+    return param("state").length === 43 && param("code_challenge").length === 43;
+  }
+  return true;
+};

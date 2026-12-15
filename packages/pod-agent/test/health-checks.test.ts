@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { computeIssues, worstSeverity, type HealthInput } from "../src/health-checks.js";
+import { computeIssues, worstSeverity, JOB_ALERT_HELD_MS, JOB_HELD_MS, type HealthInput } from "../src/health-checks.js";
 
 const healthy: HealthInput = {
   sessionAlive: true,
@@ -10,6 +10,25 @@ const healthy: HealthInput = {
 };
 
 describe("health checks", () => {
+  it("a failed job's alert held past 30 min is an issue (the agent hasn't seen it); none before or once delivered", () => {
+    expect(computeIssues({ ...healthy, jobAlertHeldMs: JOB_ALERT_HELD_MS - 1 })).toEqual([]);
+    expect(computeIssues({ ...healthy, jobAlertHeldMs: null })).toEqual([]);
+    const out = computeIssues({ ...healthy, jobAlertHeldMs: 11 * 60 * 60_000 });
+    expect(out).toHaveLength(1);
+    expect(out[0]).toMatchObject({ id: "job-alert-held", severity: "warn" });
+    expect(out[0]!.detail).toContain("failed 11 h ago");
+  });
+
+  it("a chat job held past 60 min is ONE issue whose title names the job and what holds it", () => {
+    const why = "Morning brief is waiting: Claude has an open question";
+    expect(computeIssues({ ...healthy, jobHeld: { ms: JOB_HELD_MS - 1, why } })).toEqual([]);
+    expect(computeIssues({ ...healthy, jobHeld: null })).toEqual([]);
+    const out = computeIssues({ ...healthy, jobHeld: { ms: 3 * 60 * 60_000, why } });
+    expect(out).toHaveLength(1);
+    expect(out[0]).toMatchObject({ id: "job-held", severity: "warn", title: why });
+    expect(out[0]!.detail).toContain("held 3 h");
+  });
+
   it("a healthy pod reports NOTHING — green must be empty, not a wall of green rows", () => {
     expect(computeIssues(healthy)).toEqual([]);
     expect(worstSeverity([])).toBeNull();
@@ -42,6 +61,24 @@ describe("health checks", () => {
     const issue = stuck.find((i) => i.id === "agent-menu-stuck:claude-code");
     expect(issue?.title).toMatch(/waiting on you/i);
     expect(issue?.detail).toMatch(/folder-trust/i);
+  });
+
+  it("an unfixable stuck agent is ONE issue (agent-stuck:…, what the gateway emails on), not also 'waiting on you'", () => {
+    const out = computeIssues({
+      ...healthy,
+      agents: [{ id: "claude-code", window: 0, authed: true, stuckGate: "an unrecognized prompt", stuckAlert: { issue: "unknown-screen", since: 1 } }],
+    });
+    const ids = out.map((i) => i.id).filter((id) => id?.startsWith("agent-"));
+    expect(ids).toEqual(["agent-stuck:claude-code:unknown-screen"]);
+    expect(out.find((i) => i.id === "agent-stuck:claude-code:unknown-screen")?.since).toBe(1);
+  });
+
+  it("an agent that never signed in is never 'stuck' (it is waiting for the owner's sign-in)", () => {
+    const out = computeIssues({
+      ...healthy,
+      agents: [{ id: "claude-code", window: 0, authed: false, stuckAlert: { issue: "unknown-screen", since: 1 } }],
+    });
+    expect(out.map((i) => i.id).filter((id) => id?.startsWith("agent-stuck:"))).toEqual([]);
   });
 
   it("surfaces a context-overflow reset as an INFO note (not an action the owner must take)", () => {
@@ -180,10 +217,27 @@ describe("a startup command whose folder is gone", () => {
     expect(issue.fixable).toBe(false);
   });
 
-  it("keeps the ordinary retry advice when the folder is fine", () => {
+  it("gives the agent the fix-or-remove advice when the folder is fine — and no doctor --fix", () => {
     const [issue] = computeIssues({ ...healthy, repairGaveUp: ["startup:preview-3000"] });
     expect(issue.title).toMatch(/keeps failing to start/i);
     expect(issue.detail).toMatch(/startup restart preview-3000/);
+    expect(issue.detail).toMatch(/startup remove preview-3000/);
+    // Alerts option B: doctor no longer restarts an agent job (that only produced a fake "fixed").
+    expect(issue.detail).not.toMatch(/doctor --fix/i);
+    expect(issue.fixable).toBe(false);
+  });
+
+  it("the dev server stays doctor-fixable", () => {
+    const [issue] = computeIssues({ ...healthy, repairGaveUp: ["startup:dev-server"] });
     expect(issue.fixable).toBe(true);
+  });
+
+  it("carries the episode start as `since`, so the agent notice is sent once per problem", () => {
+    const [issue] = computeIssues({
+      ...healthy,
+      repairGaveUp: ["startup:t01-shadow"],
+      startupFailingSince: { "startup:t01-shadow": 1_763_200_000_000 },
+    });
+    expect(issue.since).toBe(1_763_200_000_000);
   });
 });

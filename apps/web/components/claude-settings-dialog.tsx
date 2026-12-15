@@ -413,9 +413,14 @@ export default function ClaudeSettingsDialog({ slug }: { slug: string }) {
           <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)} disabled={saving}>
             Cancel
           </Button>
-          <Button size="sm" onClick={save} disabled={saving || loading || !dirty}>
-            {saving && <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />}
-            {saving ? "Saving…" : "Save"}
+          <Button
+            size="sm"
+            onClick={save}
+            disabled={loading || !dirty}
+            pending={saving}
+            pendingLabel={<><Loader2 className="h-3.5 w-3.5 animate-spin" />Saving…</>}
+          >
+            Save
           </Button>
         </DialogFooter>
       </DialogContent>

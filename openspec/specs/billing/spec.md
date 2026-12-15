@@ -46,6 +46,31 @@ pod costs) SHALL still render truthfully.
 - **THEN** the pod cost list still shows real per-size prices, and the Payment method, Invoices,
   Referral, and credit-history sections show placeholder copy with no card/invoice/Stripe read
 
+### Requirement: Mock-charges mode takes no money and penalizes no one
+
+One switch, `PODWAY_BILLING_MOCK_CHARGES=1` (default OFF in code; set on prod as a Fly secret on BOTH
+podway-web and podway-gateway since 2026-12-14, while the Stripe account awaits verification), SHALL
+stop every path that takes money and every non-payment penalty, at two chokepoints:
+`BillingService.syncSubscription` (the only path that creates/changes the Stripe subscription, i.e.
+every invoice, renewal and proration) makes NO Stripe call and logs `billing_mock_charge` with the owner
+id and the would-be monthly cents; `DunningService.evaluateOwner` (behind the sweep, `advance`, and the
+`invoice.payment_failed` webhook) reports every account as not delinquent, so no grace clock opens, no
+reminder email is sent, nothing is suspended, and an open delinquency resolves (resuming the pods it
+suspended). Saving a card (SetupIntent) and credit grants are unchanged; credit is not consumed because
+no invoice is created. A subscription that already exists in Stripe is left untouched (not cancelled).
+Self-host is unaffected: OSS has no billing (no Stripe key, no dunning sweep).
+
+#### Scenario: Mock on
+
+- **WHEN** a carded owner launches a pod, or an account with no working payment is swept past the grace period
+- **THEN** no Stripe subscription call is made, the would-be charge is logged, no reminder email is
+  sent, and no pod is suspended
+
+#### Scenario: Mock off
+
+- **WHEN** the switch is unset
+- **THEN** subscriptions and the non-payment safety net behave exactly as before
+
 ### Requirement: A stale Stripe customer never crashes billing
 
 A stored Stripe customer id can become invalid — most commonly a customer created in TEST mode being
@@ -73,6 +98,13 @@ Stripe subscription's current period end, with an estimated amount after credit)
 per-pod monthly line items with a total, and a credit-history list of the owner's grants (signup +
 referral) read from the `credit_grants` ledger. When the next-charge date cannot be read from Stripe,
 the tile SHALL fall back to a friendly "when credit runs out" rather than showing a wrong date.
+The account's free pod (the one billing never charges for, chosen by the same rule as the subscription:
+control-plane `accountFreePodId`) SHALL read "Free" at $0 and SHALL NOT count toward the monthly total.
+
+#### Scenario: The free pod reads Free
+
+- **WHEN** an owner whose account has a free pod (an offer or early access) opens Overview
+- **THEN** that pod's line reads "Free" instead of its list price, and the total excludes it
 
 #### Scenario: Owner with credit and pods
 
@@ -97,7 +129,11 @@ The Payment method tab SHALL show the default card's brand, last four digits, an
 Stripe), with actions to replace the card (the existing add-card SetupIntent flow, which primes
 Stripe Link with the owner's email so a returning Link member can pay in one tap) and to remove it.
 Removing the card SHALL require a confirm (the app's `useConfirm` dialog) and SHALL detach the saved
-card(s) from Stripe and clear the has-card mirror. When no card is on file, the tab SHALL instead
+card(s) from Stripe and clear the has-card mirror. An account with any pod that is not deleted
+(gone/destroyed/destroying) SHALL keep a card (owner, 2026-12-14: accounts added a card for the signup credit,
+removed it, and kept creating pods on the credit): removing its only card SHALL be refused server-side with
+"This is your only card. Add another card first, or delete your pods.", shown under the card; with several
+cards only the shown (default) card is removed and the next becomes the default. When no card is on file, the tab SHALL instead
 prompt to add one, stating the signup credit the owner gets when they do.
 
 #### Scenario: Card on file
@@ -107,9 +143,14 @@ prompt to add one, stating the signup credit the owner gets when they do.
 
 #### Scenario: Removing the card
 
-- **WHEN** the owner clicks Remove and confirms
+- **WHEN** the owner with no pods clicks Remove and confirms
 - **THEN** the saved card is detached from Stripe, the has-card flag is cleared, and the tab returns
   to the add-a-card prompt
+
+#### Scenario: The only card can't be removed while pods exist
+
+- **WHEN** an owner with one card and a running or suspended pod clicks Remove and confirms
+- **THEN** the card stays, and the tab shows "This is your only card. Add another card first, or delete your pods."
 
 #### Scenario: No card on file
 
@@ -136,39 +177,125 @@ recorded in `credit_grants` with reason `referral_referrer:<id>`, with the summe
 
 ### Requirement: The create Review step shows cost against credit
 
-On the cloud pod-create wizard's Review step, a cost card SHALL show the chosen size's monthly price,
-the owner's credit, and the amount charged now (`$0.00` when credit covers the first month), with a
-callout explaining that the credit covers roughly N months and the card is billed only when credit
-runs out. When the owner has no card on file, the card SHALL instead prompt to add one to receive the
-free signup credit. Self-host (no per-pod price) SHALL NOT show this card.
+On the cloud pod-create flow, when the chosen pod is NOT free, a cost note SHALL show the chosen size's
+monthly price, the owner's credit, and the amount charged now (`$0.00` when credit covers the first
+month), with a callout that the credit covers roughly N months and the card is billed only when credit
+runs out. When the owner has no card on file and the pod is not free, it SHALL instead prompt to add one
+to receive the free signup credit. When the pod IS free (within the no-card allowance, or a free-pod
+offer), the flow SHALL show only "Free" (or "Free during early access" for a carded
+owner's grandfathered free pod) and the button SHALL read "Create my pod". Self-host (no per-pod price)
+SHALL NOT show any cost note.
 
 #### Scenario: Creating a pod with covering credit and a card
-
-- **WHEN** an owner with a card and enough credit reaches Review
-- **THEN** the cost card shows the size price, the credit, "Charged now: $0.00", and a callout that
-  the credit covers ~N months
+- **WHEN** an owner with a card and enough credit creates a pod that is not free
+- **THEN** the cost note shows the size price, the credit, "Charged now: $0.00", and a callout that the
+  credit covers ~N months
 
 #### Scenario: Creating a pod with no card
-
-- **WHEN** an owner with no card on file reaches Review on cloud
-- **THEN** the cost card shows the size price and prompts to add a card to get the free credit
+- **WHEN** an owner with no card chooses a pod above the free allowance
+- **THEN** the cost note shows the size price and prompts to add a card to get the free credit
 
 #### Scenario: Creating the free Mini (early access)
-
-- **WHEN** an owner with no card creates a pod that keeps their running pods within the no-card free
-  RAM budget (`PODWAY_ACCOUNT_RAM_GB`, one Mini in prod) while billing is on
-- **THEN** the size step and Review say "Free during early access · no card needed" instead of a price, and the
-  button reads "Create my free pod"
-- **AND** the self-host landing labels Mini app cards "Free · early access", shows the hero offer "Your first app is free during early access. No card needed." and a "Start free" main button (no "alpha" wording anywhere — owner, 2026-10-08),
-  and sign-in shows "You're setting up <App> — free during early access, no card needed." when the `next` app fits
-  the visitor's no-card budget (`apps/web/lib/free-setup-note.ts`)
+- **WHEN** an owner with no card creates a pod within the no-card allowance (one Small in prod since
+  2026-10-18 — the scenario keeps its old name)
+- **THEN** the flow shows "Free" and no price, credit, or card prompt
+- **AND** the self-host landing labels an app card with the create page's exact words, "Free",
+  when the app's minimum size fits the early-access free pod (Mini or Small; none once early access ends), and
+  "From $<price>/mo" otherwise (QA F02, 2026-11-23); the catalog's app cards on the free path use the same words; it
+  shows the banner "During early access, one Small pod is free." (the one shared offer sentence, `FREE_OFFER` in
+  apps/web/lib/free-offer.ts; since 2026-12-13 public marketing pages say nothing about a card, neither "no card"
+  nor "card required" — the one factual line is in the billing doc and Terms §8) and a
+  "Start free" main button, and sign-in shows "You're setting up
+  <App> — free during early access." when the `next` app fits the visitor's no-card budget
 
 #### Scenario: A carded early-access owner creates their free pod
-
 - **WHEN** an owner with a card on file, whose grandfathered free pod (`freePodGb`) is not yet used, creates a pod
   that fits it
-- **THEN** the size step and Review say "Free during early access" (without "no card needed") instead of a price,
-  matching billing, which never charges that pod
+- **THEN** the flow says "Free during early access" (the plain "Free" label is for the no-card path) instead of a price, matching
+  billing, which never charges that pod
+
+### Requirement: The free pod needs a card after the cutoff
+
+On cloud, when `PODWAY_FREE_POD_NEEDS_CARD_FROM` (ISO date) is set, an account created at or after it
+(`freePodNeedsCard`, packages/shared/src/tiers.ts) SHALL have a no-card RAM budget of 0 (`noCardRamGb`): the
+create gate (`accountRamCapGb`) and dunning both use it, so it can create no pod — the free one included —
+until a card is on file, and lead passes and free-pod offers do not lift it. Its free pod (`freePodGb`) SHALL
+stay free once the card is there. A signed-out visitor counts as a new account (`new Date()`). The create
+flow SHALL show such an account its free pod with "Add a card to start your free pod" and under it "It
+verifies your account. We won't charge it for your free pod." plus an Add card button (signed out: the same
+lines, then sign in), with Create disabled until the card is added. Once the card is saved, the pod being
+created SHALL be created by itself (no second tap on Create) and the user lands on its page: saving the card
+records a create intent in sessionStorage (`podway:create-after-card:<env>`, honoured once, within 30 minutes),
+the wizard's draft holds the name/size/options, and the intent fires once the page shows the card on file. Unset = the
+previous no-card budget for everyone. Self-host is unaffected (no billing, unbounded budget).
+An account whose claimed offer (`user.free_offer`) is `support-restored` (set by hand after a support request)
+is exempt from the cutoff: it may run its free Small (2 GB) with no card, and dunning never bills it. Creator offers
+(`creator-*`, claimed by the first account on a creator link) are exempt the same way (owner, 2026-12-13): the
+creator's free pod runs with no card. The gate
+fails closed: if the account can't be read, cloud refuses the create/wake with a retryable error ("We couldn't
+check your account; try again in a minute.") rather than a free budget, and `launchPod` called with no cap
+uses a new account's no-card budget (0 past the cutoff), never the old free budget.
+
+Note: `PODWAY_EARLY_ACCESS_ENDED_AT` is a separate knob — once set, accounts created after it get NO free pod
+(`earlyAccessFreeGb` = 0), card or not.
+
+#### Scenario: A new account without a card
+- **WHEN** the cutoff is set and an account created after it, with no card, opens the create flow
+- **THEN** it sees "Add a card to start your free pod", Create is disabled, and the server gate refuses any pod
+
+#### Scenario: The same account adds a card
+- **WHEN** it adds a card on the create screen
+- **THEN** the Small it was creating is created with no second tap and it lands on the pod's page
+
+#### Scenario: Its free pod is not charged
+- **WHEN** it creates a Small with the card on file
+- **THEN** the flow says "Free during early access" and billing never charges that pod
+
+### Requirement: A user whose next pod is free sees no money
+
+A cloud user whose next pod is free (no card, within the no-card allowance) SHALL see no credit balance, no
+card prompt, and no "Billing" item in the navigation anywhere in the create flow, the catalog, or the set-up
+page. They SHALL see "Free" instead of a price line. The one exception is the size picker
+under "More options": every size card SHALL show its monthly price, with a "Free" note on the sizes the
+allowance covers (QA F15, owner-approved 2026-11-23: a "Free" note with no price read as a trick). Card prompts
+and "Billing" SHALL appear only once the user has a card, or when they choose a size or a second pod that the
+free allowance does not cover. The "needs more memory than you have left" line SHALL be shown only to a
+signed-in account whose running pods use memory, never to a signed-out visitor or an account with nothing
+running: they see the size's price line instead (QA F15: a visitor with no account saw both). The word "free" SHALL only ever
+mean "no cost" (never "memory left"). The create flow SHALL show a memory amount only when the chosen size does not fit
+the account's budget (to say why Create is off), never as routine information. Credit raises the budget but is
+not free: a credited account sees prices.
+
+#### Scenario: A first-time user walks the whole flow
+- **WHEN** a new no-card user goes from the landing page to a ready pod with the defaults
+- **THEN** no screen shows a price line, a card prompt, or "Billing" (the size cards under "More options" show
+  their monthly price)
+
+#### Scenario: Choosing a bigger size
+- **WHEN** that user opens "More options" and picks a size above the free one
+- **THEN** the price and the "Add a card" option appear for that choice
+
+### Requirement: An account with no card and no credit holds one pod
+
+On cloud with billing on, an account with no card and no credit (owner, 2026-10-18) SHALL hold at most ONE
+pod, running or suspended — its free pod. Creating another SHALL be refused, server-side in the launch
+action, with "Your free pod is in use. Add a card to create more."; the create flow SHALL show the same line
+with an "Add a card" action and no "Free" label, and catalog cards SHALL show prices. A pod in `error` or a
+deleted pod SHALL NOT count. A card or any credit (signup, referral, admin grant) SHALL lift the rule and
+raise the account's RAM budget to the carded budget. Admins, self-host, and billing-off deployments are
+exempt.
+
+#### Scenario: A second pod with no card
+- **WHEN** a no-card, no-credit owner who already has a pod (even a suspended one) tries to create another
+- **THEN** the create is refused with "Your free pod is in use. Add a card to create more."
+
+#### Scenario: Credit instead of a card
+- **WHEN** an admin grants credit to a no-card owner who has one pod
+- **THEN** that owner may create more pods, paid from the credit
+
+#### Scenario: A failed first pod
+- **WHEN** a no-card owner's only pod is in `error` or deleted
+- **THEN** they may create a new free pod
 
 ### Requirement: The signup-credit figure has a single source of truth
 
@@ -197,6 +324,14 @@ RAM budget (`noCardRamGb`: `PODWAY_ACCOUNT_RAM_GB`, or one Small for an `email-*
 leads were promised "free while in alpha") owes nothing and SHALL NOT be treated as delinquent — no
 reminder, no suspension. Above that budget (a bigger size, or a second pod) the rule above applies.
 
+The free pod is never suspended for non-payment (create-wizard-v1): when an account is suspended for
+non-payment, only its owed pods SHALL be suspended; its free pod (a free-pod offer or the early-access
+pod) keeps running, because it is not on the bill.
+
+#### Scenario: A delinquent account keeps its free pod
+- **WHEN** an account with a free Small and a paid Medium reaches the end of its grace period unpaid
+- **THEN** the Medium is suspended and the free Small keeps running
+
 Free-pod offers (owner, 2026-10-08): `FREE_POD_OFFERS` in `@podway/shared` lists offer links — today
 `selfhst-insider` (one Small, free for life), `noted-jeremy` and `selfhst-ethan` (partner trials, one pod up
 to Medium) — each capped at 100 accounts. A signed-in visit to `/start?ref=<key>` while that offer is
@@ -207,7 +342,9 @@ rules, and a no-card account may launch up to the offer's size. That free pod MA
 deleted) after 60 days with no client traffic AND no agent turn (an unknown agent signal never counts as
 idle); the owner resumes it like any suspended pod. The dashboard SHALL show the offer's label and the
 admin page SHALL show claims per offer out of its cap. `selfhst-tile-*` first-touch refs get the same free
-Small in alpha as `email-*` leads. Cloud-only.
+Small in alpha as `email-*` leads. Cloud-only. The create screen SHALL open on that free size (the biggest that fits the free budget) for any account
+whose free pod slot is unused, carded or not — not on Medium, which showed a free user two warnings
+(podway ops, 2026-11-23).
 
 Non-payment suspension SHALL suspend (reversibly), never delete, a pod. This behavior is cloud-only;
 under the self-host edition it SHALL NOT run.
@@ -292,14 +429,33 @@ $0), and the 30% app-maker share (owner, 2026-10-09). Lines that cannot be match
 - **THEN** that pod's app gets $6.00 of paid revenue and a $1.80 share
 
 
+### Requirement: The free offer is worded one way
+
+Every page that states the free offer (the landings and their banners, Terms §8, the docs billing page, /business,
+/agent-computer, /start, app pages, blog posts, FAQs) SHALL say exactly "During early access, one Small pod is
+free." (`apps/web/lib/free-offer.ts` `FREE_OFFER`, sized from `EARLY_ACCESS_FREE_SIZE`; owner, 2026-11-23), or the
+fragment "One Small pod free during early access" in a headline, CTA or meta description. A page SHALL NOT say
+"for life", name another size, or promise "your first app/pod/computer" free. Where resizing is described, it SHALL
+match billing: a free pod resized above Small is billed at its new size's full price, and another Small-or-smaller
+pod the owner runs then becomes the free one (`freePodId`: the biggest pod that fits is free).
+
+#### Scenario: The same sentence everywhere
+- **WHEN** a visitor reads the home pricing text, Terms §8, the docs billing page, /business or /agent-computer
+- **THEN** each says "During early access, one Small pod is free." (enforced by `test/free-offer-wording.test.ts`
+  and `e2e/landing-offer.spec.ts`)
+
 ### Requirement: Early-access accounts keep one free pod for life
 
-An account created during early access SHALL keep ONE free pod for life — a Mini, or a Small for an
-`email-`/`selfhst-tile-` lead — even after it adds a card: that pod is never a subscription item and never
+An account created during early access SHALL keep ONE free pod for life — a Small (create-wizard-v1,
+owner 2026-10-18; it was a Mini, or a Small for an `email-`/`selfhst-tile-` lead) — even after it adds a card: that pod is never a subscription item and never
 counted as owed (a bigger claimed offer wins). Early access ends when `PODWAY_EARLY_ACCESS_ENDED_AT` is set;
 accounts created before that instant stay grandfathered, accounts created after it do not get the pod.
 
 #### Scenario: A grandfathered account adds a card
 
-- **WHEN** an early-access account with a card runs a Mini and a Small
-- **THEN** only the Small is billed, before and after early access ends
+- **WHEN** an early-access account with a card runs a Small and a Mini
+- **THEN** only the Mini is billed, before and after early access ends
+
+#### Scenario: The free pod grows
+- **WHEN** a carded owner resizes their free Small to a Medium
+- **THEN** the Medium is billed at its full price (a pod is either free or paid; no partial discount)

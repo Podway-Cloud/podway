@@ -2,7 +2,9 @@
 
 import { RelayService, type RelayConnectionRow, type RelayTrafficRow } from "@podway/control-plane";
 import { createAppDb } from "@podway/db";
-import { requireApprovedUser, requireAdmin } from "./access";
+import type { RelayHealth } from "@podway/shared/relay-health";
+import { requireUser } from "./session";
+import { requireAdmin } from "./access";
 
 /**
  * Relay pairing and monitoring, from the web side.
@@ -39,7 +41,7 @@ export interface RelayCommand {
  * ever connect a relay as them.
  */
 export async function mintRelayCommand(): Promise<RelayCommand> {
-  const user = await requireApprovedUser();
+  const user = await requireUser();
   const { code, expiresAt } = await relayService().mintPairingCode(user.id);
   const command = `npx @podway/relay@latest start --gateway ${relayConnectUrl()} --code ${code}`;
   return { command, expiresAt };
@@ -51,8 +53,9 @@ export async function myRelayStatus(): Promise<{
   loginDomains: string[];
   dropCount: number;
   lastDroppedAt: string | null;
+  relayHealth: RelayHealth | null;
 }> {
-  const user = await requireApprovedUser();
+  const user = await requireUser();
   return relayService().isConnected(user.id);
 }
 
@@ -97,6 +100,8 @@ export interface MyRelayLive {
    * Survives reconnects, so it shows history even while currently connected. */
   dropCount: number;
   lastDroppedAt: string | null;
+  /** What the relay reports about itself (version, memory, restarts); null from a relay < 0.2.8. */
+  relayHealth: RelayHealth | null;
   health: TunnelHealth | null;
   /** Open now + totals since the gateway started. Null when not connected. The per-site
    * breakdown deliberately stays on the owner's machine (`relay dashboard`). */
@@ -104,7 +109,7 @@ export interface MyRelayLive {
 }
 
 export async function myRelayLive(): Promise<MyRelayLive> {
-  const user = await requireApprovedUser();
+  const user = await requireUser();
   const status = await relayService().isConnected(user.id);
   // No relay → nothing to ask the gateway. Skip the round-trip entirely.
   const token = process.env.ADMIN_API_TOKEN;
@@ -130,6 +135,35 @@ export async function myRelayLive(): Promise<MyRelayLive> {
     // The gateway being unreachable is not "the tunnel is broken" — say nothing rather
     // than show the owner a red light we cannot justify.
     return { ...status, health: null, usage: null };
+  }
+}
+
+/**
+ * The owner's "Disconnect": revoke every reconnect token they hold (so no machine — including one a
+ * token leaked from — can reconnect as them), then ask the gateway to close the live link with 4401,
+ * which the relay treats as "re-pair needed" and stops. Reconnect tokens slide on use, so this is the
+ * revocation path for a token that keeps being used. Owner-scoped: the id comes from the session.
+ */
+export async function disconnectMyRelay(): Promise<{ closed: boolean }> {
+  const user = await requireUser();
+  const svc = relayService();
+  await svc.revokeReconnectTokens(user.id);
+  // Read as disconnected now (the gateway's close handler would too, a moment later; it no-ops then).
+  await svc.markDisconnected(user.id);
+  const token = process.env.ADMIN_API_TOKEN;
+  const base = gatewayHttpBase();
+  if (!token || !base) return { closed: false };
+  try {
+    const res = await fetch(`${base}/relay-revoke?owner=${encodeURIComponent(user.id)}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}` },
+      cache: "no-store",
+      signal: AbortSignal.timeout(4_000),
+    });
+    return res.ok ? ((await res.json()) as { closed: boolean }) : { closed: false };
+  } catch {
+    // Tokens are already revoked: the relay is refused at its next reconnect even if this missed.
+    return { closed: false };
   }
 }
 

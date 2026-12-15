@@ -56,3 +56,12 @@ export async function learnTimezone(tz: string): Promise<void> {
     .set({ nightUpdateTz: tz })
     .where(and(eq(userTable.id, u.id), isNull(userTable.nightUpdateTz)));
 }
+
+/** The owner picks the night-update timezone by hand (Settings → Updates, QA F23); same column the learner fills. */
+export async function setNightUpdateTz(tz: string): Promise<{ error?: string }> {
+  const u = await requireUser();
+  if (editionOss()) return { error: "Night updates are a cloud feature." };
+  if (!validTz(tz)) return { error: "Unknown timezone." };
+  await createAppDb().update(userTable).set({ nightUpdateTz: tz }).where(eq(userTable.id, u.id));
+  return {};
+}

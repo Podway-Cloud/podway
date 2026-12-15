@@ -12,9 +12,19 @@ Prior experiments' assignment data and cookies SHALL remain historically distinc
 In a `validation` delivery mode the system SHALL RENDER the experiment's `validationVariant` to EVERY
 eligible visitor regardless of their assigned arm — the split validates the pipeline without a
 content difference (an A/A); only a `measured` mode renders the assigned arm. The active experiment
-(2026-10, owner decision) is `landing-computer-vs-selfhost-2026-10`: a MEASURED 50/50 A/B whose arms are
-`agent-computer` and `selfhost` — each visitor SEES their assigned arm, and the `selfhost` arm renders the
-self-hosted AI admin landing at `/`. Crawlers get the landing most PEOPLE get (one-landing mode, else
+(2026-11-10, owner decision) is `landing-computer-default-2026-11`: a MEASURED A/B/C whose arms are
+`agent-computer`, `business` and `selfhost`, coded at 100/0/0 so the agent-computer landing — on a white
+page since 2026-11-10 — is the default homepage; the admin split moves traffic between the three at
+runtime. It uses a new variant cookie, so visitors the old 90-day cookie pinned to `business` get the new
+default. The previous A/B/C `landing-business-abc-2026-10` (business at 100%) SHALL remain registered as
+historical. The agent-computer landing SHALL render white by default and SHALL offer a header toggle to
+its original dark look; the choice SHALL persist in the browser and SHALL be applied before first paint, and the
+consent banner SHALL follow it. Each visitor SEES their
+assigned arm at `/`, and each arm stays open on its own URL (`/business`, `/agent-computer`,
+`/selfhost`); a direct visit to `/business` or `/agent-computer` tags the visitor with that arm. At `/`,
+the `business` arm uses the business title/description with canonical `/`. The previous measured 50/50
+A/B `landing-computer-vs-selfhost-2026-10` (`agent-computer` vs `selfhost`) SHALL remain registered as
+historical. Crawlers get the landing most PEOPLE get (one-landing mode, else
 the biggest share of the live split; the coded `agent-computer` only when no live traffic is known), and
 the page's title/description/OG follow the landing actually served (SEO fix, 2026-10-08); the
 self-host title always carries the brand ("Podway: Host open-source apps with an AI admin"). The previous real-home/cloud A/A
@@ -28,8 +38,8 @@ visitors of other arms, so a standalone `/selfhost` visit is never credited to a
 - **GIVEN** a signed-out human visitor has no assignment for the active experiment
 - **WHEN** the visitor requests `/`
 - **THEN** the system SHALL assign one of the active experiment's arms using the configured allocation,
-  persist that assignment, and — in measured mode — render the assigned arm (`agent-computer` or the
-  `selfhost` landing); in validation mode it would render the `validationVariant` regardless of arm
+  persist that assignment, and — in measured mode — render the assigned arm (`business`,
+  `agent-computer` or the `selfhost` landing); in validation mode it would render the `validationVariant` regardless of arm
 
 #### Scenario: Assigned visitor returns
 - **GIVEN** a visitor has a valid active real-home/cloud assignment
@@ -185,7 +195,7 @@ and data SHALL remain read-only.
 `/admin/experiments` (admin-only, cloud-only) SHALL be ONE page that states what `/` serves now and
 offers ONE control with two modes (owner redesign, 2026-10-07; it replaced Set default / Turn on-off /
 Stop / Pin / Promote and the per-experiment detail page):
-- **Split test**: a percent per landing (slider + presets), saved to the run's `weights`.
+- **Split test**: a percent per landing (one slider per landing; Save is enabled only when they total 100), saved to the run's `weights`.
 - **One landing only**: every visitor sees the chosen landing (`status` stopped + `pinned_variant`).
 Nothing changes until Save; a confirm states the before → after and what happens to visitors and
 results. The middleware (Node runtime) reads the live split, cached ≤15s, and falls back to the coded
@@ -233,7 +243,8 @@ Each saved split SHALL start a new results period. A period's cohort SHALL be th
 homepage exposure fell in it, and only their sign-ins (the primary metric) and pod creations count —
 so numbers from different splits never mix and a returning visitor never moves between periods. The
 page SHALL show the current period's visitors, sign-ups, conversion and pods per landing, the uplift
-of the second landing versus the first (the control), and one plain verdict: "Too early", "Not decided
+of each other landing versus the first (the control), and one plain verdict for the control versus
+the best-converting other landing: "Too early", "Not decided
 yet" (with confidence and roughly how many more visitors reach 95%), or a winner at ≥95% confidence.
 Earlier periods SHALL stay available, collapsed.
 

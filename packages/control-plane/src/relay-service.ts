@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { and, eq, gt, lt, isNull, isNotNull, desc, sql } from "@podway/db";
 import { relayPairingCodes, relayConnections, relayTokens, fetchMemory, type Database } from "@podway/db";
+import { sanitizeRelayHealth, type RelayHealth } from "@podway/shared/relay-health";
 
 /**
  * The relay's control-plane surface: pairing codes and live connection state.
@@ -25,17 +26,28 @@ export const RELAY_CODE_TTL_MS = 10 * 60_000;
  * gateway that crashed without deleting the row. The gateway heartbeats well inside it. */
 export const RELAY_STALE_MS = 90_000;
 
-/** How long a reconnect token stays valid. Long enough that a relay left running for
- * weeks survives every restart/blip without re-pairing; bounded so an abandoned token
- * eventually dies. Revoked explicitly by `relay reset`. */
+/** How long an UNUSED reconnect token stays valid. Each reconnect slides it forward, so a relay that
+ * keeps connecting is never un-paired by age; an abandoned (or stolen-then-abandoned) token dies
+ * 30 days after its last use. The trade-off: a stolen token that keeps being used lives until
+ * the owner revokes it — the cockpit's "Disconnect" (revokeReconnectTokens), which also drops the
+ * live link. */
 export const RELAY_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+/** A health report older than this is not shown: the relay sends one a minute, so an old one is
+ * from a previous connection (possibly an older relay version that sends none). */
+export const RELAY_HEALTH_STALE_MS = 3 * 60_000;
 
 export interface RelayConnectionRow {
   ownerId: string;
   connectedAt: string;
   lastSeenAt: string;
   loginDomains: string[];
+  /** Latest health report, or null (none recent: a relay older than 0.2.8). */
+  relayHealth: RelayHealth | null;
 }
+
+const freshHealth = (h: RelayHealth | null | undefined, now: number): RelayHealth | null =>
+  h && now - Date.parse(h.at) < RELAY_HEALTH_STALE_MS ? h : null;
 
 export interface RelayTrafficRow {
   domain: string;
@@ -97,14 +109,17 @@ export class RelayService {
 
   /**
    * Validate a reconnect token, returning the owner it belongs to — WITHOUT consuming
-   * it (it is reusable). Bumps lastUsedAt so abandoned tokens are distinguishable.
+   * it (it is reusable). Bumps lastUsedAt so abandoned tokens are distinguishable, and
+   * SLIDES expiresAt forward: the TTL bounds how long an UNUSED token stays valid, not
+   * how long a relay may run. A fixed expiry silently un-paired always-on relays (a NAS
+   * started at boot with no --code) 30 days after pairing, with nothing to re-pair from.
    * Returns null if unknown or expired.
    */
   async validateReconnectToken(token: string, now = Date.now()): Promise<string | null> {
     if (!token) return null;
     const rows = await this.db
       .update(relayTokens)
-      .set({ lastUsedAt: new Date(now) })
+      .set({ lastUsedAt: new Date(now), expiresAt: new Date(now + RELAY_TOKEN_TTL_MS) })
       .where(and(eq(relayTokens.token, token), gt(relayTokens.expiresAt, new Date(now))))
       .returning({ ownerId: relayTokens.ownerId });
     return rows[0]?.ownerId ?? null;
@@ -128,6 +143,13 @@ export class RelayService {
         // marker, but PRESERVE dropCount so the flap history survives across reconnects.
         set: { connectedAt: at, lastSeenAt: at, loginDomains, disconnectedAt: null },
       });
+  }
+
+  /** Store the relay's latest health report (an untrusted frame from the owner's machine). */
+  async recordHealth(ownerId: string, raw: unknown, now = Date.now()): Promise<void> {
+    const health = sanitizeRelayHealth(raw, now);
+    if (!health) return;
+    await this.db.update(relayConnections).set({ health }).where(eq(relayConnections.ownerId, ownerId));
   }
 
   /** Keep-alive: the gateway calls this while the socket is up. */
@@ -169,7 +191,7 @@ export class RelayService {
   async isConnected(
     ownerId: string,
     now = Date.now(),
-  ): Promise<{ connected: boolean; loginDomains: string[]; dropCount: number; lastDroppedAt: string | null }> {
+  ): Promise<{ connected: boolean; loginDomains: string[]; dropCount: number; lastDroppedAt: string | null; relayHealth: RelayHealth | null }> {
     const rows = await this.db
       .select()
       .from(relayConnections)
@@ -179,7 +201,13 @@ export class RelayService {
     const lastDroppedAt = row?.disconnectedAt ? row.disconnectedAt.toISOString() : null;
     const connected =
       !!row && row.disconnectedAt == null && now - row.lastSeenAt.getTime() < RELAY_STALE_MS;
-    return { connected, loginDomains: connected ? (row!.loginDomains ?? []) : [], dropCount, lastDroppedAt };
+    return {
+      connected,
+      loginDomains: connected ? (row!.loginDomains ?? []) : [],
+      dropCount,
+      lastDroppedAt,
+      relayHealth: connected ? freshHealth(row!.health, now) : null,
+    };
   }
 
   /** Admin fleet view: every currently-connected relay. Stale rows omitted. */
@@ -192,6 +220,7 @@ export class RelayService {
         connectedAt: r.connectedAt.toISOString(),
         lastSeenAt: r.lastSeenAt.toISOString(),
         loginDomains: r.loginDomains ?? [],
+        relayHealth: freshHealth(r.health, now),
       }));
   }
 

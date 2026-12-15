@@ -12,3 +12,38 @@
  * be lost", which is false for a volumed pod and needlessly scared owners off applying fixes). */
 export const SESSION_INTERRUPT_WARNING =
   "All running tasks are interrupted, but your files are safe and the agent resumes where it left off.";
+
+/** The Update confirm's note for a QUICK update (an app bundle, fast-ship-loop D4): the pod and its apps keep
+ * running; only the agents restart and resume. Owner-approved copy, 2026-11-02. */
+export const QUICK_UPDATE_NOTE = "Your apps keep running. Claude and Codex restart and resume where they left off.";
+
+/** The Update confirm's warning when the pod holds updates (`podway hold`, a running scheduled job):
+ * the owner can still update, but must know it stops that job. */
+export function updateHoldWarning(hold: { reason: string; since: string }, now = Date.now()): string {
+  const min = Math.max(0, Math.round((now - Date.parse(hold.since)) / 60_000));
+  const held = min >= 60 ? `${Math.floor(min / 60)}h${min % 60 ? `${min % 60}m` : ""}` : `${min}m`;
+  return `A job is running: ${hold.reason}, held ${held}. Updating restarts the pod and stops it.`;
+}
+
+/** A no-card, no-credit account already has its one free pod (create-wizard-v1). Shown by the wizard and
+ * returned by the launch action, so both say the same thing. */
+export const FREE_POD_TAKEN = "Your free pod is in use. Add a card to create more.";
+
+/** The bulk update's result line, under the button (owner, 2026-11-12): what started, and — by name — each
+ * pod the owner confirmed that did NOT start, with why. Short: ≤ 2 lines on a phone. */
+export function bulkResultLine(started: number, skipped: { name: string; reason: string }[]): string {
+  if (!started && !skipped.length) return "No idle pods were eligible just now.";
+  const head = started ? `Updating ${started} pod${started === 1 ? "" : "s"}.` : "No pod started.";
+  const waits = skipped.filter((s) => ["busy", "waiting for you", "a job holds updates"].includes(s.reason));
+  const other = skipped.filter((s) => !waits.includes(s));
+  const why = (r: string) => (r === "busy" ? "is busy" : r === "waiting for you" ? "is waiting for you" : r === "a job holds updates" ? "has a job running" : `was not updated (${r})`);
+  const parts = [head];
+  if (waits.length === 1) parts.push(`${waits[0]!.name} ${why(waits[0]!.reason)} — it updates as soon as it's idle.`);
+  else if (waits.length > 1) parts.push(`${waits.map((s) => s.name).join(", ")} are busy — they update as soon as they're idle.`);
+  for (const s of other) parts.push(`${s.name} ${why(s.reason)}.`);
+  return parts.join(" ");
+}
+
+/** What the optional AI admin needs: the owner's OWN paid plan (Claude via Claude Code, ChatGPT via Codex).
+ * One wording wherever an app pod offers it. */
+export const AI_ADMIN_PLAN_LINE = "Needs your own paid plan: Claude Pro or Max, or ChatGPT Plus, Pro or Business.";

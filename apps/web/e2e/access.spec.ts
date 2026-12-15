@@ -1,10 +1,40 @@
 import { test, expect } from "@playwright/test";
-import { login, pinLandingArm } from "./helpers";
+import { login, launchPod, pinLandingArm } from "./helpers";
 
 test.describe("access gating", () => {
   test("anonymous is redirected from gated pages to sign-in", async ({ page }) => {
     await page.goto("/dashboard");
     await expect(page).toHaveURL(/\/signin/);
+  });
+
+  test("a signed-out dashboard deep link signs in and lands back on that page", async ({ page }) => {
+    await page.goto("/dashboard/settings");
+    await expect(page).toHaveURL(/\/signin\?next=%2Fdashboard%2Fsettings$/);
+    await login(page, "approved");
+    await page.goto(page.url()); // signed in now: /signin honors next=
+    // The bare Settings URL opens on its first tab.
+    await expect(page).toHaveURL(/\/dashboard\/settings$/);
+    await expect(page.getByRole("tab", { name: "Notifications" })).toHaveAttribute("aria-selected", "true");
+  });
+
+  test("next= refuses an off-origin target", async ({ page }) => {
+    await login(page, "approved");
+    for (const next of ["//evil.com", "/\\evil.com", "https://evil.com"]) {
+      await page.goto(`/signin?next=${encodeURIComponent(next)}`);
+      await expect(page).toHaveURL(/^http:\/\/localhost:\d+\/dashboard$/);
+    }
+  });
+
+  test("every in-page #anchor on the landings has a matching section", async ({ page }) => {
+    for (const path of ["/", "/agent-computer", "/business", "/selfhost"]) {
+      await page.goto(path);
+      const missing = await page.evaluate(() =>
+        [...document.querySelectorAll<HTMLAnchorElement>('a[href^="#"]')]
+          .map((a) => a.getAttribute("href")!.slice(1))
+          .filter((id) => id && !document.getElementById(id)),
+      );
+      expect(missing, path).toEqual([]);
+    }
   });
 
   test("landing shows the GitHub sign-in CTA", async ({ page }) => {
@@ -27,10 +57,16 @@ test.describe("access gating", () => {
     await login(page, "approved"); // first: a cookie set before the auth calls trips the CSRF origin check
     await pinLandingArm(context, baseURL!, "agent-computer");
     await page.goto("/");
-    const cta = page.getByRole("link", { name: /open dashboard/i }).first();
+    // "Open dashboard" with a pod, "Create your first pod" (→ /dashboard/create) without one: both land in the dashboard.
+    const cta = page.getByRole("link", { name: /open dashboard|create your first pod/i }).first();
     await expect(cta).toBeVisible();
-    await cta.click();
-    await expect(page).toHaveURL(/\/dashboard/);
+    // Retried until hydrated: on the Next 16 DEV server a Link click that lands before hydration is
+    // dropped (Link cancels the browser navigation, the router queue is not set up yet). Production
+    // builds navigate even on a 20x-throttled CPU (measured 2026-11-06), so this is dev-only.
+    await expect(async () => {
+      await cta.click();
+      await expect(page).toHaveURL(/\/dashboard/, { timeout: 3_000 });
+    }).toPass({ timeout: 30_000 });
   });
 
   test("sign-in presents the access path and returns to the landing page", async ({ page }) => {
@@ -38,7 +74,7 @@ test.describe("access gating", () => {
     await expect(page).toHaveTitle(/sign in to podway/i);
     await expect(page.getByRole("heading", { name: "Sign in to Podway" })).toBeVisible();
     await expect(page.getByRole("button", { name: "Continue with GitHub" })).toBeVisible();
-    await expect(page.getByText(/new requests are reviewed for access/i)).toBeVisible();
+    await expect(page.getByText(/only creates your Podway account/i)).toBeVisible();
     await page.getByRole("link", { name: "Back to home" }).click();
     await expect(page).toHaveURL(/\/$/);
   });
@@ -113,12 +149,17 @@ test.describe("access gating", () => {
     await expect(cta).toBeVisible();
   });
 
-  test("an unapproved user lands on the pending gate, not the dashboard", async ({ page }) => {
-    await login(page, "pending");
+  test("a brand-new account goes straight to the dashboard and creates a pod — no approval step", async ({ page }) => {
+    test.setTimeout(120_000);
+    await login(page, "newcomer"); // never approved, never on any allowlist
     await page.goto("/dashboard");
-    await expect(page).toHaveURL(/\/pending/);
-    await page.goto("/new");
-    await expect(page).toHaveURL(/\/pending/);
+    await expect(page).toHaveURL(/\/dashboard$/);
+    await expect(page.getByTestId("nav-link").filter({ hasText: "Create a pod" })).toBeVisible();
+    const slug = await launchPod(page, "nextjs-starter", { name: "newcomer first pod" });
+    await expect(page).toHaveURL(new RegExp(`/dashboard/pods/${slug}`));
+    // An old /pending link goes on to the dashboard.
+    await page.goto("/pending");
+    await expect(page).toHaveURL(/\/dashboard$/);
   });
 
   test("an approved user reaches the dashboard", async ({ page }) => {

@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeAll, afterEach } from "vitest";
 import { createTestDb, user, billingAccounts, creditGrants, type Database } from "@podway/db";
 import type Stripe from "stripe";
-import { BillingService } from "../src/billing.js";
+import { BillingService, ONLY_CARD_ERROR } from "../src/billing.js";
 
 // Stripe must look "configured" (test mode, never live) so the guarded reads run. The BillingService
 // gets an INJECTED fake Stripe, so no real key or network is ever touched.
@@ -109,6 +109,50 @@ describe("BillingService.detachPaymentMethod", () => {
     await seedAccount(db, "u1", null);
     const svc = new BillingService(db, fakeStripe({}));
     await expect(svc.detachPaymentMethod("u1")).resolves.toBeUndefined();
+  });
+
+  // Owner, 2026-12-14: 9 accounts added a card (getting the signup credit), removed it, and kept creating
+  // pods on the credit. An account with pods must keep a card.
+  it("refuses the only card while the account has pods, and keeps it", async () => {
+    const db = await freshDb();
+    await seedAccount(db, "u1", "cus_1", true);
+    const detached: string[] = [];
+    const svc = new BillingService(
+      db,
+      fakeStripe({
+        paymentMethods: {
+          list: async () => ({ data: [{ id: "pm_1" }] }),
+          detach: async (id: string) => { detached.push(id); return { id }; },
+        },
+      }),
+    );
+    await expect(svc.detachPaymentMethod("u1", { hasPods: true })).rejects.toThrow(ONLY_CARD_ERROR);
+    expect(detached).toEqual([]);
+    expect((await svc.getAccount("u1")).hasCard).toBe(true);
+  });
+
+  it("with pods and several cards, removes only the default card and makes the next one default", async () => {
+    const db = await freshDb();
+    await seedAccount(db, "u1", "cus_1", true);
+    const detached: string[] = [];
+    const updates: unknown[] = [];
+    const svc = new BillingService(
+      db,
+      fakeStripe({
+        customers: {
+          retrieve: async () => ({ invoice_settings: { default_payment_method: "pm_2" } }),
+          update: async (_c: string, p: unknown) => { updates.push(p); return {}; },
+        },
+        paymentMethods: {
+          list: async () => ({ data: [{ id: "pm_1" }, { id: "pm_2" }] }),
+          detach: async (id: string) => { detached.push(id); return { id }; },
+        },
+      }),
+    );
+    await svc.detachPaymentMethod("u1", { hasPods: true });
+    expect(detached).toEqual(["pm_2"]);
+    expect(updates).toEqual([{ invoice_settings: { default_payment_method: "pm_1" } }]);
+    expect((await svc.getAccount("u1")).hasCard).toBe(true);
   });
 });
 

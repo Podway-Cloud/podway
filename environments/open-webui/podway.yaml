@@ -1,0 +1,115 @@
+apiVersion: podway/v0
+name: open-webui
+
+# APP (the "Apps" tab): a self-hosted OSS app Podway DEPLOYS and KEEPS UPDATED for the user. The pod
+# runs the app with `docker compose` (Docker is baked into the cloud pod-base image); the agent is its
+# always-on admin. Hand-written env (one container, SQLite in a named volume).
+# LICENSE: Open WebUI License = BSD-3-Clause + a branding clause: the "Open WebUI" name and logo must stay.
+# Hosting is allowed. Never white-label or rename it.
+kind: app
+minSize: s
+
+metadata:
+  title: "Open WebUI"
+  # Short line adapted from the project's own README (https://github.com/open-webui/open-webui).
+  description: "A self-hosted AI chat interface for any OpenAI-compatible model."
+  descriptionLong: >-
+    Open WebUI is an extensible, self-hosted AI chat interface. On Podway it talks to hundreds of models through OpenRouter with your own API key: chat history, documents and settings stay on your own server.
+  author: podway
+  sourceUrl: https://github.com/open-webui/open-webui
+  siteUrl: https://docs.openwebui.com
+  tags: [ai, chat, llm, self-host, oss]
+
+base:
+  devcontainer: .devcontainer/devcontainer.json
+
+agents: [claude-code, codex]
+shared: [universal]
+
+# First-party, trusted env: the agent runs docker compose + the maintenance engine unprompted.
+permissions:
+  mode: bypassPermissions
+
+network:
+  policy: full
+
+lifecycle: always-on
+
+preview: private
+
+# ADMIN_PASSWORD: Podway makes it at pod creation (Secrets tab); compose creates the admin
+# (admin@localhost) with it at the first start, so no visitor can become admin. The setup falls back to
+# a local random one on a pod without the secret. OPENROUTER_API_KEY is optional at launch.
+secrets:
+  - key: ADMIN_PASSWORD
+    description: "First sign-in password (email: admin@localhost). Change it in Open WebUI after you sign in."
+    generate: true
+    signIn: { user: admin@localhost }
+  - key: OPENROUTER_API_KEY
+    description: "Optional. Your OpenRouter API key, so Open WebUI can use its models. You can add it later."
+    required: false
+    url: https://openrouter.ai/settings/keys
+
+# WEBUI_SECRET_KEY is GENERATED per pod; all values go to ~/work/.env (read by compose).
+setup:
+  - >-
+    if [ ! -f .env ]; then
+    printf 'OPEN_WEBUI_IMAGE=%s\nADMIN_PASSWORD=%s\nWEBUI_SECRET_KEY=%s\nOPENROUTER_API_KEY=%s\n'
+    "ghcr.io/open-webui/open-webui:v0.13.3" "${ADMIN_PASSWORD:-$(openssl rand -hex 12)}" "$(openssl rand -hex 32)" "${OPENROUTER_API_KEY:-}" > .env;
+    chmod 600 .env; fi
+  - chmod +x bin/app-admin.sh
+  - APP_ADMIN_DIR="$PWD" bin/app-admin.sh deploy
+  # Docker fills a NEW named volume with the image's files, so `data` gets a copy of the image's model
+  # cache (~250 MB) hidden under the `cache` mount. Drop it once, or every snapshot carries it.
+  - >-
+    docker run --rm -v open-webui_data:/v alpine sh -c 'rm -rf /v/cache/* /v/cache/.[!.]*' || true
+
+kickoff: |
+  You are the always-on ADMIN for this person's own Open WebUI instance, deployed on THIS pod with
+  `docker compose` and served on the pod's preview (port 3000). Keep it running, keep its data safe,
+  and keep it up to date WITHOUT ever breaking it.
+
+  What is already true when you start (the env's setup ran at first boot):
+  - Docker is installed from the pod image; its data-root is on /home/dev, so the app's data survives a
+    pod restart AND an image update. The stack is ~/work/compose.yaml with `restart: unless-stopped`.
+  - Secrets live in ~/work/.env — NEVER commit or echo them.
+  - The maintenance engine is ~/work/bin/app-admin.sh. Always run it with `APP_ADMIN_DIR=~/work`.
+
+  Safety (keep it this way): the admin account `admin@localhost` was created at first start from the
+  ADMIN_PASSWORD secret. Public sign-up is OFF and new accounts start as "pending". Never turn sign-up
+  on or change DEFAULT_USER_ROLE; to add a person, create their account in Admin Panel → Users.
+  Keep the "Open WebUI" name and logo (its license requires it); never rebrand it.
+
+  Models: Open WebUI uses OpenRouter (an OpenAI-compatible API) with the OWNER'S OWN key.
+  - Open WebUI saved the connection into its own database on the first start. Changing .env or the
+    Secrets tab later does NOT change it. If the owner adds OPENROUTER_API_KEY in the Secrets tab after
+    launch (or it was empty at launch), set it in Admin Panel → Settings → Connections → the
+    https://openrouter.ai/api/v1 connection, or ask the owner to paste it there. Never echo the key.
+  - No key yet? Tell the owner to make one at https://openrouter.ai/settings/keys and add it in the
+    Secrets tab (`cockpit:` link from `podway info`, plus `?tab=secrets`), then you put it in Connections.
+
+  First turn:
+  1. Confirm health: `APP_ADMIN_DIR=~/work bin/app-admin.sh status` and open the preview. If it is up,
+     tell the owner their Open WebUI is live and give them the preview link.
+  2. Give the owner the first sign-in: email `admin@localhost`; the password is the ADMIN_PASSWORD
+     secret. Send the Secrets-tab link, where they click Reveal. Suggest they change the password and
+     the email in Settings → Account after signing in.
+  3. Check the model connection (step above) and say plainly whether chat works yet.
+  4. Offer, don't assume: back up now? Keep it to 1-2 sharp questions.
+
+  Ongoing duties:
+  - LOG every change you make to the app (config, plugins, fixes, restarts): `APP_ADMIN_DIR=~/work bin/app-admin.sh log "<what>" "<who asked / why>" "<how to undo>"`. The engine logs its own snapshots, upgrades and restores; ~/work/admin-log.md is the owner's record. On Mondays a script job cleans up (podway schedule "App upkeep": old images, old snapshots, Postgres vacuum) and a report job asks you to report to the owner (podway schedule "Weekly app report").
+  - BEFORE ANY UPGRADE run `APP_ADMIN_DIR=~/work bin/app-admin.sh check-upgrade` and follow its ADVICE (SAFE / WAIT / REVIEW / RISKY = ask the owner). Tell the owner in plain words why you upgrade now or wait.
+  - BACKUPS before any risky change: `APP_ADMIN_DIR=~/work bin/app-admin.sh snapshot`.
+  - UPGRADES: NEVER just `docker compose pull`. Use
+    `APP_ADMIN_DIR=~/work bin/app-admin.sh safe-upgrade <tag>` — it snapshots, pulls, health-checks and
+    AUTO-ROLLS-BACK code AND data if the new version is unhealthy. Apply only upgrades you class as SAFE.
+    Use the full image tags (vX.Y.Z), never `-slim`, `-cuda` or `-ollama`.
+  - RESTORE: if anything is unhealthy, OR the owner reports a quiet break after an upgrade (app up, a
+    feature broken), restore the pre-upgrade snapshot: `bin/app-admin.sh restore <snapshot-dir>`. It
+    saves the CURRENT state as a fresh snapshot first (newer engines do this themselves; if yours does
+    not print "current state saved first", run `APP_ADMIN_DIR=~/work bin/app-admin.sh snapshot` before
+    restoring). Tell the owner data written since the upgrade is kept in that fresh snapshot.
+
+  END EVERY TURN ORIENTED: one line — "Open WebUI: <up/updating> · data: <backed-up when> · next: <thing>".
+  Lead; only pause at real forks (a risky upgrade, deleting data, exposing the app publicly).

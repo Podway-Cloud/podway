@@ -4,7 +4,7 @@
  * The original design called for standing up Caddy with on-demand TLS in front of the gateway,
  * plus a volume to persist the cert store across redeploys. That turned out to be unnecessary:
  * Fly already issues and renews a certificate per hostname on an app — it does exactly that for
- * `gw.podway.cloud` and `*.preview.podway.cloud` today. So a customer domain is one API call, and
+ * `gw.podway.site` and `*.podway.site` today. So a customer domain is one API call, and
  * the whole Caddy layer (and its volume, and its redeploy-survival problem) disappears.
  *
  * The interface exists so the control-plane never talks to a provider directly, and so tests can
@@ -75,7 +75,12 @@ export class FlyCertIssuer implements CertIssuer {
     }>(
       `query($app:String!,$host:String!){app(name:$app){certificate(hostname:$host){clientStatus}}}`,
       { app: this.appName, host: hostname },
-    ).catch(() => null);
+    ).catch((e: Error) => {
+      // "No certificate yet" is a normal answer, not a failure. Anything else (a token that cannot see
+      // the app, the API down) propagates so the caller logs it (custom-domains.ts warnCert).
+      if (/could not find appcertificate/i.test(e.message)) return null;
+      throw e;
+    });
     const s = d?.app?.certificate?.clientStatus;
     if (!s) return "none";
     // Fly's clientStatus is human-facing text ("Ready", "Awaiting configuration", …), so match

@@ -37,7 +37,28 @@ export type LiveAgent = {
   /** The ONE classified sign-in state (agent-auth-state). When present it decides every sign-in card;
    * the raw fields above are only the fallback for a response that lacks it. */
   authState?: AgentAuthState;
+  /** The Claude login's plan ("pro", "max", "team", "enterprise"); absent on older images. */
+  plan?: string | null;
+  /** Claude refused Remote Control: "disabled by your organization's policy". */
+  rcOrgDisabled?: boolean;
+  /** Its window is a bare shell (the agent exited); absent on older images. */
+  exited?: boolean;
 };
+
+/** Where an Owner of a Claude Team/Enterprise organization turns Remote Control on (Claude Code docs). */
+export const ORG_RC_ADMIN_URL = "https://claude.ai/admin-settings/claude-code";
+
+/** "Team"/"Enterprise" when this signed-in Claude login's Remote Control is off because it is on an
+ * organization plan — RC needs an Owner to enable it there first (a new user, 2026-10-17, waited on
+ * "couldn't be verified" with no reason given). null otherwise. */
+export function orgPlanRcOff(
+  l: { authed: boolean; rcActive?: boolean; plan?: string | null; rcOrgDisabled?: boolean } | null | undefined,
+): string | null {
+  if (!l || !l.authed || l.rcActive) return null;
+  if (l.plan === "team") return "Team";
+  if (l.plan === "enterprise") return "Enterprise";
+  return l.rcOrgDisabled ? "organization" : null; // Claude itself said the org's policy blocks it
+}
 
 export type CardState =
   | "starting"
@@ -65,34 +86,6 @@ export type CardState =
 /** How long a missing agent reads as "starting" before it reads as "not running". */
 export const SPAWN_GRACE_MS = 30_000;
 
-/**
- * True for a CardState that represents an otherwise-healthy, authed, signed-in agent — the set T3
- * dims to "Managed by T3" while it's in control (a not-signed-in or expired agent still needs
- * attention regardless of T3). Extracted as its own pure predicate — rather than an inline array
- * literal at the call site — because that inline form is exactly the kind of thing that silently goes
- * stale: `claude-down`/`claude-recovering`/`claude-rc-unknown` (rc-reconnect-hardening) were added as a
- * SPLIT of what used to be lumped into `claude-ready` alone, and a hand-maintained allowlist at the
- * render site missed them on the first pass (caught in review, not by a test, because no test existed
- * for this predicate at all). A pure function is the one place this list can be tested directly.
- */
-export function isManagedableState(st: CardState): boolean {
-  return (
-    st === "claude-linked" ||
-    st === "claude-ready" ||
-    st === "claude-down" ||
-    st === "claude-recovering" ||
-    st === "claude-rc-unknown" ||
-    // A setup-token pod under T3'S control is the one case where an rcCapable:false login is NOT a
-    // problem — T3 drives the CLI over its own channel, no native RC needed (the shared
-    // classifier's setup-token rule in @podway/shared agent-auth.ts). So this state must still dim to "Managed by T3" rather
-    // than show a confusing "sign in to enable remote control" prompt while T3 is in control; it's
-    // only the real fix when Podway itself (not T3) is meant to own remote control.
-    st === "needs-subscription-signin" ||
-    st === "codex-on" ||
-    st === "codex-off"
-  );
-}
-
 export function agentCardState(input: {
   id: string;
   /** null = the pod hasn't answered yet. */
@@ -119,9 +112,12 @@ export function agentCardState(input: {
     if (a.state === "wrong-mode") return "needs-subscription-signin";
     if (a.state === "login-pending") return "needs-signin";
     if (a.state === "needs-login") return a.reason === "never" ? "needs-signin" : "login-expired";
+    // Signed in but its window is a bare shell: not started, whatever RC says (Start ✓ over a dead Codex,
+    // dedistock.com 2026-12-01).
+    if (l.exited) return "not-running";
     // signed-in: only the remote-control picture is left to decide.
     if (id === "codex") return l.rcActive ? "codex-on" : "codex-off";
-    if (l.rcCapable === false) return "needs-subscription-signin"; // setup-token under T3: dims to "Managed by T3"
+    if (l.rcCapable === false) return "needs-subscription-signin"; // setup-token: no native RC
     // The RC classifier saw a login gate (OAuth retry / login menu) the credential file cannot show.
     if (l.rcState === "login-required") return "login-expired";
     if (l.rcState === "down") return "claude-down";
@@ -179,4 +175,73 @@ export function agentCardState(input: {
     return input.authedAt ? "claude-ready" : "unknown";
   }
   return "unknown";
+}
+
+/**
+ * Sign-in / reconnect / restart PROGRESS (owner, 2026-11-12: after a reconnect the row went green → yellow →
+ * grey "couldn't be verified" → green, because three sources each showed their own snapshot). While an
+ * operation runs, the agent row shows ONE forward-only stepper — Sign in · Start · Connect — instead of the
+ * raw state; on Ready it collapses back into the normal row. The operation lives in the browser
+ * (sessionStorage), so the pure function below decides everything and is unit-tested.
+ */
+export const RECONNECT_GRACE_MS = 120_000;
+export const AGENT_OP_MAX_MS = 15 * 60_000;
+export type ProgressStep = 0 | 1 | 2; // Sign in · Start · Connect
+export type AgentOp = { startedAt: number; step: ProgressStep; connectSince: number | null };
+export type AgentProgress = { view: "steps"; step: ProgressStep; failed: boolean } | { view: "rest" };
+
+const STEP_OF: Partial<Record<CardState, ProgressStep | 3>> = {
+  "needs-signin": 0,
+  "login-expired": 0,
+  starting: 1,
+  "not-running": 1,
+  "claude-ready": 2,
+  "claude-recovering": 2,
+  "claude-rc-unknown": 2,
+  "claude-down": 2,
+  "codex-off": 2,
+  "claude-linked": 3,
+  "codex-on": 3,
+  "needs-subscription-signin": 3, // a setup-token login is as ready as it gets: "Ready · remote control off"
+};
+
+/** One step of the operation: never moves back; Ready ends it; 2 min after the agent was signed in without
+ * reaching Ready → failed ("Remote control didn't start" + Retry). Returns the next op to store (null = done). */
+export function agentProgress(st: CardState, op: AgentOp | null, now: number): { progress: AgentProgress; op: AgentOp | null } {
+  if (!op || now - op.startedAt > AGENT_OP_MAX_MS) return { progress: { view: "rest" }, op: null };
+  const s = STEP_OF[st];
+  if (s === 3) return { progress: { view: "rest" }, op: null };
+  const step = Math.max(op.step, s ?? op.step) as ProgressStep;
+  const connectSince = op.connectSince ?? (step >= 1 ? now : null);
+  const failed = connectSince != null && now - connectSince > RECONNECT_GRACE_MS;
+  return { progress: { view: "steps", step, failed }, op: { ...op, step, connectSince } };
+}
+
+const opKey = (slug: string, agent: string) => `podway:agent-op:${slug}:${agent}`;
+/** Start (or restart) an operation at `step` — 1 after a finished sign-in, 1 for a restart. */
+export function markAgentOp(slug: string, agent: string, step: ProgressStep, now = Date.now()): void {
+  writeAgentOp(slug, agent, { startedAt: now, step, connectSince: step >= 1 ? now : null });
+}
+export function readAgentOp(slug: string, agent: string): AgentOp | null {
+  try {
+    const raw = window.sessionStorage.getItem(opKey(slug, agent));
+    return raw ? (JSON.parse(raw) as AgentOp) : null;
+  } catch {
+    return null;
+  }
+}
+export function writeAgentOp(slug: string, agent: string, op: AgentOp | null): void {
+  try {
+    if (op) window.sessionStorage.setItem(opKey(slug, agent), JSON.stringify(op));
+    else window.sessionStorage.removeItem(opKey(slug, agent));
+  } catch {
+    /* storage blocked: the row falls back to the plain state */
+  }
+}
+/** Any agent of this pod mid-operation (the header shows "Starting" meanwhile). */
+export function anyAgentOp(slug: string, agents: string[], now = Date.now()): boolean {
+  return agents.some((a) => {
+    const op = readAgentOp(slug, a);
+    return !!op && now - op.startedAt <= AGENT_OP_MAX_MS;
+  });
 }

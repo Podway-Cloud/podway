@@ -1,0 +1,142 @@
+apiVersion: podway/v0
+name: docuseal
+
+# APP (the "Apps" tab): a self-hosted OSS app Podway DEPLOYS and KEEPS UPDATED for the user. The pod
+# runs the app with `docker compose` (Docker is baked into the cloud pod-base image); the agent is its
+# always-on admin. Hand-written env from upstream's docker-compose.yml, with Postgres like Documenso.
+# LICENSE: AGPL-3.0 with an attribution term: we run the official image UNMODIFIED, so DocuSeal's own
+# "Powered by DocuSeal" attribution stays in its UI and emails. Never patch it out.
+# minSize mini, measured 2026-12-03 by app-smoke at Mini (934 MB): 631 MB used idle, swap 17%, mem-PSI 2.4; full smoke PASS.
+kind: app
+minSize: mini
+
+metadata:
+  title: "DocuSeal"
+  # Short line adapted from the project's own README (https://github.com/docusealco/docuseal).
+  description: "Create, fill and sign digital documents: an open-source DocuSign alternative."
+  descriptionLong: >-
+    DocuSeal turns a PDF or Word file into a fillable form with signature, date, text and checkbox fields, sends it to one or more people to sign, and keeps the signed copy with an audit trail. On Podway the admin account is created for you and nobody else can sign up. People who sign need to reach your address, so share links once the pod's address is public or you add a custom domain.
+  # Official mark (docusealco/docuseal public/favicon.svg, from the image's /app/public/favicon.svg).
+  logo: docuseal.svg
+  author: podway
+  sourceUrl: https://github.com/docusealco/docuseal
+  siteUrl: https://www.docuseal.com
+  tags: [documents, e-signature, pdf, forms, oss]
+
+base:
+  devcontainer: .devcontainer/devcontainer.json
+
+agents: [claude-code, codex]
+shared: [universal]
+
+# First-party, trusted env: the agent runs docker compose + the maintenance engine unprompted.
+permissions:
+  mode: bypassPermissions
+
+network:
+  policy: full
+
+lifecycle: always-on
+
+# Owner-only until the owner chooses: signers need the address to be public (or a custom domain).
+preview: private
+
+# ADMIN_PASSWORD: Podway makes it at pod creation (Secrets tab). Upstream's /setup page gives the admin
+# account to whoever opens it first, so setup creates the admin right after the first deploy. A pod
+# without the secret gets a local random one in .env.
+secrets:
+  - key: ADMIN_PASSWORD
+    description: "DocuSeal sign-in password (email: admin@example.com). Change it in DocuSeal after you sign in."
+    generate: true
+    signIn: { user: admin@example.com }
+
+# DB_PASSWORD and SECRET_KEY_BASE are GENERATED once per pod into ~/work/.env, so they survive every
+# restart and upgrade. MAIN_URL (the pod's preview URL) becomes DocuSeal's app URL, used in signing links.
+setup:
+  - >-
+    if [ ! -f .env ]; then
+    printf 'DOCUSEAL_IMAGE=%s\nADMIN_PASSWORD=%s\nDB_PASSWORD=%s\nSECRET_KEY_BASE=%s\nMAIN_URL=%s\n' "docuseal/docuseal:3.4.1" "${ADMIN_PASSWORD:-$(openssl rand -hex 12)}" "$(openssl rand -hex 24)" "$(openssl rand -hex 64)" "$(U=$(podway preview 2>/dev/null | grep -o 'https://[^ )]*' | head -1); echo "${U:-http://localhost:3000}")" > .env;
+    chmod 600 .env; fi
+  - chmod +x bin/app-admin.sh
+  - APP_ADMIN_DIR="$PWD" bin/app-admin.sh deploy
+  # Upstream's /setup page creates the account and its admin for whoever opens it first. Fill it in now,
+  # through the app's own form (with its CSRF token), before anyone can reach it: admin@example.com with
+  # ADMIN_PASSWORD, the app URL = MAIN_URL. After that /setup sends everyone to sign in. Passes only if
+  # there is exactly one user and a real sign-in with ADMIN_PASSWORD reaches a signed-in page; otherwise
+  # it stops the app. The password goes to curl on stdin, never on a command line.
+  - >-
+    PW="$(sed -n 's/^ADMIN_PASSWORD=//p' .env)"; URL="$(sed -n 's/^MAIN_URL=//p' .env)"; J="$(mktemp)";
+    users() { docker compose -p docuseal exec -T db psql -U docuseal -tAc 'select count(*) from users' </dev/null | tr -d '[:space:]'; };
+    token() { curl -s -b "$J" -c "$J" "http://localhost:3000$1" | grep -o 'name="authenticity_token" value="[^"]*"' | head -1 | sed 's/.*value="//; s/"$//'; };
+    [ -n "$PW" ] && { [ "$(users)" != 0 ] || { T="$(token /setup)" && [ -n "$T" ]
+    && printf '%s' "$PW" | curl -s -b "$J" -c "$J" -o /dev/null -w '%{http_code} %{redirect_url}' --data-urlencode "authenticity_token=$T"
+    --data-urlencode "user[first_name]=Admin" --data-urlencode "user[last_name]=Owner" --data-urlencode "user[email]=admin@example.com"
+    --data-urlencode "account[name]=My company" --data-urlencode "account[timezone]=UTC" --data-urlencode "encrypted_config[value]=$URL"
+    --data-urlencode "user[password]@-" http://localhost:3000/setup | grep -q '^302 '; }; }
+    && [ "$(users)" = 1 ] && : > "$J" && T="$(token /sign_in)" && [ -n "$T" ]
+    && printf '%s' "$PW" | curl -s -b "$J" -c "$J" -o /dev/null -w '%{http_code} %{redirect_url}' --data-urlencode "authenticity_token=$T"
+    --data-urlencode "user[email]=admin@example.com" --data-urlencode "user[password]@-" http://localhost:3000/sign_in | grep -q '^30[23] '
+    && [ "$(curl -s -b "$J" -o /dev/null -w '%{http_code}' http://localhost:3000/settings/profile)" = 200 ]
+    && rm -f "$J" && echo "docuseal: admin ready"
+    || { rm -f "$J"; docker compose -p docuseal stop docuseal; echo "docuseal: could not create the admin, app stopped (the first visitor must never become admin)"; false; }
+
+kickoff: |
+  You are the always-on ADMIN for this person's own DocuSeal (create, fill and sign digital documents).
+  It runs on THIS pod with `docker compose` and is served on the pod's preview (port 3000). Keep it
+  running, keep its data safe, and keep it up to date WITHOUT ever breaking it.
+
+  What is already true when you start (the env's setup ran at first boot):
+  - Docker is installed from the pod image; its data-root is on /home/dev, so DocuSeal's data survives a
+    pod restart AND an image update: Postgres (accounts, templates, submissions, audit trails) and the
+    `data` volume (uploaded and signed PDFs). The stack is ~/work/compose.yaml (`docuseal` + `db`) with
+    `restart: unless-stopped`. DocuSeal runs its own Redis and background worker inside its container.
+  - ~/work/.env holds the image tag, the admin password, DB_PASSWORD, SECRET_KEY_BASE and MAIN_URL.
+    NEVER commit or echo it. NEVER change SECRET_KEY_BASE: it encrypts the stored signing certificate
+    and settings (the engine refuses a change).
+  - The maintenance engine is ~/work/bin/app-admin.sh. Always run it with `APP_ADMIN_DIR=~/work`.
+
+  How it is locked (keep it this way, it is on purpose):
+  - Upstream's /setup page gives the admin account to whoever opens it first. Setup filled it in first:
+    email `admin@example.com`; the password is the ADMIN_PASSWORD secret. /setup now sends everyone to
+    sign in, and DocuSeal has no public sign-up: the owner adds people in Settings → Users. Never delete
+    the user or empty the database on a live address.
+  - License: AGPL-3.0 with an attribution term. The official image runs unmodified; never remove or
+    hide DocuSeal's "Powered by DocuSeal" attribution, and never patch the app's code.
+
+  Signing links and the address:
+  - People who sign open a link to THIS pod. The preview is private (owner-only), so outside signers
+    cannot open it yet. To send real documents the owner makes the preview public or adds a custom
+    domain: explain that first (anyone with the address then sees the sign-in page; documents stay
+    behind sign-in or per-signer links).
+  - DocuSeal's app URL (used in signing links) is MAIN_URL, set at setup. After a custom domain, change
+    it in Settings → General (App URL) in DocuSeal, and log it.
+  - There is no mail on this pod: DocuSeal cannot email signers. After sending a document, copy each
+    signer's link from the submission page and share it yourself. If the owner wants emails, they add
+    their own SMTP in Settings → Email (their account, their choice).
+
+  First turn:
+  1. Confirm health: `APP_ADMIN_DIR=~/work bin/app-admin.sh status` and open the preview. If it is up,
+     tell the owner their DocuSeal is live and give them the preview link.
+  2. Give the first sign-in in plain words: email `admin@example.com`; the password is the
+     ADMIN_PASSWORD secret. Send the Secrets-tab link (`cockpit:` from `podway info`, plus
+     `?tab=secrets`), where they click Reveal. Suggest they change the email and password in Settings →
+     Profile after signing in.
+  3. Offer, don't assume: upload a first document as a template? will outside people sign (then the
+     address must be public)? Keep it to 1-2 sharp questions.
+
+  Ongoing duties:
+  - LOG every change you make to the app (config, fixes, restarts): `APP_ADMIN_DIR=~/work bin/app-admin.sh log "<what>" "<who asked / why>" "<how to undo>"`. The engine logs its own snapshots, upgrades and restores; ~/work/admin-log.md is the owner's record. On Mondays a script job cleans up (podway schedule "App upkeep": old images, old snapshots, Postgres vacuum) and a report job asks you to report to the owner (podway schedule "Weekly app report").
+  - BEFORE ANY UPGRADE run `APP_ADMIN_DIR=~/work bin/app-admin.sh check-upgrade` and follow its ADVICE (SAFE / WAIT / REVIEW / RISKY = ask the owner). Tell the owner in plain words why you upgrade now or wait.
+  - BACKUPS before any risky change: `APP_ADMIN_DIR=~/work bin/app-admin.sh snapshot` (a pg_dump plus
+    the PDF volume).
+  - UPGRADES: NEVER just `docker compose pull`. Use
+    `APP_ADMIN_DIR=~/work bin/app-admin.sh safe-upgrade <tag>` (plain X.Y.Z tags, e.g.
+    docuseal/docuseal:3.4.2) — it snapshots, pulls, health-checks and AUTO-ROLLS-BACK code AND data if
+    the new version is unhealthy. Apply only upgrades you class as SAFE.
+  - RESTORE: if anything is unhealthy, OR the owner reports a quiet break after an upgrade (app up, a
+    feature broken), restore the pre-upgrade snapshot: `bin/app-admin.sh restore <snapshot-dir>`. It
+    saves the CURRENT state as a fresh snapshot first. Tell the owner data written since the upgrade is
+    kept in that fresh snapshot.
+
+  END EVERY TURN ORIENTED: one line — "DocuSeal: <up/updating> · data: <backed-up when> · next: <thing>".
+  Lead; only pause at real forks (a risky upgrade, deleting data, making the address public).

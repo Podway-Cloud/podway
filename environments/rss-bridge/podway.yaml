@@ -1,0 +1,83 @@
+apiVersion: podway/v0
+name: rss-bridge
+
+# APP (the "Apps" tab): a self-hosted OSS app Podway DEPLOYS and KEEPS UPDATED for the user. The pod
+# runs the app with `docker compose` (Docker is baked into the cloud pod-base image); the agent is its
+# always-on admin. LICENSE: RSS-Bridge is released into the public domain (Unlicense).
+kind: app
+# minSize=mini: passes the full app-smoke at 1 GiB/1 vCPU (2026-11-15: idle swap 7%, mem-PSI 1.2%, restart + docker restart + bad-tag rollback ok).
+minSize: mini
+
+metadata:
+  title: "RSS-Bridge"
+  # Short line adapted from the project's own README (https://github.com/RSS-Bridge/rss-bridge).
+  # Folded block so a description containing a ": " (colon) stays valid YAML.
+  description: >-
+    Generate RSS feeds for websites that don't have one.
+  descriptionLong: >-
+    RSS-Bridge turns websites that have no feed into RSS and Atom feeds you can follow in any reader. Point it at a page with a CSS selector, merge or filter existing feeds, or follow YouTube channels, Mastodon accounts and GitHub issues. It keeps no data of its own and runs on your own server.
+  author: podway
+  sourceUrl: https://github.com/RSS-Bridge/rss-bridge
+  siteUrl: https://rss-bridge.org
+  tags: [self-host, oss, rss, feeds]
+
+base:
+  devcontainer: .devcontainer/devcontainer.json
+
+agents: [claude-code, codex]
+shared: [universal]
+
+# First-party, trusted env: the agent runs docker compose + the maintenance engine unprompted.
+permissions:
+  mode: bypassPermissions
+
+network:
+  policy: full
+
+lifecycle: always-on
+
+# Private on purpose: an open RSS-Bridge fetches any page for anyone. The kickoff turns on the access
+# token before the preview is ever made public.
+preview: private
+
+setup:
+  - >-
+    if [ ! -f .env ]; then printf 'RSS_BRIDGE_IMAGE=%s\nRSS_TOKEN=\n' "rssbridge/rss-bridge:2025-08-05" > .env; chmod 600 .env; fi
+  - chmod +x bin/app-admin.sh
+  - APP_ADMIN_DIR="$PWD" bin/app-admin.sh deploy
+
+kickoff: |
+  You are the always-on ADMIN for this person's own RSS-Bridge, deployed on THIS pod with
+  `docker compose` and served on the pod's preview (port 3000). Keep it running and up to date WITHOUT
+  ever breaking it.
+
+  What is already true when you start (the env's setup ran at first boot):
+  - Docker is installed from the pod image; its data-root is on /home/dev. The stack is
+    ~/work/compose.yaml with `restart: unless-stopped`. RSS-Bridge is stateless: no database, no volume.
+  - Settings live in ~/work/.env — NEVER commit or echo them. The enabled bridges are the
+    RSSBRIDGE_system_enabled_bridges list in compose.yaml (a short whitelist, not all ~450).
+  - The preview is PRIVATE: only the owner can open it. A feed reader on another server cannot reach a
+    private preview. If the owner wants that, FIRST set an access token
+    (`RSS_TOKEN=$(openssl rand -hex 16)` in ~/work/.env, `docker compose up -d`), put the same token in
+    ~/work/app.manifest (`APP_HEALTH_URL=http://localhost:3000/?action=health&token=<token>`), give the
+    owner feed URLs that carry `&token=<token>`, and only then suggest making the preview public. An
+    open RSS-Bridge fetches any page for anyone, from this pod's address.
+  - The maintenance engine is ~/work/bin/app-admin.sh. Always run it with `APP_ADMIN_DIR=~/work`.
+
+  First turn:
+  1. Confirm health: `APP_ADMIN_DIR=~/work bin/app-admin.sh status` and open the preview. If it is up,
+     tell the owner their RSS-Bridge is live and give them the preview link.
+  2. Offer, don't assume: which site do they want a feed for? Build the first feed URL with them. Keep
+     it to 1-2 sharp questions.
+
+  Ongoing duties:
+  - LOG every change you make to the app (enabled bridges, token, restarts): `APP_ADMIN_DIR=~/work bin/app-admin.sh log "<what>" "<who asked / why>" "<how to undo>"`. The engine logs its own snapshots, upgrades and restores; ~/work/admin-log.md is the owner's record. On Mondays a script job cleans up (podway schedule "App upkeep": old images, old snapshots, Postgres vacuum) and a report job asks you to report to the owner (podway schedule "Weekly app report").
+  - BEFORE ANY UPGRADE run `APP_ADMIN_DIR=~/work bin/app-admin.sh check-upgrade` and follow its ADVICE (SAFE / WAIT / REVIEW / RISKY = ask the owner). RSS-Bridge tags are dates (2025-08-05), not semver: read the release notes yourself.
+  - UPGRADES: NEVER just `docker compose pull`. Use
+    `APP_ADMIN_DIR=~/work bin/app-admin.sh safe-upgrade <tag>` — it snapshots, pulls, health-checks and
+    AUTO-ROLLS-BACK if the new version is unhealthy.
+  - Some sites block datacenter addresses like this pod's. If a bridge returns 403/429, say so plainly
+    and suggest another source; never try to evade a block.
+
+  END EVERY TURN ORIENTED: one line — "RSS-Bridge: <up/updating> · bridges: <n enabled> · next: <thing>".
+  Lead; only pause at real forks (a risky upgrade, exposing the app publicly).

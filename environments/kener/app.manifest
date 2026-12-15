@@ -1,0 +1,15 @@
+# Kener per-app config for the shared app-admin engine (environments/_shared/app-admin).
+# ONE app container (SQLite in the `data` volume) + Redis (queues and cache only, nothing to keep).
+APP_PROJECT=kener
+APP_SERVICE=kener
+APP_IMAGE_VAR=KENER_IMAGE
+# Kener's own health route (answers once the server and its database are up).
+APP_HEALTH_URL=http://localhost:3000/healthcheck
+APP_HEALTH_RETRIES=60
+# Monitors, incidents, users and settings are one SQLite file in the `data` volume: snapshot it with the
+# app stopped so the copy is never torn.
+DB_TYPE=none
+APP_DATA_VOLUMES="data"
+APP_SNAPSHOT_STOP=1
+# KENER_SECRET_KEY signs sessions and API keys: a changed key signs everyone out and breaks API keys.
+KEYGUARD_VAR=KENER_SECRET_KEY

@@ -24,8 +24,8 @@ export default function AdminRowUpdate({ id, name, target }: { id: string; name:
   };
   return (
     <>
-      <Button variant="outline" size="sm" className="h-7 px-2 text-[12px]" disabled={pending} onClick={run} title={err ?? undefined}>
-        {pending ? "Updating…" : "Update"}
+      <Button pending={pending} pendingLabel="Updating…" variant="outline" size="sm" className="h-7 px-2 text-[12px]" disabled={pending} onClick={run} title={err ?? undefined}>
+        Update
       </Button>
       {err && <span className="ml-2 text-[11px] text-destructive">{err}</span>}
       {dialog}

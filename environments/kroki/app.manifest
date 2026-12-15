@@ -1,0 +1,10 @@
+# Kroki per-app config for the shared app-admin engine (environments/_shared/app-admin).
+# The gateway (yuzutech/kroki: PlantUML, Graphviz and ~20 more in one Java container) + two companions
+# (BPMN, Excalidraw: headless Chromium). No Mermaid or diagrams.net companion (see podway.yaml).
+APP_PROJECT=kroki
+APP_SERVICE=kroki
+APP_IMAGE_VAR=KROKI_IMAGE
+APP_HEALTH_URL=http://localhost:3000/health
+# Stateless: diagrams are rendered per request and nothing is stored, so a snapshot is just .env.
+DB_TYPE=none
+APP_DATA_VOLUMES=""

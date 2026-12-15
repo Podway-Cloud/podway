@@ -37,11 +37,27 @@ lifecycle: always-on
 
 preview: private
 
+# Actual Budget lets whoever opens it first set the server password. ADMIN_PASSWORD: Podway makes it at
+# pod creation (Secrets tab); the last setup step sets it as the server password through Actual's own
+# bootstrap API, right after the first deploy, while the preview is still owner-only. If that fails it
+# STOPS Actual, so the "set a password" screen never serves. Actual has one password and no sign-up.
+# A pod without the secret gets a local random one in .env.
+secrets:
+  - key: ADMIN_PASSWORD
+    description: "Actual Budget server password. Change it in Actual (Settings) after you sign in."
+    generate: true
+    signIn: {}
+
 setup:
   - >-
-    if [ ! -f .env ]; then printf 'ACTUAL_BUDGET_IMAGE=%s\n' "actualbudget/actual-server:26.10.0" > .env; chmod 600 .env; fi
+    if [ ! -f .env ]; then printf 'ACTUAL_BUDGET_IMAGE=%s\nADMIN_PASSWORD=%s\n' "actualbudget/actual-server:26.10.0" "${ADMIN_PASSWORD:-$(openssl rand -hex 12)}" > .env; chmod 600 .env; fi
   - chmod +x bin/app-admin.sh
   - APP_ADMIN_DIR="$PWD" bin/app-admin.sh deploy
+  - >-
+    PW="$(sed -n 's/^ADMIN_PASSWORD=//p' .env)";
+    [ -n "$PW" ] && curl -sf -m 30 -o /dev/null -H 'Content-Type: application/json'
+    -d "$(jq -nc --arg p "$PW" '{password:$p}')" http://localhost:3000/account/bootstrap
+    || { docker compose -p actual-budget stop actual-budget; echo "actual-budget: could not set the server password, app stopped (the first visitor must never set it)"; false; }
 
 kickoff: |
   You are the always-on ADMIN for this person's own Actual Budget instance, deployed on THIS pod with
@@ -54,13 +70,19 @@ kickoff: |
   - Secrets (if any) live in ~/work/.env — NEVER commit or echo them.
   - The maintenance engine is ~/work/bin/app-admin.sh. Always run it with `APP_ADMIN_DIR=~/work`.
 
+  Safety (keep it this way): setup set the server password (= the ADMIN_PASSWORD secret) before
+  anyone could open the app, so no visitor can claim it. Never delete the server's account database or
+  turn on OpenID without the owner.
+
   First turn:
   1. Confirm health: `APP_ADMIN_DIR=~/work bin/app-admin.sh status` and open the preview. If it is up,
      tell the owner their Actual Budget is live and give them the preview link.
-  2. Offer, don't assume: back up now? Keep it to 1-2 sharp questions.
+  2. Give the owner the first sign-in: the server password is the ADMIN_PASSWORD secret. Send
+     the Secrets-tab link (`cockpit:` from `podway info`, plus `?tab=secrets`), where they click Reveal.
+  3. Offer, don't assume: back up now? Keep it to 1-2 sharp questions.
 
   Ongoing duties:
-  - LOG every change you make to the app (config, plugins, fixes, restarts): `APP_ADMIN_DIR=~/work bin/app-admin.sh log "<what>" "<who asked / why>" "<how to undo>"`. The engine logs its own snapshots, upgrades and restores; ~/work/admin-log.md is the owner's record. A weekly report + upkeep job runs on Mondays (podway schedule "Weekly app report").
+  - LOG every change you make to the app (config, plugins, fixes, restarts): `APP_ADMIN_DIR=~/work bin/app-admin.sh log "<what>" "<who asked / why>" "<how to undo>"`. The engine logs its own snapshots, upgrades and restores; ~/work/admin-log.md is the owner's record. On Mondays a script job cleans up (podway schedule "App upkeep": old images, old snapshots, Postgres vacuum) and a report job asks you to report to the owner (podway schedule "Weekly app report").
   - BEFORE ANY UPGRADE run `APP_ADMIN_DIR=~/work bin/app-admin.sh check-upgrade` and follow its ADVICE (SAFE / WAIT / REVIEW / RISKY = ask the owner). Tell the owner in plain words why you upgrade now or wait.
   - BACKUPS before any risky change: `APP_ADMIN_DIR=~/work bin/app-admin.sh snapshot`.
   - UPGRADES: NEVER just `docker compose pull`. Use

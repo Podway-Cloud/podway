@@ -4,6 +4,9 @@
  * from consent itself), read on the client.
  */
 export const CONSENT_COOKIE = "pb-cookie-consent";
+/** Every Google Consent Mode storage type the banner governs: all `denied` until Accept
+ * (components/google-analytics.tsx), all granted on Accept (consent-banner.tsx). */
+export const CONSENT_KEYS = ["ad_storage", "ad_user_data", "ad_personalization", "analytics_storage"] as const;
 export type ConsentChoice = "granted" | "denied";
 
 /** The visitor's stored choice, or null if they haven't chosen yet. Client-only. */

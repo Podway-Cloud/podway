@@ -1,7 +1,7 @@
 "use client";
 
-import { useState, useTransition } from "react";
-import { Eye, EyeOff, Copy, Check, Download, X } from "lucide-react";
+import { useRef, useState, useTransition } from "react";
+import { Eye, EyeOff, Copy, Check, Download, X, FileUp, MoreHorizontal, Share2, Trash2 } from "lucide-react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { qk } from "@/lib/query-keys";
 import {
@@ -20,7 +20,16 @@ import { useConfirm } from "@/components/ui/use-confirm";
 import { Input } from "@/components/ui/input";
 import { SecretInput } from "@/components/ui/secret-input";
 import { Badge } from "@/components/ui/badge";
-import { type EnvPair, parseEnvBlob } from "@/lib/env-paste";
+import { type EnvPair, parsePastedEnv } from "@/lib/env-paste";
+import type { ShareTarget } from "@/lib/secret-share";
+import { ShareSecretDialog } from "@/components/share-secret-dialog";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 
 type Secret = {
   key: string;
@@ -49,12 +58,25 @@ export default function SecretsPanel({ slug }: { slug: string }) {
   const { data, isLoading } = useQuery({
     queryKey: qk.secrets(slug),
     // A Route Handler (GET), not a server action — so the tab load runs on the parallel HTTP lane and
-    // isn't starved by the live poll. The endpoint returns both secrets and still-open requests
-    // (already filtered to keys the env doesn't declare), so the client just consumes them.
+    // isn't starved by the live poll. The endpoint returns both secrets and ALL still-open requests; a
+    // request for a key already listed below marks that row instead of the callout. The cockpit's tab
+    // dot reads this same query, so every invalidate() here refreshes the dot too.
     queryFn: () => apiGet<{ secrets: Secret[]; requests: Request[] }>(`/api/pods/${slug}/secrets`),
   });
+  // The owner's OTHER pods (names, status, set key NAMES — never values) for "Share with pod…".
+  const { data: shareData } = useQuery({
+    queryKey: qk.shareTargets(slug),
+    queryFn: () => apiGet<{ targets: ShareTarget[] }>(`/api/pods/${slug}/share-targets`),
+  });
+  const shareTargets = shareData?.targets ?? [];
+  const [sharing, setSharing] = useState<string | null>(null);
   const secrets = data?.secrets ?? null;
-  const requests = data?.requests ?? [];
+  const allRequests = data?.requests ?? [];
+  const listed = new Set((secrets ?? []).map((s) => s.key));
+  // Asks for a key with no row yet → the callout. Asks for a listed key (e.g. a declared, unset one) → that row.
+  const requests = allRequests.filter((r) => !listed.has(r.key));
+  const askedFor = new Map(allRequests.filter((r) => listed.has(r.key)).map((r) => [r.key, r]));
+  const fileRef = useRef<HTMLInputElement>(null);
   const invalidate = () => queryClient.invalidateQueries({ queryKey: qk.secrets(slug) });
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -270,6 +292,17 @@ export default function SecretsPanel({ slug }: { slug: string }) {
     );
   };
 
+  // A dropped or chosen `.env`/`.json` export, read in the browser and fed to the SAME review rows as a
+  // paste — the file itself is never uploaded.
+  const importFile = (file: File | undefined) => {
+    if (!file) return;
+    if (file.size > 1_000_000) {
+      setError(`${file.name} is too large to be a .env or JSON export.`);
+      return;
+    }
+    void file.text().then((text) => applyPaste(parsePastedEnv(text)));
+  };
+
   const editStaged = (key: string, value: string) =>
     setStaged((s) => s.map((p) => (p.key === key ? { key, value } : p)));
   const removeStaged = (key: string) => setStaged((s) => s.filter((p) => p.key !== key));
@@ -310,6 +343,18 @@ export default function SecretsPanel({ slug }: { slug: string }) {
   return (
     <div className="flex flex-col gap-4">
       {confirmDialog}
+      <ShareSecretDialog
+        slug={slug}
+        secretKey={sharing}
+        targets={shareTargets}
+        onClose={() => setSharing(null)}
+        onShared={(msg) => {
+          setSharing(null);
+          setNotice(msg);
+          void queryClient.invalidateQueries({ queryKey: qk.shareTargets(slug) });
+          for (const t of shareTargets) void queryClient.invalidateQueries({ queryKey: qk.secrets(t.slug) });
+        }}
+      />
       <div className="flex items-start justify-between gap-3">
         <div>
           <h2 className="text-base font-semibold">Secrets</h2>
@@ -319,11 +364,11 @@ export default function SecretsPanel({ slug }: { slug: string }) {
         </div>
         {secrets && secrets.some((s) => s.set) && (
           <div className="flex shrink-0 items-center gap-1.5">
-            <Button size="sm" variant="outline" disabled={exporting} onClick={() => exportAll("download")}>
+            <Button pending={exporting} pendingLabel="Exporting…" size="sm" variant="outline" disabled={exporting} onClick={() => exportAll("download")}>
               <Download className="mr-1.5 size-3.5" />
-              {exporting ? "Exporting…" : "Export .env"}
+              Export .env
             </Button>
-            <Button size="sm" variant="ghost" disabled={exporting} onClick={() => exportAll("copy")} title="Copy all as .env">
+            <Button size="sm" variant="ghost" disabled={exporting} onClick={() => exportAll("copy")} title="Copy all as .env" aria-label="Copy all secrets as .env">
               {exportCopied ? <Check className="size-3.5 text-success" /> : <Copy className="size-3.5" />}
             </Button>
           </div>
@@ -398,13 +443,36 @@ export default function SecretsPanel({ slug }: { slug: string }) {
           eats horizontal padding on a narrow screen (owner call, 2026-09-07). The section still has
           to read as separate from the variables below it, so it keeps a darker fill and a rule —
           separation by SURFACE rather than by outline. The dashed card returns at sm+. */}
-      <div className="-mx-4 border-y border-border/60 bg-white/[0.02] px-4 py-4 sm:mx-0 sm:rounded-xl sm:border sm:border-dashed sm:border-border sm:bg-transparent sm:p-4">
-        <p className="text-[13px] font-semibold">Add a variable</p>
+      <div
+        className="-mx-4 border-y border-border/60 bg-white/[0.02] px-4 py-4 sm:mx-0 sm:rounded-xl sm:border sm:border-dashed sm:border-border sm:bg-transparent sm:p-4"
+        onDragOver={(e) => e.preventDefault()}
+        onDrop={(e) => {
+          e.preventDefault();
+          importFile(e.dataTransfer.files[0]);
+        }}
+      >
+        <input
+          ref={fileRef}
+          type="file"
+          className="hidden"
+          data-testid="secrets-file-input"
+          onChange={(e) => {
+            importFile(e.target.files?.[0]);
+            e.target.value = ""; // choosing the same file again still fires
+          }}
+        />
+        <div className="flex items-start justify-between gap-2">
+          <p className="text-[13px] font-semibold">Add a variable</p>
+          <Button variant="outline" size="sm" className="-mt-1" disabled={pending} onClick={() => fileRef.current?.click()}>
+            <FileUp className="mr-1.5 size-3.5" />
+            Import file…
+          </Button>
+        </div>
         <p className="mt-0.5 text-[12px] text-muted-foreground">
           Or paste a whole <code className="rounded bg-muted px-1 py-0.5 text-[11px]">.env</code> (or
-          several <code className="rounded bg-muted px-1 py-0.5 text-[11px]">KEY=VALUE</code> lines) into
-          either box to <span className="font-medium">review and add</span> several at once — nothing is
-          saved until you confirm.
+          several <code className="rounded bg-muted px-1 py-0.5 text-[11px]">KEY=VALUE</code> lines, or a JSON
+          export) into either box — or drop the file here — to <span className="font-medium">review and add</span>{" "}
+          several at once. Nothing is saved until you confirm.
         </p>
         <div className="mt-3 flex flex-wrap items-center gap-2">
           <Input
@@ -417,7 +485,7 @@ export default function SecretsPanel({ slug }: { slug: string }) {
             // is a secret to add, not a name, so stage it for review. A bare key (no '=') still just
             // fills the name normally.
             onPaste={(e) => {
-              const pairs = parseEnvBlob(e.clipboardData.getData("text"));
+              const pairs = parsePastedEnv(e.clipboardData.getData("text"));
               if (pairs.length >= 1) {
                 e.preventDefault();
                 setNewKey("");
@@ -503,8 +571,9 @@ export default function SecretsPanel({ slug }: { slug: string }) {
         {secrets?.map((s) => {
           const shown = s.key in revealed;
           const isEditing = s.key in editing;
+          const ask = askedFor.get(s.key);
           return (
-            <li key={s.key} className="border-t border-border/60 py-3.5 first:border-t-0">
+            <li key={s.key} className="border-t border-border/60 py-3.5 first:border-t-0" data-requested={ask ? "" : undefined}>
               <div className="flex flex-wrap items-center gap-2">
                 <code className="font-mono text-sm font-semibold">{s.key}</code>
                 {/* No pill for a set secret — the filled field already says so. Only an
@@ -530,6 +599,24 @@ export default function SecretsPanel({ slug }: { slug: string }) {
               </div>
               {s.description && (
                 <p className="mt-1.5 text-[13px] text-muted-foreground">{s.description}</p>
+              )}
+              {ask && (
+                <div className="mt-1.5 flex items-start gap-1">
+                  <p className="flex-1 text-[13px] text-warning">
+                    <span className="font-semibold">The agent is asking for this</span>
+                    {ask.description ? ` — ${ask.description}` : ""}
+                  </p>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    disabled={pending}
+                    aria-label={`Dismiss request for ${s.key}`}
+                    title="Dismiss — the agent can re-request"
+                    onClick={() => dismissRequest(s.key)}
+                  >
+                    <X className="size-3.5" />
+                  </Button>
+                </div>
               )}
 
               {s.set && !isEditing ? (
@@ -574,15 +661,30 @@ export default function SecretsPanel({ slug }: { slug: string }) {
                   <Button variant="outline" size="sm" disabled={pending} onClick={() => startEdit(s.key)}>
                     Edit
                   </Button>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    className="border-destructive/40 text-destructive hover:bg-destructive/10 hover:text-destructive"
-                    disabled={pending}
-                    onClick={() => clear(s.key, s.declared)}
-                  >
-                    {s.declared ? "Clear" : "Delete"}
-                  </Button>
+                  <DropdownMenu>
+                    <DropdownMenuTrigger
+                      disabled={pending}
+                      aria-label={`More actions for ${s.key}`}
+                      className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-white/[0.06] hover:text-foreground disabled:opacity-50"
+                    >
+                      <MoreHorizontal className="h-4 w-4" />
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent align="end" className="w-44">
+                      {shareTargets.length > 0 && (
+                        <>
+                          <DropdownMenuItem onClick={() => setSharing(s.key)}>
+                            <Share2 />
+                            Share with pod…
+                          </DropdownMenuItem>
+                          <DropdownMenuSeparator />
+                        </>
+                      )}
+                      <DropdownMenuItem variant="destructive" onClick={() => clear(s.key, s.declared)}>
+                        <Trash2 />
+                        {s.declared ? "Clear" : "Delete"}
+                      </DropdownMenuItem>
+                    </DropdownMenuContent>
+                  </DropdownMenu>
                 </div>
               ) : (
                 // Unset, or replacing: type a new value.

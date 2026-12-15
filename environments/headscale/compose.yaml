@@ -1,0 +1,48 @@
+# Headscale stack for an app-pod: Headscale (the Tailscale-compatible control server), Headplane (its web
+# admin, at /admin) and Caddy (one address for both on port 3000). Docker's data-root is on the persistent
+# /home/dev volume, so the volumes survive a pod restart AND an image update. `restart: unless-stopped`
+# brings every service back on boot. Headplane and Caddy are pinned here; bump them by hand.
+services:
+  headscale:
+    image: ${HEADSCALE_IMAGE}
+    restart: unless-stopped
+    command: [ "serve" ]
+    environment:
+      # The address devices and the Tailscale apps sign in to: the pod's public https address.
+      HEADSCALE_SERVER_URL: ${SERVER_URL:?SERVER_URL missing from .env}
+    volumes:
+      - ./config.yaml:/etc/headscale/config.yaml:ro
+      - ./policy.hujson:/etc/headscale/policy.hujson:ro
+      - headscale:/var/lib/headscale
+    tmpfs: [ "/var/run/headscale" ]
+  headplane:
+    image: ghcr.io/tale/headplane:0.8.2
+    restart: unless-stopped
+    depends_on: [ headscale ]
+    environment:
+      # HEADPLANE_<SECTION>__<KEY> overrides headplane.yaml (always read since 0.8).
+      HEADPLANE_SERVER__BASE_URL: ${SERVER_URL:?SERVER_URL missing from .env}
+      HEADPLANE_SERVER__COOKIE_SECRET: ${HEADPLANE_COOKIE_SECRET:?HEADPLANE_COOKIE_SECRET missing from .env}
+      # The address the dashboard shows in "Add device" (tailscale up --login-server=…); without it Headplane
+      # shows its internal http://headscale:8080, which no device can reach.
+      HEADPLANE_HEADSCALE__PUBLIC_URL: ${SERVER_URL:?SERVER_URL missing from .env}
+      # Made by setup's last step (`headscale apikeys create`); until then Headplane shows its API-key login.
+      HEADPLANE_HEADSCALE__API_KEY: ${HEADPLANE_API_KEY:-}
+    volumes:
+      - ./headplane.yaml:/etc/headplane/config.yaml:ro
+      - ./config.yaml:/etc/headscale/config.yaml:ro
+      - headplane:/var/lib/headplane
+  caddy:
+    image: caddy:2.11.9-alpine
+    restart: unless-stopped
+    depends_on: [ headscale, headplane ]
+    # The cockpit preview forwards ONLY port 3000 → map Caddy's 80 onto 3000.
+    ports: [ "3000:80" ]
+    environment:
+      # bcrypt of ADMIN_PASSWORD (setup writes it): the /admin sign-in. No value, no start.
+      ADMIN_HASH: ${ADMIN_HASH:?ADMIN_HASH missing from .env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+volumes:
+  headscale: {}
+  headplane: {}

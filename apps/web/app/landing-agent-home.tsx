@@ -18,8 +18,9 @@ import {
 } from "lucide-react";
 import { getCurrentUser } from "@/lib/session";
 import LandingAccountLink from "@/components/landing-account-link";
+import AccountCta from "@/components/account-cta";
+import { accountCtaState } from "@/lib/account-cta";
 import LandingFooter from "@/components/landing-footer";
-import { TrackedLink } from "./landing-examples";
 import styles from "./landing-home.module.css";
 
 const capabilities = [
@@ -77,8 +78,9 @@ export default async function AgentHomeLanding({
   user?: Awaited<ReturnType<typeof getCurrentUser>>;
 }) {
   const user = suppliedUser === undefined ? await getCurrentUser() : suppliedUser;
-  const primaryHref = user ? "/dashboard" : "/signin";
-  const primaryLabel = user ? "Open dashboard" : "Give my agent a home";
+  const primaryHref = "/signin";
+  const primaryLabel = "Give my agent a home";
+  const cta = await accountCtaState(user);
 
   return (
     <main className={styles.landing}>
@@ -107,9 +109,7 @@ export default async function AgentHomeLanding({
             handles the machinery.
           </p>
           <div className={styles.heroActions}>
-            <TrackedLink className={styles.primaryCta} href={primaryHref} eventName="landing_primary_cta" item="agent-home-hero">
-              {primaryLabel} <ArrowRight aria-hidden />
-            </TrackedLink>
+            <AccountCta initial={cta} className={styles.primaryCta} signedOut={{ label: primaryLabel, href: primaryHref }} item="agent-home-hero" after={<> <ArrowRight aria-hidden /></>} />
             <a className={styles.secondaryCta} href="#inside">
               See what&rsquo;s inside <ArrowDown aria-hidden />
             </a>
@@ -276,9 +276,7 @@ export default async function AgentHomeLanding({
         <div className={`${styles.shell} ${styles.finalCta}`}>
           <h2>Give your agent somewhere it can do real work.</h2>
           <p>One project. One capable home. Ready when you return.</p>
-          <TrackedLink className={styles.primaryCta} href={primaryHref} eventName="landing_primary_cta" item="agent-home-footer">
-            {primaryLabel} <ArrowRight aria-hidden />
-          </TrackedLink>
+          <AccountCta initial={cta} className={styles.primaryCta} signedOut={{ label: primaryLabel, href: primaryHref }} item="agent-home-footer" after={<> <ArrowRight aria-hidden /></>} />
         </div>
       </section>
 

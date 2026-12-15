@@ -1,4 +1,4 @@
-import { test, expect, type Page } from "@playwright/test";
+import { test, expect } from "@playwright/test";
 import { login } from "./helpers";
 import { USERS } from "./users";
 
@@ -44,11 +44,6 @@ async function clearAccountRef(email: string): Promise<void> {
   }
 }
 
-async function expectStep(page: Page, label: string, current: number, total: number): Promise<void> {
-  const main = page.getByRole("main");
-  await expect(main.getByText(label, { exact: true }).first()).toBeVisible();
-  await expect(main.getByText(`${current} / ${total}`, { exact: true })).toBeVisible();
-}
 
 test.describe("deep-link onboarding (/start)", () => {
   test.beforeEach(async () => {
@@ -60,13 +55,11 @@ test.describe("deep-link onboarding (/start)", () => {
   // landing-funnel-fixes: the one Show HN visitor who clicked an app left at the sign-in wall.
   test("an anonymous app link shows the wizard; Create asks for sign-in and the choices come back", async ({ page }) => {
     await page.goto("/start?app=uptime-kuma&ref=e2e-anon");
-    await expect(page.getByRole("heading", { name: /new pod — uptime kuma/i })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Host Uptime Kuma on Podway" })).toBeVisible();
     await expect(page).toHaveURL(/\/start\?/); // no redirect to sign-in yet
     await page.getByLabel("Name").fill("anon pick");
-    const next = page.getByRole("button", { name: /^next$/i });
-    while (await next.count()) await next.click();
-    await expect(page.getByText("Next: sign in with GitHub or Google. Your choices are kept.")).toBeVisible();
-    await page.getByRole("button", { name: /^create (my free )?pod$/i }).click();
+    await expect(page.getByText("After sign-in your pod starts right away.", { exact: false })).toBeVisible();
+    await page.getByRole("button", { name: "Sign in and create" }).click();
     await page.waitForURL(/\/signin\?next=/);
     const carried = new URL(new URL(page.url()).searchParams.get("next")!, "http://localhost");
     expect(carried.pathname).toBe("/start");
@@ -75,8 +68,8 @@ test.describe("deep-link onboarding (/start)", () => {
     // Signed in (test login stands in for OAuth), the carried link lands on the real wizard with the draft.
     await login(page, "approved");
     await page.goto(`${carried.pathname}${carried.search}`);
-    await page.waitForURL(/\/dashboard\/pods\/new\?/);
-    await expect(page.getByText("anon pick").first()).toBeVisible();
+    // Design A (2026-11-12): the tap before sign-in counts — the draft ("anon pick") is sent by itself.
+    await page.waitForURL((u) => /^\/dashboard\/pods\/[^/]+$/.test(u.pathname) && !u.pathname.endsWith("/new"), { timeout: 120_000 });
     expect(await accountRef(USERS.approved.email)).toBe("e2e-anon");
   });
 
@@ -89,6 +82,31 @@ test.describe("deep-link onboarding (/start)", () => {
     expect(await accountRef(USERS.approved.email)).toBe("e2e-unknown");
   });
 
+  // n8n was removed from the catalog (license, 2026-11-03); old /start?app=n8n links in the wild must land
+  // somewhere normal — sign-in signed out, the catalog signed in — never a 404 or an error page.
+  // A HIDDEN app (committed, but its template may not be in the pod image yet) acts like a removed one, so
+  // a link shared early never creates a broken pod.
+  test("a hidden app's link (firefly-iii) falls back to the normal flow", async ({ page }) => {
+    await page.goto("/start?app=firefly-iii&ref=e2e-hidden");
+    await page.waitForURL(/\/signin\?next=/);
+    await login(page, "approved");
+    await page.goto("/start?app=firefly-iii&ref=e2e-hidden");
+    await page.waitForURL(/\/dashboard\/create/);
+    await expect(page.getByRole("tab", { name: "Apps" })).toBeVisible();
+  });
+
+  test("a removed app's old link (n8n) falls back to the normal flow", async ({ page }) => {
+    const anon = await page.goto("/start?app=n8n&ref=e2e-removed");
+    expect(anon?.status()).toBeLessThan(400);
+    await page.waitForURL(/\/signin\?next=/);
+
+    await login(page, "approved");
+    const authed = await page.goto("/start?app=n8n&ref=e2e-removed");
+    expect(authed?.status()).toBeLessThan(400);
+    await page.waitForURL(/\/dashboard\/create/);
+    await expect(page.getByRole("tab", { name: "Apps" })).toBeVisible();
+  });
+
   // landing-funnel-fixes: signed out, the landing's catalog link shows the catalog; a card opens the
   // signed-out wizard with the same ref. Signed in, it still goes to the dashboard catalog.
   test("a landing app-catalog link shows the catalog signed out; a card opens the wizard with the ref", async ({ page }) => {
@@ -97,11 +115,11 @@ test.describe("deep-link onboarding (/start)", () => {
     await expect(page.getByRole("tab", { name: "Apps" })).toHaveAttribute("data-state", "active");
     await page.getByRole("link", { name: "Launch Uptime Kuma" }).click();
     await page.waitForURL(/\/start\?app=uptime-kuma&ref=e2e-app-catalog/);
-    await expect(page.getByRole("heading", { name: /new pod — uptime kuma/i })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Host Uptime Kuma on Podway" })).toBeVisible();
 
     await login(page, "approved");
     await page.goto("/start?tab=apps&ref=e2e-app-catalog");
-    await page.waitForURL(/\/dashboard\/create\?tab=apps$/);
+    await page.waitForURL(/\/dashboard\/create\?tab=apps&ref=e2e-app-catalog$/);
     await expect(page.getByRole("tab", { name: "Apps" })).toHaveAttribute("data-state", "active");
   });
 
@@ -113,10 +131,10 @@ test.describe("deep-link onboarding (/start)", () => {
     await page.waitForURL(/\/dashboard\/pods\/new\?/);
     await expect(page.getByRole("heading", { name: /new pod — ask your docs/i })).toBeVisible();
 
-    // Prefilled: Basics shows a non-empty, pre-generated name — but Create is nowhere on this
-    // step (only Next), so nothing was auto-submitted.
-    await expectStep(page, "Basics", 1, 4);
-    await expect(page.getByRole("button", { name: /^create pod$/i })).toHaveCount(0);
+    // Prefilled: a non-empty, pre-generated name — and still on the Name it screen with Create
+    // waiting (doc-qa's secret is required), so nothing was auto-submitted.
+    await expect(page).toHaveURL(/\/dashboard\/pods\/new\?/);
+    await expect(page.getByRole("button", { name: /^create my pod$/i })).toBeDisabled();
     const nameInput = page.getByLabel("Name");
     const prefilledName = await nameInput.inputValue();
     expect(prefilledName.trim().length).toBeGreaterThan(0);
@@ -131,15 +149,9 @@ test.describe("deep-link onboarding (/start)", () => {
     // click.
     expect(await accountRef(USERS.approved.email)).toBe("e2e-prefill");
 
-    // The user still has to walk the wizard and click Create explicitly.
-    await page.getByRole("button", { name: /^next$/i }).click();
-    await expectStep(page, "Agents", 2, 4);
-    await page.getByRole("button", { name: /^next$/i }).click();
-    await expectStep(page, "Secrets", 3, 4);
-    await page.locator('input[type="password"]').first().fill("sk-e2e-placeholder");
-    await page.getByRole("button", { name: /^next$/i }).click();
-    await expectStep(page, "Review", 4, 4);
-    const launch = page.getByRole("button", { name: /^create pod$/i });
+    // The user still has to fill the required secret and click Create explicitly (one screen).
+    await page.locator('input[data-secret-masked]').first().fill("sk-e2e-placeholder");
+    const launch = page.getByRole("button", { name: /^create my pod$/i });
     await expect(launch).toBeEnabled();
     await launch.click();
 
@@ -185,12 +197,14 @@ test.describe("deep-link onboarding (/start)", () => {
       .not.toContain("from=deeplink");
   });
 
-  // A BYO-repo env keeps sign-in FIRST (its repo picker needs a GitHub login); other app links show the
-  // wizard first (see "an anonymous app link shows the wizard…").
+  // A BYO link shows the page FIRST too since the repo became optional (#512; GTM, 2026-10-24: email
+  // visitors saw no offer before the sign-in ask). Create asks for sign-in and carries the link.
   test("unauthenticated deep link is carried through sign-in via next=, not a bare query param", async ({
     page,
   }) => {
     await page.goto("/start?app=byo-project&ref=e2e-oauth");
+    await expect(page).toHaveURL(/\/start\?/); // the page first, no sign-in yet
+    await page.getByRole("button", { name: "Sign in and create" }).click();
     await page.waitForURL(/\/signin\?next=/);
     const next = new URL(page.url()).searchParams.get("next");
     expect(next).toBeTruthy();
@@ -207,8 +221,33 @@ test.describe("deep-link onboarding (/start)", () => {
     // callback landing on `next` would do.
     await login(page, "approved");
     await page.goto(next!);
-    await page.waitForURL(/\/dashboard\/pods\/new\?.*env=byo-project/);
+    // Design A: the carried link (go=1) creates the pod by itself, so it lands on the wizard or already the pod.
+    await page.waitForURL(/\/dashboard\/pods\//);
     expect(await accountRef(USERS.approved.email)).toBe("e2e-oauth");
+  });
+
+  test("first-touch utm_* tags ride through sign-in onto the account, set once", async ({ page }) => {
+    await page.goto("/start?app=uptime-kuma&ref=e2e-utm&utm_source=email&utm_campaign=ac-oct&utm_medium=%3Cx%3E", {
+      referer: "https://news.example.com/item?id=7&tok=secret",
+    });
+    await expect(page).toHaveURL(/\/start\?/);
+    await login(page, "ramcap");
+    await page.goto("/start?app=uptime-kuma&utm_source=later");
+    await page.waitForURL(/\/dashboard\/pods\/new\?/);
+    const c = await dbClient();
+    try {
+      const r = await c.query<{ u: string | null; r: string | null; p: string | null }>(
+        `SELECT first_touch_utm u, first_touch_referrer r, first_touch_path p FROM "user" WHERE email = $1`,
+        [USERS.ramcap.email],
+      );
+      // The first page's tags win; the unsafe value is dropped; a later visit does not overwrite it.
+      expect(r.rows[0]?.u).toBe("utm_source=email&utm_campaign=ac-oct");
+      // First-touch referrer (no query string) + landing path (no query) ride along the same way.
+      expect(r.rows[0]?.r).toBe("https://news.example.com/item");
+      expect(r.rows[0]?.p).toBe("/start");
+    } finally {
+      await c.end();
+    }
   });
 
   test("a normal sign-in (no deep link) is unaffected", async ({ page }) => {

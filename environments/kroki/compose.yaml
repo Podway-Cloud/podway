@@ -1,0 +1,29 @@
+# Kroki stack for an app-pod: the gateway plus the BPMN and Excalidraw companions (upstream's own
+# docker-compose example, minus Mermaid and diagrams.net). Stateless, so no volume. `restart:
+# unless-stopped` makes docker bring every service back on every boot — no boot hook needed.
+# The companions are pinned here to the gateway's release: when you upgrade KROKI_IMAGE, set the same
+# tag on both companions (they are released together).
+services:
+  kroki:
+    image: ${KROKI_IMAGE}
+    restart: unless-stopped
+    depends_on: [ bpmn, excalidraw ]
+    # The cockpit preview forwards ONLY port 3000 → map Kroki's 8000 onto 3000.
+    ports: [ "3000:8000" ]
+    environment:
+      KROKI_BPMN_HOST: bpmn
+      KROKI_EXCALIDRAW_HOST: excalidraw
+      # Kroki has NO login. SECURE (upstream's default, set explicitly so nobody "fixes" it) stops a
+      # diagram from reading files on the pod or fetching URLs (PlantUML !include, remote images), and
+      # keeps the /services registration API off. Never set UNSAFE on a pod whose preview is public.
+      KROKI_SAFE_MODE: secure
+    # Upstream: if /tmp is mounted it must allow exec (Graphviz and friends run from there).
+    tmpfs: [ "/tmp:exec" ]
+  bpmn:
+    image: yuzutech/kroki-bpmn:0.36.0
+    restart: unless-stopped
+    expose: [ "8003" ]
+  excalidraw:
+    image: yuzutech/kroki-excalidraw:0.36.0
+    restart: unless-stopped
+    expose: [ "8004" ]

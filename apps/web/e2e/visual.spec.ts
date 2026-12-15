@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { login, launchPod, scriptPodGithub, waitForPodReady, resetWalkthroughSeen, connectGithubAccount } from "./helpers";
+import { openMoreOptions, login, launchPod, scriptPodGithub, waitForPodReady, resetWalkthroughSeen, connectGithubAccount } from "./helpers";
 import { USERS } from "./users";
 
 const OUT = process.env.VISUAL_OUT || "/tmp/visual";
@@ -8,6 +8,7 @@ const OUT = process.env.VISUAL_OUT || "/tmp/visual";
 // placement can actually be eyeballed (not just asserted). Run with a wide viewport.
 test("VISUAL walkthrough + terminal stats", async ({ page }) => {
   // no-expect-ok: VISUAL capture for human review — takes screenshots, not a functional assertion.
+  test.skip(process.env.GITHUB_EVENT_NAME === "pull_request", "VISUAL capture for human review: main + nightly only (fast-ship-loop D10)");
   test.setTimeout(150_000);
   await page.setViewportSize({ width: 1440, height: 950 });
   await login(page, "approved");
@@ -54,6 +55,7 @@ test("VISUAL walkthrough + terminal stats", async ({ page }) => {
 
 test("VISUAL mobile — launch wizard, walkthrough, github wizard", async ({ page }) => {
   // no-expect-ok: VISUAL capture for human review — takes screenshots, not a functional assertion.
+  test.skip(process.env.GITHUB_EVENT_NAME === "pull_request", "VISUAL capture for human review: main + nightly only (fast-ship-loop D10)");
   test.setTimeout(150_000);
   await page.setViewportSize({ width: 390, height: 844 });
   await login(page, "approved");
@@ -103,8 +105,9 @@ test("VISUAL github → clone into a non-empty ~/work → confirm overwrite", as
 
   await page.goto(`/dashboard/pods/${slug}/github`);
 
-  // Connected → the inline repo list; pick the repo directly (no dropdown to open), then clone.
-  const option = page.getByRole("option", { name: /octocat\/hello-world/i });
+  // Connected → the repo field; open its sheet, pick the repo, then clone.
+  await page.getByRole("button", { name: /choose a repository/i }).click({ timeout: 20_000 });
+  const option = page.getByRole("radio", { name: /octocat\/hello-world/i });
   await expect(option).toBeVisible({ timeout: 20_000 });
   await option.click();
   await page.getByRole("button", { name: /clone to ~\/work/i }).click();
@@ -120,42 +123,34 @@ test("VISUAL github → clone into a non-empty ~/work → confirm overwrite", as
   await page.screenshot({ path: `${OUT}/github-overwrite-done.png`, fullPage: true });
 });
 
-// Launch-wizard tweaks: (1) a name is now REQUIRED (Next is gated on basics),
-// (2) typed secret values survive a reload (sessionStorage draft), (4) the Review
-// step shows the size as text + machine specs (not a bare "s").
-test("VISUAL launch wizard — name required, secret persists, review size", async ({ page }) => {
+// Name it screen (create-wizard-v1): (1) a name is REQUIRED (Create is gated on it), (2) typed secret
+// values survive a reload (sessionStorage draft), (3) the size under "More options" shows text + specs.
+test("VISUAL Name it — name required, secret persists, size specs", async ({ page }) => {
   test.setTimeout(120_000);
   await page.setViewportSize({ width: 1100, height: 950 });
   await login(page, "approved");
   await page.goto("/dashboard/pods/new?env=doc-qa");
   await page.waitForLoadState("networkidle");
+  const create = page.getByRole("button", { name: /^create my pod$/i });
 
-  // Basics: name required — the field opens with a default ("my <app>"); emptied, Next is disabled.
+  // Name required — the field opens with a default ("my <app>"); emptied, Create is disabled.
+  await page.getByLabel("ANTHROPIC_API_KEY").fill("sk-persist-check-123");
   await page.locator("#pod-name").fill("");
-  await expect(page.getByRole("button", { name: /^next$/i })).toBeDisabled();
-  await page.screenshot({ path: `${OUT}/wizard-basics-required.png`, fullPage: true });
-
+  await expect(create).toBeDisabled();
+  await page.screenshot({ path: `${OUT}/wizard-name-required.png`, fullPage: true });
   await page.locator("#pod-name").fill("verify-pod");
-  await expect(page.getByRole("button", { name: /^next$/i })).toBeEnabled();
-  await page.getByRole("button", { name: /^next$/i }).click();
+  await expect(create).toBeEnabled();
 
-  // Step 2 is now Agents; advance to the Secrets step (step 3 of 4).
-  await expect(page.getByText("2 / 4", { exact: true })).toBeVisible();
-  await page.getByRole("button", { name: /^next$/i }).click();
-
-  // Secrets: type a secret, reload → the value is still there (persisted draft).
-  await expect(page.getByText("3 / 4", { exact: true })).toBeVisible();
-  await page.locator("#secret-ANTHROPIC_API_KEY").fill("sk-persist-check-123");
+  // Reload → the secret is still there (persisted draft).
   await page.reload();
   await page.waitForLoadState("networkidle");
-  await expect(page.locator("#secret-ANTHROPIC_API_KEY")).toHaveValue("sk-persist-check-123");
+  await expect(page.getByLabel("ANTHROPIC_API_KEY")).toHaveValue("sk-persist-check-123");
   await page.screenshot({ path: `${OUT}/wizard-secret-persisted.png`, fullPage: true });
 
-  // Review: size renders as text + specs.
-  await page.getByRole("button", { name: /^next$/i }).click();
-  await expect(page.getByText(/Review & launch/i)).toBeVisible();
-  await expect(page.getByText(/vCPU/)).toBeVisible(); // e.g. "Small — 2 vCPU · 4 GB RAM · 10 GB disk"
-  await page.screenshot({ path: `${OUT}/wizard-review-size.png`, fullPage: true });
+  // More options: sizes render as text + specs.
+  await openMoreOptions(page);
+  await expect(page.getByText(/vCPU/).first()).toBeVisible();
+  await page.screenshot({ path: `${OUT}/wizard-more-options.png`, fullPage: true });
 });
 
 // The relay ⓘ — the owner's one explanation of what the relay does and its limits. It moved from
@@ -164,10 +159,11 @@ test("VISUAL launch wizard — name required, secret persists, review size", asy
 // still has to exist SOMEWHERE.
 test("VISUAL settings relay ⓘ explains the relay", async ({ page }) => {
   // no-expect-ok: VISUAL capture for human review — takes screenshots, not a functional assertion.
+  test.skip(process.env.GITHUB_EVENT_NAME === "pull_request", "VISUAL capture for human review: main + nightly only (fast-ship-loop D10)");
   test.setTimeout(120_000);
   await page.setViewportSize({ width: 1100, height: 950 });
   await login(page, "approved");
-  await page.goto(`/dashboard/settings`);
+  await page.goto(`/dashboard/settings/connections`);
   await page.getByRole("button", { name: /what is the relay/i }).click();
   await page.getByText(/not an anonymous proxy/i).waitFor({ timeout: 15_000 });
   await page.screenshot({ path: `${OUT}/relay-info.png`, fullPage: true });

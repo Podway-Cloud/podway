@@ -1,0 +1,13 @@
+# AnythingLLM per-app config for the shared app-admin engine (environments/_shared/app-admin).
+APP_PROJECT=anythingllm
+APP_SERVICE=anythingllm
+APP_IMAGE_VAR=ANYTHINGLLM_IMAGE
+# /api/ping answers {"online":true} once the server is up (after its Prisma migrations).
+APP_HEALTH_URL=http://localhost:3000/api/ping
+APP_HEALTH_RETRIES=80
+DB_TYPE=none
+# Everything is BIND-MOUNTED under ./anythingllm: storage/ (SQLite, LanceDB vectors, documents, models)
+# and server.env (the settings AnythingLLM saves from its own UI, e.g. the model provider and the
+# password). A snapshot copies the whole dir with the app stopped (live SQLite/LanceDB files can be torn).
+APP_DATA_DIRS="anythingllm"
+APP_SNAPSHOT_STOP=1

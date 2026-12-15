@@ -14,17 +14,20 @@ afterEach(() => {
 });
 
 describe("A/B/C delivery and admin diagnostics", () => {
-  it("runs a MEASURED 50/50 A/B: agent-computer vs selfhost (owner, 2026-10-06)", async () => {
+  it("runs a MEASURED A/B/C with agent-computer at 100% by default (owner, 2026-11-10)", async () => {
     vi.stubEnv("PODWAY_LANDING_EXPERIMENT_MODE", "");
     vi.resetModules();
     const config = await import("../lib/landing-experiment-config");
     const active = config.ACTIVE_LANDING_EXPERIMENT;
-    expect(active.id).toBe("landing-computer-vs-selfhost-2026-10");
+    expect(active.id).toBe("landing-computer-default-2026-11");
     expect(active.deliveryMode).toBe("measured"); // each visitor SEES their assigned arm
-    expect(active.allocation).toEqual({ "agent-computer": 50, selfhost: 50 });
-    expect(active.variants).not.toContain("outcomes");
-    expect(active.cookie.variant).toBe("pb_landing_computer_vs_selfhost_variant");
-    expect(active.crawlerVariant).toBe("agent-computer"); // SEO stays on one stable page
+    expect(active.allocation).toEqual({ "agent-computer": 100, business: 0, selfhost: 0 });
+    // A new cookie, so visitors pinned to "business" by the old 90-day cookie get the new default.
+    expect(active.cookie.variant).toBe("pb_landing_computer_default_variant");
+    expect(active.crawlerVariant).toBe("agent-computer");
+    expect(config.BUSINESS_ABC_LANDING.deliveryMode).toBe("historical");
+    expect(config.landingPreviewPath("business")).toBe("/business");
+    expect(config.COMPUTER_VS_SELFHOST_LANDING.deliveryMode).toBe("historical");
     expect(config.AGENT_COMPUTER_LANDING.deliveryMode).toBe("historical");
     expect(config.AGENT_COMPUTER_LANDING_TAXONOMY_2026_08.deliveryMode).toBe("historical");
     expect(config.AGENT_COMPUTER_LANDING_TAXONOMY_2026_08.id).toBe(
@@ -46,6 +49,7 @@ describe("A/B/C delivery and admin diagnostics", () => {
   });
 
   it("renders all semantic variants without a binary root ternary", () => {
+    expect(rootPage).toContain('variant === "business"');
     expect(rootPage).toContain('variant === "selfhost"');
     expect(rootPage).toContain('variant === "agent-home"');
     expect(rootPage).toContain('variant === "agent-computer"');

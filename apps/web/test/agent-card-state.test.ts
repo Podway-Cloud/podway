@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { agentCardState, isManagedableState, SPAWN_GRACE_MS, type LiveAgent } from "@/lib/agent-card-state";
+import { agentCardState, orgPlanRcOff, SPAWN_GRACE_MS, type LiveAgent } from "@/lib/agent-card-state";
 
 const NOW = 1_800_000_000_000;
 const base = {
@@ -221,28 +221,6 @@ describe("agentCardState", () => {
       ).toBe("claude-linked");
     });
 
-    // Regression: while a pod is yielded to T3 (CLAUDE_RC_OFF), the backend classifier reports
-    // rcState:"unknown" for the primary Claude (rc-state.ts's rcYielded precedence — checked BEFORE
-    // hasSessionUrl, so it wins even if a stale session URL is still on file), which now maps to the
-    // new "claude-rc-unknown" CardState. The T3-managed row dimming (agent-cards.tsx's `managed` check)
-    // must still treat this as "an otherwise-healthy agent T3 owns" — not as "RC couldn't be verified,
-    // here's a diagnosis" — or a T3-controlled pod's Claude row shows the wrong message entirely.
-    it("isManagedableState covers every rcState-derived Claude state, not just the pre-existing two", () => {
-      expect(isManagedableState("claude-ready")).toBe(true);
-      expect(isManagedableState("claude-linked")).toBe(true);
-      expect(isManagedableState("claude-down")).toBe(true);
-      expect(isManagedableState("claude-recovering")).toBe(true);
-      expect(isManagedableState("claude-rc-unknown")).toBe(true);
-      expect(isManagedableState("codex-on")).toBe(true);
-      expect(isManagedableState("codex-off")).toBe(true);
-      // States that must NEVER be dimmed to "managed by T3" — they need the owner's attention
-      // regardless of who's driving the session.
-      expect(isManagedableState("login-expired")).toBe(false);
-      expect(isManagedableState("needs-signin")).toBe(false);
-      expect(isManagedableState("not-running")).toBe(false);
-      expect(isManagedableState("starting")).toBe(false);
-      expect(isManagedableState("unknown")).toBe(false);
-    });
   });
 
   // fix/rc-incapable-signin: an api-key/setup-token login can never drive Claude's Remote Control
@@ -315,9 +293,6 @@ describe("agentCardState", () => {
       ).toBe("codex-off");
     });
 
-    it("isManagedableState covers needs-subscription-signin — a T3-driven setup-token pod dims to Managed by T3, not a confusing sign-in prompt", () => {
-      expect(isManagedableState("needs-subscription-signin")).toBe(true);
-    });
   });
 });
 
@@ -336,8 +311,12 @@ describe("agentCardState renders from authState (agent-auth-state 4.1)", () => {
   const card = (id: string, extra: Partial<LiveAgent>) =>
     agentCardState({ ...base, id, live: [{ id, window: 0, authed: true, rcActive: true, ...extra }] });
 
-  it("t3tt: setup-token with T3 off is wrong-mode → subscription sign-in, even though the raw authed says true", () => {
+  it("setup-token is wrong-mode → subscription sign-in, even though the raw authed says true", () => {
     expect(card("claude-code", { authState: { state: "wrong-mode" } })).toBe("needs-subscription-signin");
+  });
+  it("dedistock.com: a signed-in Codex whose window is a bare shell is NOT started (was Start ✓ over a dead Codex)", () => {
+    expect(card("codex", { rcActive: false, exited: true, authState: { state: "signed-in" } })).toBe("not-running");
+    expect(card("codex", { rcActive: false, authState: { state: "signed-in" } })).toBe("codex-off");
   });
   it("GTM: a Codex whose login exited needs a NEW login (Reconnect), never the old code", () => {
     expect(card("codex", { authed: false, authUrl: "DEAD-12345", authState: { state: "needs-login", reason: "login-exited" } })).toBe("login-expired");
@@ -364,5 +343,22 @@ describe("authState signed-in + rcState login-required (a login gate the file mi
       agentCardState({ id: "claude-code", primaryAgent: "claude-code", sessionUrl: null, authedAt: null, legacyCodexRc: false, running: true, startingNow: false, now: 0,
         live: [{ id: "claude-code", window: 0, authed: true, rcActive: false, rcState: "login-required", authState: { state: "signed-in" } }] }),
     ).toBe("login-expired");
+  });
+});
+
+// A new user (2026-10-17) signed in with a Claude Team account; Remote Control never came on because an
+// org Owner must enable it, and the cockpit only said "couldn't be verified".
+describe("orgPlanRcOff — say why RC is off on a Team/Enterprise login", () => {
+  it("names the plan only for a signed-in Team/Enterprise login whose RC is off", () => {
+    expect(orgPlanRcOff({ authed: true, rcActive: false, plan: "team" })).toBe("Team");
+    expect(orgPlanRcOff({ authed: true, rcActive: false, plan: "enterprise" })).toBe("Enterprise");
+    expect(orgPlanRcOff({ authed: true, plan: "team" })).toBe("Team"); // live feed without rcActive
+    expect(orgPlanRcOff({ authed: true, rcActive: true, plan: "team" })).toBeNull(); // RC is on → nothing to say
+    expect(orgPlanRcOff({ authed: false, rcActive: false, plan: "team" })).toBeNull(); // not signed in yet
+    expect(orgPlanRcOff({ authed: true, rcActive: false, plan: "max" })).toBeNull();
+    expect(orgPlanRcOff({ authed: true, rcActive: false, plan: null })).toBeNull(); // older image / unknown
+    expect(orgPlanRcOff(undefined)).toBeNull();
+    // Claude's own refusal names the cause even when the plan is unknown.
+    expect(orgPlanRcOff({ authed: true, rcActive: false, plan: null, rcOrgDisabled: true })).toBe("organization");
   });
 });

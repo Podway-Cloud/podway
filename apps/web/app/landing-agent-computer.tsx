@@ -20,28 +20,64 @@ import { getCurrentUser } from "@/lib/session";
 import styles from "./landing-agent.module.css";
 import GithubMark from "@/components/github-mark";
 import LandingAccountLink from "@/components/landing-account-link";
+import AccountCta from "@/components/account-cta";
+import { accountCtaState } from "@/lib/account-cta";
+import { FREE_OFFER } from "@/lib/free-offer";
 import LandingFooter from "@/components/landing-footer";
 import LandingPodNetwork from "./landing-pod-network";
-import LandingDemoFrame from "./landing-demo-frame";
+import HeroVideo from "./hero-video";
+import LandingThemeToggle from "./landing-theme-toggle";
+import { LANDING_THEME_SCRIPT } from "./landing-theme";
 import { LandingSection } from "./landing-section";
 import {
   PRICING_TIERS,
   INCLUDED_FEATURES,
-  SIGNUP_CREDIT_USD,
   SUSPENDED_USD,
 } from "@/lib/pricing-catalog";
+import { CLAUDE_PLAN_FAQ } from "@/lib/claude-plan-faq";
 
 // Owner-approved copy (via the podway GTM pod, confirmed in chat 2026-10-14). Cloud-session facts:
 // code.claude.com/docs/en/claude-code-on-the-web ("Environment expired": the VM is reclaimed when idle;
 // conversation restored, running background work not).
 // Ordered by demand (GTM search + issue research, 2026-10-15): plan/pricing, Remote Control, phone, cloud.
 // A blank line in an answer starts a new paragraph; the optional 3rd item is an anchor id.
-const FAQ: readonly (readonly [string, string, string?])[] = [
-  ["Do I need a Claude plan?", "Yes, Claude Pro or Max. Podway runs the official Claude Code CLI and adds no markup."],
-  ["What if Remote Control drops?", "Podway reconnects it for you. After a crash or an expired login, it restarts Claude. A silent drop is caught within about 3 minutes. Restarts and updates reconnect too."],
+/** An optional comparison table under an FAQ answer: header row, then rows (first cell = row label). */
+type FaqTable = {
+  head: readonly string[];
+  rows: readonly (readonly string[])[];
+  /** Where the facts about the other product come from, and when we checked (shown under the table). */
+  source?: { label: string; href: string; asOf: string };
+};
+/** The answer as plain text for the FAQPage structured data (table rows flattened, then the answer). */
+const faqText = (a: string, t?: FaqTable) =>
+  t ? `${t.rows.map(([label, ...cells]) => `${label}: ${cells.map((c, i) => `${t.head[i + 1]}: ${c}`).join("; ")}`).join(". ")}. ${a}${t.source ? ` Source: ${t.source.label} (${t.source.href}), as of ${t.source.asOf}.` : ""}` : a;
+
+const FAQ: readonly (readonly [string, string, string?, FaqTable?])[] = [
+  [CLAUDE_PLAN_FAQ.q, CLAUDE_PLAN_FAQ.a],
+  ["What if Remote Control drops?", "Podway reconnects it for you. After a crash, it restarts Claude. Before your Claude login expires, Podway warns you 7, 3, 2 and 1 day ahead, with a link to reconnect. A silent drop is caught within about 3 minutes. Restarts and updates reconnect too."],
   ["Can I use it from my phone?", "Yes. The session runs on the pod, so you open it in the Claude app on your phone. No computer needed."],
-  ["Claude Code cloud sessions or a pod?", "Both work with your laptop closed.\n\nA cloud session comes with your Claude plan. When it\u2019s idle, the machine is reclaimed: your chat stays, but servers and running work stop. Each session starts from a fresh copy of your repo.\n\nA pod costs from $4/month, and your first pod is free. It stays on: servers, databases, and workers keep running, and your files and tools are already there.\n\nUse cloud sessions for one-off repo tasks. Use a pod for work that keeps running.", "cloud-vs-pod"],
+  ["Claude Code cloud sessions or a pod?", "Both work with your laptop closed.\n\nA cloud session comes with your Claude plan. When it\u2019s idle, the machine is reclaimed: your chat stays, but servers and running work stop. Each session starts from a fresh copy of your repo.\n\nA pod costs from $" + PRICING_TIERS[0].monthlyUsd + "/month. " + FREE_OFFER + " It stays on: servers, databases, and workers keep running, and your files and tools are already there.\n\nUse cloud sessions for one-off repo tasks. Use a pod for work that keeps running.", "cloud-vs-pod"],
   ["Can I run several sessions at once?", "Each pod runs one always-on session. For more jobs at once, use more pods."],
+  [
+    "How is this different from Claude Duet?",
+    "Duet is Anthropic\u2019s assistant for apps like Gmail and Slack. Podway is a dev machine that runs your own Claude Code.",
+    "vs-duet",
+    {
+      // Duet facts: Anthropic's announcement (claude.com/blog/claude-duet, 21 Oct 2026, read 23 Nov 2026):
+      // "a new app where Claude works as a proactive agent", for "professionals and small business owners",
+      // using connectors ("Find the Gmail and Slack messages…"); iOS, Android and claude.ai; "A research preview
+      // is available by waitlist today, starting with US Pro, Max, and Ultra subscribers". The old "repo, shell,
+      // installs: Not stated" and "Host your apps: Not offered" rows were dropped: the post does not say (it
+      // lists "prototyping, and building web apps" among tasks), so we cannot source them.
+      head: ["", "Claude Duet", "Podway"],
+      rows: [
+        ["Made for", "Work across your connected apps", "Coding and running apps"],
+        ["Runs", "Anthropic\u2019s Duet app", "Your own Claude Code"],
+        ["Available", "Waitlist, US first", "Now, worldwide"],
+      ],
+      source: { label: "Anthropic\u2019s Claude Duet announcement", href: "https://claude.com/blog/claude-duet", asOf: "23 November 2026" },
+    },
+  ],
 ];
 
 export default async function AgentComputerLanding({
@@ -52,24 +88,28 @@ export default async function AgentComputerLanding({
   const user = suppliedUser === undefined ? await getCurrentUser() : suppliedUser;
   // Signed out → the public catalog (Workspaces tab) and its signed-out wizard; sign-in comes at Create
   // (landing-funnel-fixes, owner 2026-10-14).
-  const primaryHref = user ? "/dashboard" : "/start?ref=agent-computer";
-  const primaryLabel = user ? "Open dashboard" : "Start with Podway";
+  const primaryHref = "/start?ref=agent-computer";
+  const primaryLabel = "Create my free pod";
+  const cta = await accountCtaState(user);
 
   return (
-    <main className={styles.landing}>
-      <p className={styles.offerBanner}>Your first pod is free during early access. No card needed.</p>
-      <header className={`${styles.shell} ${styles.header}`}>
+    // suppressHydrationWarning: the inline script may set data-theme="dark" before React hydrates.
+    <main className={styles.landing} data-landing-root suppressHydrationWarning>
+      <script dangerouslySetInnerHTML={{ __html: LANDING_THEME_SCRIPT }} />
+      <p className={styles.offerBanner}>{FREE_OFFER}</p>
+      <header className={`${styles.shell} ${styles.header} ${user ? styles.headerSignedIn : ""}`}>
         <Link className={styles.brand} href={user ? "/dashboard" : "/"} aria-label="Podway home">
           {/* eslint-disable-next-line @next/next/no-img-element */}
           <img className={styles.brandMark} src="/podway-mark.svg" alt="" />
           <span className={styles.wordmark}><span>pod</span>way</span>
         </Link>
         <nav className={styles.nav} aria-label="Primary navigation">
-          <a href="#why">Why Podway</a>
-          <a href="#workspace">How it works</a>
-          <a href="#trust">Safety</a>
+          <a className={styles.navExtra} href="#compare">Why Podway</a>
+          <a className={styles.navExtra} href="#fleet">How it works</a>
+          <a className={styles.navExtra} href="#trust">Safety</a>
           <a href="#pricing">Pricing</a>
           <Link href="/docs">Docs</Link>
+          <LandingThemeToggle />
           {user ? <LandingAccountLink user={user} /> : <Link href="/signin">Sign in</Link>}
         </nav>
       </header>
@@ -82,14 +122,7 @@ export default async function AgentComputerLanding({
             from the Claude app on your phone.
           </p>
           <div className={styles.heroActions}>
-            <TrackedLink
-              className={styles.primaryCta}
-              href={primaryHref}
-              eventName="landing_primary_cta"
-              item="agent-computer-hero"
-            >
-              {primaryLabel}
-            </TrackedLink>
+            <AccountCta initial={cta} className={styles.primaryCta} signedOut={{ label: primaryLabel, href: primaryHref }} item="agent-computer-hero" />
             <a
               className={styles.secondaryCta}
               href="https://github.com/podway-cloud/podway"
@@ -107,10 +140,10 @@ export default async function AgentComputerLanding({
           </div>
         </div>
 
-        {/* The "Commute" film is the hero visual (owner, 2026-10-14): it shows the product — start at the
-            desk, continue from the phone — where the still dashboard picture only showed a screen. */}
-        <figure className={styles.heroVisual} aria-label="A short demo: start at your desk, continue from your phone">
-          <LandingDemoFrame className={styles.demoFrame} />
+        {/* The "how to get your free pod" video is the hero visual (owner via GTM, 2026-12-14); it replaced the
+            "Commute" film, which stays at /landing/commute-demo.html. */}
+        <figure className={styles.heroVisual} aria-label="Video: how to get your free pod">
+          <HeroVideo className={styles.heroVideo} landing="main" />
         </figure>
       </section>
 
@@ -141,7 +174,7 @@ export default async function AgentComputerLanding({
           <h3>No more permission prompts</h3>
           <dl>
             <dt>Laptop</dt><dd>Claude stops to ask before each command.</dd>
-            <dt>Pod</dt><dd>Claude runs without prompts and keeps going. Other pods can wake it with a message, and Autopilot nudges it when it stops.</dd>
+            <dt>Pod</dt><dd>Claude runs without prompts and keeps going. Other pods can wake it with a message, and Autopilot, if you turn it on, nudges it when it stops.</dd>
           </dl>
         </article>
         <article className={styles.changeCard}>
@@ -149,7 +182,7 @@ export default async function AgentComputerLanding({
           <h3>No more dropped sessions</h3>
           <dl>
             <dt>Laptop</dt><dd>The session drops when your laptop sleeps, crashes, or updates.</dd>
-            <dt>Pod</dt><dd>The session runs on the pod around the clock. Podway reconnects Remote Control and keeps you signed in.</dd>
+            <dt>Pod</dt><dd>The session runs on the pod around the clock. Podway reconnects Remote Control after a restart or a network drop, and warns you days before your login expires.</dd>
           </dl>
         </article>
         <article className={styles.changeCard}>
@@ -217,6 +250,28 @@ export default async function AgentComputerLanding({
         </div>
       </LandingSection>
 
+      {/* Structured data, built from the FAQ shown below so the two never disagree (SEO audit, 2026-10-25). */}
+      <script
+        type="application/ld+json"
+        dangerouslySetInnerHTML={{
+          __html: JSON.stringify([
+            {
+              "@context": "https://schema.org",
+              "@type": "FAQPage",
+              mainEntity: FAQ.map(([q, a, , t]) => ({ "@type": "Question", name: q, acceptedAnswer: { "@type": "Answer", text: faqText(a, t) } })),
+            },
+            {
+              "@context": "https://schema.org",
+              "@type": "SoftwareApplication",
+              name: "Podway",
+              applicationCategory: "DeveloperApplication",
+              operatingSystem: "Web",
+              url: "https://podway.io/agent-computer",
+              offers: { "@type": "Offer", price: String(PRICING_TIERS[0].monthlyUsd), priceCurrency: "USD", description: `Pods from $${PRICING_TIERS[0].monthlyUsd}/month. ${FREE_OFFER}` },
+            },
+          ]).replace(/</g, "\\u003c"),
+        }}
+      />
       <LandingSection id="faq">
         <div className={styles.sectionHeading}>
           <div>
@@ -224,13 +279,40 @@ export default async function AgentComputerLanding({
           </div>
         </div>
         <div className={styles.faqList}>
-          {FAQ.map(([q, a, id]) => (
+          {FAQ.map(([q, a, id, t]) => (
             <details key={q} id={id} className={styles.faqItem}>
               <summary>{q}</summary>
+              {t && (
+                <div className={styles.faqTableWrap}>
+                  <table className={styles.faqTable}>
+                    <thead>
+                      <tr>
+                        {t.head.map((h, i) => (i === 0 ? <td key={i} /> : <th key={i} scope="col">{h}</th>))}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {t.rows.map(([label, ...cells]) => (
+                        <tr key={label}>
+                          <th scope="row">{label}</th>
+                          {cells.map((c, i) => <td key={i}>{c}</td>)}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                  {t.source && (
+                    <p className={styles.faqSource}>
+                      Source: <a href={t.source.href} rel="noopener" target="_blank">{t.source.label}</a>, as of {t.source.asOf}.
+                    </p>
+                  )}
+                </div>
+              )}
               {a.split("\n\n").map((para) => <p key={para}>{para}</p>)}
             </details>
           ))}
         </div>
+        <p className={styles.faqRead}>
+          Read: <Link href="/blog/claude-code-vps-tmux-vs-podway">running Claude Code on a server</Link>, or <Link href="/compare/beam">Beam vs Podway</Link>
+        </p>
       </LandingSection>
 
       <LandingSection id="pricing">
@@ -274,7 +356,7 @@ export default async function AgentComputerLanding({
             ))}
           </div>
           <p className={styles.pricingCredit}>
-            <strong>${SIGNUP_CREDIT_USD} in free credit</strong> when you add a card.
+            {FREE_OFFER}
           </p>
           <div className={styles.pricingFooter}>
             <div className={styles.pricingIncludes}>
@@ -295,14 +377,7 @@ export default async function AgentComputerLanding({
 
       <LandingSection className={styles.finalCta}>
         <h2>Give your <span className={styles.noWrap}>Claude Code</span> a permanent home</h2>
-        <TrackedLink
-          className={styles.primaryCta}
-          href={primaryHref}
-          eventName="landing_primary_cta"
-          item="agent-computer-footer"
-        >
-          {primaryLabel}
-        </TrackedLink>
+        <AccountCta initial={cta} className={styles.primaryCta} signedOut={{ label: primaryLabel, href: primaryHref }} item="agent-computer-footer" />
         <p className={styles.founderNote}>
           I built podway because I wanted Claude Code to keep working when I closed my laptop, and I didn&rsquo;t want
           to babysit a server to get there. If you like podway, want to complain about something, or just want to

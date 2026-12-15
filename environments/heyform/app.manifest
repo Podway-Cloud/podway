@@ -1,0 +1,17 @@
+# HeyForm per-app config for the shared app-admin engine (environments/_shared/app-admin).
+# The app + MongoDB + Redis (queues only), as upstream's own compose (Redis in place of its KeyDB).
+APP_PROJECT=heyform
+APP_SERVICE=heyform
+APP_IMAGE_VAR=HEYFORM_IMAGE
+# The server's own readiness route (answers once MongoDB and Redis are reachable).
+APP_HEALTH_URL=http://localhost:3000/health/ready
+APP_HEALTH_RETRIES=60
+# Users, workspaces, forms and submissions all live in MongoDB: a snapshot is a mongodump of heyform.
+# Uploaded files (form images, file-upload answers) live in the `uploads` volume.
+DB_TYPE=mongo
+DB_SERVICE=mongo
+DB_NAME=heyform
+APP_DATA_VOLUMES="uploads"
+# INTEGRATION_ENCRYPTION_KEY encrypts the credentials of connected integrations: a changed key makes them
+# unreadable.
+KEYGUARD_VAR=INTEGRATION_ENCRYPTION_KEY

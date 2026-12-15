@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
-import { registerMultiRowLinkProvider } from '@/lib/term-links'
+import { MarkedLinks, registerMultiRowLinkProvider, resolveKnownUrl, tapTarget } from '@/lib/term-links'
 import { keydownToSeq } from '@/lib/term-keys'
 import { selectionRange, type CellPos } from '@/lib/term-select'
 import { TerminalClient, type ConnState } from '@/lib/terminal-client'
@@ -13,6 +13,11 @@ import type { WindowInfo } from '@podway/shared/protocol'
 import KeyBar from './key-bar'
 import PasteBox from './paste-box'
 import TermStats from './term-stats'
+import { ArrowDownToLine } from 'lucide-react'
+import TermSignInBar from './term-signin-bar'
+import TermTextSheet from './term-text-sheet'
+import { signInLink, type SignInLink } from '@/lib/sign-in-link'
+import { terminalText } from '@/lib/term-text'
 
 const THEME = {
   background: '#0b1220',
@@ -38,6 +43,10 @@ export interface PodTerminalProps {
    * WS-connect banner says "Reconnecting…" instead of "booting the machine (~15–30s
    * on first launch)" — nothing is booting, we're just dialing a live pod. */
   machineUp?: boolean
+}
+
+function openUrl(url: string) {
+  window.open(url, '_blank', 'noopener,noreferrer')
 }
 
 const AGENT_LABELS: Record<string, string> = { 'claude-code': 'Claude', codex: 'Codex' }
@@ -74,6 +83,13 @@ export default function PodTerminal({
   const [pasteOpen, setPasteOpen] = useState(false)
   const [selecting, setSelecting] = useState(false)
   const [copied, setCopied] = useState(false)
+  // Phone helpers: a sign-in button while an agent waits for sign-in; a plain-text view.
+  const [signin, setSignin] = useState<SignInLink | null>(null)
+  const signinRef = useRef<string | null>(null)
+  const dismissedSigninRef = useRef<string | null>(null)
+  const [textView, setTextView] = useState<string | null>(null)
+  // Scrolled back into the pod's tmux history (copy mode) — show "Back to live".
+  const [scrolledBack, setScrolledBack] = useState(false)
   // Cheap-tabs: the pod's tmux windows. One tab per window; shown only when >1
   // (a single-agent pod stays chromeless). docs/plans/multi-agent-plan.md.
   const [windows, setWindows] = useState<WindowInfo[]>([])
@@ -121,6 +137,8 @@ export default function PodTerminal({
       theme: THEME,
       allowProposedApi: true,
       scrollback: 5000,
+      // OSC 8 links (Claude Code marks its sign-in URL): open directly — the default asks confirm().
+      linkHandler: { activate: (_e, text) => openUrl(text), allowNonHttpProtocols: false },
     })
     termRef.current = term
     const fit = new FitAddon()
@@ -130,15 +148,34 @@ export default function PodTerminal({
     // link — we resolve the clicked text against the FULL urls the agent extracts
     // (tmux -J joins wrapped output correctly). So the first row of a wrapped
     // preview URL opens the complete URL, not a truncated one.
-    const resolveUrl = (fragment: string): string => {
-      const matches = knownUrlsRef.current.filter(
-        (u) => u.startsWith(fragment) || fragment.startsWith(u),
-      )
-      return matches.sort((a, b) => b.length - a.length)[0] ?? fragment
+    // Links the program MARKED (OSC 8) — exact urls, whatever the screen width or box — by position.
+    const marked = new MarkedLinks()
+    const known = () => [...marked.urls(), ...knownUrlsRef.current]
+    // Show the sign-in button for the newest complete sign-in link while it is ON SCREEN (not just
+    // in history — after sign-in the url stays in scrollback) — unless the user dismissed it.
+    const onScreen = (url: string) => {
+      const b = term.buffer.active
+      let visible = ''
+      for (let y = b.viewportY; y < b.viewportY + term.rows; y++) visible += b.getLine(y)?.translateToString(true) ?? ''
+      return visible.replace(/\s+/g, '').includes(url.slice(0, 60))
     }
-    registerMultiRowLinkProvider(term, (uri) =>
-      window.open(resolveUrl(uri), '_blank', 'noopener,noreferrer'),
-    )
+    const refreshSignin = () => {
+      const found = signInLink(known())
+      const l = found && onScreen(found.url) ? found : null
+      const url = l && l.url !== dismissedSigninRef.current ? l.url : null
+      if (url === signinRef.current) return
+      signinRef.current = url
+      setSignin(url ? l : null)
+    }
+    registerMultiRowLinkProvider(term, (uri) => openUrl(resolveKnownUrl(uri, known()) ?? uri))
+    // Record where each OSC 8 link is drawn, so a TAP (no hover on a phone) finds it — and so a tap
+    // on a piece of a url a box cut off still opens the whole one. `false` = xterm handles it too.
+    term.parser.registerOscHandler(8, (data) => {
+      const b = term.buffer.active
+      marked.record(data, b.cursorX, b.baseY + b.cursorY)
+      refreshSignin()
+      return false
+    })
     // Editing shortcuts xterm doesn't emit usefully: Shift/Alt+Enter newline,
     // Alt+←/→ word motion, Cmd+←/→ line start/end. Returning false stops xterm
     // (and the browser) from also acting on the key.
@@ -166,10 +203,34 @@ export default function PodTerminal({
     // the agent's prompt reads as command-history navigation. Suppress the wheel
     // there. When the app tracks the mouse (vim, htop) or we're in the normal
     // buffer with real scrollback, let xterm handle it as usual.
-    term.attachCustomWheelEventHandler(() => {
-      const inAltBuffer = term.buffer.active.type === 'alternate'
-      const appTracksMouse = term.modes.mouseTrackingMode !== 'none'
-      return !(inAltBuffer && !appTracksMouse)
+    // The real history lives in the pod's tmux, not here: this terminal joined a tmux client that
+    // was already attached, so its own buffer holds only leftover redraws ("scrolling is messed up",
+    // owner 2026-10-22). Scroll tmux's history (copy mode on the pod). A pod on an older image
+    // doesn't know `scroll` (no `scrolled` reply within 1.5s) — then keep the old local scroll.
+    let tmuxScroll: boolean | null = null // null = untested
+    let probe: ReturnType<typeof setTimeout> | null = null
+    const scrollHistory = (lines: number) => {
+      if (tmuxScroll === false || term.modes.mouseTrackingMode !== 'none') {
+        term.scrollLines(-lines)
+        return
+      }
+      client.scroll(lines)
+      if (tmuxScroll === null && lines > 0 && !probe) {
+        probe = setTimeout(() => {
+          if (tmuxScroll === null) tmuxScroll = false
+        }, 1500)
+      }
+    }
+    let wheelAccum = 0
+    term.attachCustomWheelEventHandler((e) => {
+      if (term.modes.mouseTrackingMode !== 'none') return true // the app handles the mouse
+      wheelAccum += e.deltaMode === 1 ? e.deltaY : e.deltaY / 33 // px → ~lines
+      const lines = Math.trunc(wheelAccum)
+      if (lines !== 0) {
+        scrollHistory(-lines) // wheel up (negative delta) = older
+        wheelAccum -= lines
+      }
+      return false
     })
 
     // OSC 52 → system clipboard.
@@ -190,13 +251,25 @@ export default function PodTerminal({
     })
     clientRef.current = client
 
+    // Re-check the sign-in button after output settles (the link can scroll away or be cleared).
+    let signinTimer: ReturnType<typeof setTimeout> | null = null
+    term.onWriteParsed(() => {
+      if (signinTimer) clearTimeout(signinTimer)
+      if (probe) clearTimeout(probe)
+      signinTimer = setTimeout(refreshSignin, 250)
+    })
     client.on('output', (d) => term.write(d))
     client.on('links', (urls) => {
       knownUrlsRef.current = urls
+      refreshSignin()
     })
     client.on('status', (s) => {
       if (typeof s.paneChars === 'number' && s.paneChars > 40)
         setAgentPainted(true)
+    })
+    client.on('scrolled', (active) => {
+      tmuxScroll = true
+      setScrolledBack(active)
     })
     client.on('windows', (w) => {
       setWindows(w)
@@ -285,6 +358,7 @@ export default function PodTerminal({
 
     let mode: 'idle' | 'pending' | 'scroll' | 'select' = 'idle'
     let startX = 0
+    let startY = 0
     let lastY = 0
     let scrollAccum = 0
     let anchor: CellPos | null = null
@@ -298,6 +372,7 @@ export default function PodTerminal({
       const t = e.touches[0]
       if (!t) return
       startX = t.clientX
+      startY = t.clientY
       lastY = t.clientY
       scrollAccum = 0
       mode = 'pending'
@@ -330,7 +405,7 @@ export default function PodTerminal({
         scrollAccum += y - lastY // finger down (grows) reveals older output
         const lines = Math.trunc(scrollAccum / cellH)
         if (lines !== 0) {
-          term.scrollLines(-lines) // negative = toward older
+          scrollHistory(lines) // finger down = older
           scrollAccum -= lines * cellH
         }
         lastY = y
@@ -343,8 +418,19 @@ export default function PodTerminal({
         }
       }
     }
-    const onTouchEnd = () => {
+    const onTouchEnd = (e: TouchEvent) => {
       clearPress()
+      // A quick TAP on a link opens it now. A phone has no hover, so xterm's own link layer only
+      // fired on a SECOND tap, and then with whatever it had matched (the 2026-10-22 bug).
+      // preventDefault stops the emulated mouse click from opening it twice.
+      if (mode === 'pending' && e.type === 'touchend') {
+        const cell = pointToCell(startX, startY)
+        const url = cell && (marked.at(cell.col, cell.row) ?? tapTarget(term, cell.col, cell.row, known()))
+        if (url) {
+          e.preventDefault()
+          openUrl(url)
+        }
+      }
       if (mode === 'select') {
         const text = term.getSelection()
         if (text) {
@@ -361,7 +447,7 @@ export default function PodTerminal({
     const mountEl = mountRef.current
     mountEl.addEventListener('touchstart', onTouchStart, { passive: true })
     mountEl.addEventListener('touchmove', onTouchMove, { passive: false })
-    mountEl.addEventListener('touchend', onTouchEnd, { passive: true })
+    mountEl.addEventListener('touchend', onTouchEnd, { passive: false })
     mountEl.addEventListener('touchcancel', onTouchEnd, { passive: true })
 
     return () => {
@@ -370,6 +456,7 @@ export default function PodTerminal({
       mountEl.removeEventListener('touchend', onTouchEnd)
       mountEl.removeEventListener('touchcancel', onTouchEnd)
       clearPress()
+      if (signinTimer) clearTimeout(signinTimer)
       if (fitTimer) clearTimeout(fitTimer)
       cancelAnimationFrame(fitRaf)
       ro.disconnect()
@@ -517,6 +604,30 @@ export default function PodTerminal({
         </div>
       )}
       <div className="term" ref={mountRef} />
+      {scrolledBack && (
+        <button
+          type="button"
+          className="term-live-btn"
+          onClick={() => {
+            clientRef.current?.scroll(0)
+            termRef.current?.focus()
+          }}
+        >
+          <ArrowDownToLine className="h-4 w-4" aria-hidden />
+          Back to live
+        </button>
+      )}
+      {signin && (
+        <TermSignInBar
+          link={signin}
+          onDismiss={() => {
+            dismissedSigninRef.current = signin.url
+            signinRef.current = null
+            setSignin(null)
+          }}
+          onPasteCode={paste}
+        />
+      )}
       {selecting && <div className="term-toast">Selecting — release to copy</div>}
       {copied && <div className="term-toast">Copied ✓</div>}
       <KeyBar
@@ -530,7 +641,17 @@ export default function PodTerminal({
           termRef.current?.focus()
         }}
         onPaste={paste}
+        onText={() => termRef.current && setTextView(terminalText(termRef.current))}
       />
+      {textView !== null && (
+        <TermTextSheet
+          text={textView}
+          onClose={() => {
+            setTextView(null)
+            termRef.current?.focus()
+          }}
+        />
+      )}
       {pasteOpen && <PasteBox onSubmit={submitPaste} onCancel={() => setPasteOpen(false)} />}
     </div>
   )

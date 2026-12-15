@@ -12,8 +12,6 @@ export const metadata = { title: "Experiments" };
 export default async function ExperimentsPage() {
   // Cloud-only operator surface — self-host has no marketing landing to experiment on.
   if (editionOss()) notFound();
-  // The control is a two-landing split (slider = the second landing's share).
-  if (ACTIVE_LANDING_EXPERIMENT.variants.length !== 2) notFound();
   const [traffic, results, log] = await Promise.all([
     getHomepageTraffic(),
     getTrafficResults(),

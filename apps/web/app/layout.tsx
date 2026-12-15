@@ -2,7 +2,12 @@ import type { Metadata, Viewport } from "next";
 import { Inter } from "next/font/google";
 import "./globals.css";
 import ConsentBanner from "@/components/consent-banner";
+import RememberRemoteSignin from "@/components/remember-remote-signin";
+import KeyboardHandoff from "@/components/keyboard-handoff";
+import DeploymentWatch from "@/components/deployment-watch";
+import SigninResult from "@/components/signin-result";
 import { editionOss } from "@/lib/session";
+import { socialTitle as SITE_TITLE } from "@/lib/selfhost-landing-metadata";
 import GoogleAnalytics from "@/components/google-analytics";
 import { QueryProvider } from "@/app/providers";
 import ThemeProvider from "@/components/theme-provider";
@@ -17,16 +22,16 @@ export const metadata: Metadata = {
   // default (marketing title) stands only where a page sets none (e.g. the landing,
   // which also sets its own).
   title: {
-    default: "Podway: a persistent home for your coding agents",
+    // The homepage's own title (QA F06: /start and the 404 still carried a retired tagline).
+    default: SITE_TITLE,
     template: "%s · Podway",
   },
   description:
     "Give Claude Code a persistent cloud workspace with your project, tools, services, and automation. It is available from the official Claude apps.",
   openGraph: {
-    title: "Podway: a persistent home for your coding agents",
+    title: SITE_TITLE,
     description:
       "A persistent cloud workspace for Claude Code, available from the official Claude apps on desktop and mobile.",
-    url: "https://podway.io",
     siteName: "Podway",
     type: "website",
   },
@@ -57,6 +62,10 @@ export default function RootLayout({
         <ThemeProvider>
           <QueryProvider>{children}</QueryProvider>
         </ThemeProvider>
+        <RememberRemoteSignin />
+        <KeyboardHandoff />
+        <DeploymentWatch />
+        <SigninResult />
         {/* Cookie consent + analytics are cloud-only. A single-tenant self-host install sets no
             third-party cookies and ships no analytics, so there's nothing to consent to. */}
         {!oss && (

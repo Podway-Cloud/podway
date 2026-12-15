@@ -15,3 +15,21 @@ export function supportIdentityHash(distinctId: string): string | null {
   if (!secret || !distinctId) return null;
   return createHmac("sha256", secret).update(distinctId).digest("hex");
 }
+
+/**
+ * Support chat (dashboard spec: "Support chat"): self-hosted Chatwoot on the "podway support" pod.
+ * Cloud only, and only once all three are set — URL + website token (public) and the inbox's
+ * identity-validation secret (server-only). The identifier_hash proves to Chatwoot that the widget
+ * user IS this Podway user, so one user can never open another's conversation.
+ */
+export function chatwootConfig(): { url: string; websiteToken: string; secret: string } | null {
+  const url = process.env.CHATWOOT_URL?.replace(/\/+$/, "");
+  const websiteToken = process.env.CHATWOOT_WEBSITE_TOKEN;
+  const secret = process.env.CHATWOOT_HMAC_SECRET;
+  if (process.env.PODWAY_EDITION === "oss" || !url || !websiteToken || !secret) return null;
+  return { url, websiteToken, secret };
+}
+
+export function chatwootIdentifierHash(userId: string, secret: string): string {
+  return createHmac("sha256", secret).update(userId).digest("hex");
+}

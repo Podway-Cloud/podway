@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PtySession } from "../src/session.js";
 import { driveLoginMenu } from "../src/greeter.js";
-import { extractLinks } from "../src/signals.js";
+import { extractLinks, isCompleteAuthUrl } from "../src/signals.js";
 
 /**
  * The REAL-CLI golden path (agent-cli-drift-guard). Unlike the fake-stack web e2e, this boots the
@@ -53,7 +53,7 @@ function throwawayHome(): string {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const OAUTH_RE = /https:\/\/(claude\.(com|ai)|[a-z.]*anthropic\.com)\/[^\s]*(oauth|login)/i;
-const isComplete = (u: string) => /[?&]redirect_uri=/.test(u) && /[?&]state=/.test(u);
+const isComplete = isCompleteAuthUrl;
 
 /** Boot real `claude /login` with a throwaway HOME, let the pod-agent's driveLoginMenu handle the
  * theme picker + API-key prompt + method menu, and poll extractLinks for a COMPLETE OAuth URL. */
@@ -84,7 +84,14 @@ async function runCodexGoldenPath(): Promise<{ ok: boolean; url?: string; code?:
   sessions.push(s);
   const deadline = Date.now() + 40_000;
   while (Date.now() < deadline) {
-    const pane = execFileSync("tmux", ["capture-pane", "-pJ", "-t", name]).toString();
+    // The PTY's `tmux new` may not have created the session yet: "can't find pane" at 45 ms, not a failure.
+    let pane: string;
+    try {
+      pane = execFileSync("tmux", ["capture-pane", "-pJ", "-t", name], { stdio: ["ignore", "pipe", "ignore"] }).toString();
+    } catch {
+      await sleep(100);
+      continue;
+    }
     const links = await extractLinks(name);
     const url = links.find((u) => /https?:\/\/[^\s]*(openai|chatgpt|codex|device)/i.test(u));
     const code = pane.match(/\b[A-Z0-9]{4}-[A-Z0-9]{4,6}\b/)?.[0];

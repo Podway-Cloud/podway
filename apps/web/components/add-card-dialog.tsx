@@ -37,7 +37,8 @@ function stripeFor(pubKey: string): Promise<Stripe | null> {
  * number is entered in Stripe's own iframe (PaymentElement), so it never touches our servers. On
  * success we mark the card on file and refresh.
  */
-export default function AddCardButton({ hasCard }: { hasCard: boolean }) {
+export default function AddCardButton({ hasCard, onSaved }: { hasCard: boolean; /** Runs once the card is saved, before the refresh. */ onSaved?: () => void }) {
+  const router = useRouter();
   const [open, setOpen] = useState(false);
   const [setup, setSetup] = useState<{ clientSecret: string; pubKey: string; email: string } | null>(
     null,
@@ -46,6 +47,14 @@ export default function AddCardButton({ hasCard }: { hasCard: boolean }) {
   const [loading, setLoading] = useState(false);
 
   async function begin() {
+    // E2E ONLY (NEXT_PUBLIC_PODWAY_E2E_FAKE_CARD, set by e2e/global-setup.ts; never in a prod build, so this
+    // branch is compiled out): "saves" a card without Stripe for the dev harness (app/dev-harness/create-after-card).
+    if (process.env.NEXT_PUBLIC_PODWAY_E2E_FAKE_CARD === "1") {
+      document.cookie = "pw-harness-card=1; path=/";
+      onSaved?.();
+      router.refresh();
+      return;
+    }
     setError(null);
     setSetup(null);
     setOpen(true);
@@ -83,7 +92,7 @@ export default function AddCardButton({ hasCard }: { hasCard: boolean }) {
             <p className="text-[13.5px] text-muted-foreground" role="status">Preparing secure form…</p>
           ) : (
             <Elements stripe={stripeFor(setup.pubKey)} options={{ clientSecret: setup.clientSecret }}>
-              <CardForm email={setup.email} onDone={() => setOpen(false)} />
+              <CardForm email={setup.email} onSaved={onSaved} onDone={() => setOpen(false)} />
             </Elements>
           )}
         </DialogContent>
@@ -92,7 +101,7 @@ export default function AddCardButton({ hasCard }: { hasCard: boolean }) {
   );
 }
 
-function CardForm({ email, onDone }: { email: string; onDone: () => void }) {
+function CardForm({ email, onSaved, onDone }: { email: string; onSaved?: () => void; onDone: () => void }) {
   const stripe = useStripe();
   const elements = useElements();
   const router = useRouter();
@@ -112,6 +121,7 @@ function CardForm({ email, onDone }: { email: string; onDone: () => void }) {
       return;
     }
     await markCardSaved();
+    onSaved?.();
     router.refresh();
     onDone();
   }
@@ -123,8 +133,8 @@ function CardForm({ email, onDone }: { email: string; onDone: () => void }) {
       <LinkAuthenticationElement options={{ defaultValues: { email } }} />
       <PaymentElement />
       {error && <p className="text-[13px] text-destructive">{error}</p>}
-      <Button type="submit" disabled={!stripe || submitting} className="self-end">
-        {submitting ? "Saving…" : "Save card"}
+      <Button pending={submitting} pendingLabel="Saving…" type="submit" disabled={!stripe || submitting} className="self-end">
+        Save card
       </Button>
     </form>
   );

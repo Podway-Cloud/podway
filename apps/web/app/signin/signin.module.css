@@ -6,6 +6,12 @@
   --auth-muted: #b2bcc0;
   --auth-blue: #4d82ff;
   --auth-blue-soft: #8bacff;
+  --auth-panel-inner: #0f1417;
+  --auth-note: #98a5aa;
+  --auth-legal: #8a969b;
+  --auth-link: #9db4ff;
+  --auth-input: rgba(255, 255, 255, 0.03);
+  --auth-shadow: rgba(0, 0, 0, 0.34);
   display: grid;
   min-height: 100svh;
   max-width: none;
@@ -24,13 +30,13 @@
   border: 1px solid var(--auth-line);
   border-radius: 8px;
   background: var(--auth-panel);
-  box-shadow: 0 28px 70px rgba(0, 0, 0, 0.34);
+  box-shadow: 0 28px 70px var(--auth-shadow);
 }
 
 .signinPanel {
   display: flex;
   flex-direction: column;
-  background: #0f1417;
+  background: var(--auth-panel-inner);
   min-height: inherit;
   padding: 40px 54px 50px;
 }
@@ -141,6 +147,9 @@
 .oauthGithub { border: 1px solid #30363d; background: #1f2328; color: #fff; }
 .oauthGithub:hover:not(:disabled) { background: #2c333a; transform: translateY(-1px); }
 /* Google — white surface, multicolour G, dark text (Google button guidance). */
+/* Passkey (passkey-signin): the page's own blue, first in the stack. */
+.oauthPasskey { border: 1px solid var(--auth-blue); background: var(--auth-blue); color: #fff; }
+.oauthPasskey:hover:not(:disabled) { filter: brightness(1.08); transform: translateY(-1px); }
 .oauthGoogle { border: 1px solid #dadce0; background: #fff; color: #1f1f1f; }
 .oauthGoogle:hover:not(:disabled) { background: #f7f8f8; border-color: #cfd3d9; transform: translateY(-1px); }
 
@@ -153,7 +162,7 @@
   padding: 0 14px;
   border: 1px solid var(--auth-line);
   border-radius: 6px;
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--auth-input);
   color: var(--auth-text);
   font: inherit;
   font-size: 16px;
@@ -182,10 +191,10 @@
 }
 .authOutcome strong { color: var(--auth-text); font-size: 16px; }
 .authOutcome p { margin-top: 5px; color: var(--auth-muted); font-size: 16px; line-height: 1.55; }
-.identityNote { margin-top: 20px; color: #98a5aa; font-size: 14px; line-height: 1.55; }
+.identityNote { margin-top: 20px; color: var(--auth-note); font-size: 14px; line-height: 1.55; }
 .footnote { margin-top: 22px; color: var(--auth-muted); font-size: 14px; line-height: 1.55; }
-.legal { margin-top: 14px; color: #8a969b; font-size: 12.5px; line-height: 1.5; }
-.legal a { color: #9db4ff; text-decoration: none; }
+.legal { margin-top: 14px; color: var(--auth-legal); font-size: 12.5px; line-height: 1.5; }
+.legal a { color: var(--auth-link); text-decoration: none; }
 .legal a:hover { text-decoration: underline; }
 .error { min-height: 24px; margin-top: 12px; color: #f08f87; font-size: 14px; line-height: 1.5; }
 
@@ -221,3 +230,21 @@
   .oauthButton { transition: none; }
   .oauthButton:hover:not(:disabled) { transform: none; }
 }
+
+/* Light theme (the default for new users since 2026-10-27): the page follows the app's data-theme. */
+:global(html[data-theme="light"]) .page {
+  --auth-page: #f6f7f9;
+  --auth-panel: #ffffff;
+  --auth-panel-inner: #ffffff;
+  --auth-line: #e3e6ea;
+  --auth-text: #0a0a0a;
+  --auth-muted: #4b5563;
+  --auth-blue: #2563eb;
+  --auth-blue-soft: #2563eb;
+  --auth-note: #4b5563;
+  --auth-legal: #6b7280;
+  --auth-link: #2563eb;
+  --auth-input: #ffffff;
+  --auth-shadow: rgba(15, 23, 42, 0.08);
+}
+:global(html[data-theme="light"]) .oauthGoogle { border-color: #d1d5db; }

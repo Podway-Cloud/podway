@@ -1,7 +1,8 @@
 "use client";
 
-import { useState } from "react";
-import { Braces } from "lucide-react";
+import { useState, type ReactNode } from "react";
+import { Braces, ChevronRight } from "lucide-react";
+import { groupOomByDay, oomSummary } from "@/lib/oom-group";
 import { eventSentence } from "@/lib/event-sentence";
 import {
   Dialog,
@@ -57,6 +58,39 @@ function when(iso: string): { rel: string; full: string } {
   return { rel, full: d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) };
 }
 
+/** One line per day for out-of-memory kills (owner, 2026-11-04); expands to the individual kills. */
+function OomDay({
+  day,
+  kills,
+  repairs,
+  renderRow,
+}: {
+  day: string;
+  kills: TimelineEvent[];
+  repairs: number;
+  renderRow: (e: TimelineEvent) => ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="border-t border-border/60 first:border-t-0">
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen(!open)}
+        className="flex w-full items-center justify-between gap-3 py-2.5 text-left text-sm hover:bg-white/[0.06]"
+      >
+        <span className="flex min-w-0 items-center gap-2">
+          <span className="mt-0.5 h-1.5 w-1.5 shrink-0 rounded-full bg-destructive" aria-hidden="true" />
+          <span className="truncate text-destructive">{oomSummary(day, kills.length)}</span>
+          {repairs > 0 && <span className="text-[12px] text-muted-foreground">· self-repaired {repairs}×</span>}
+        </span>
+        <ChevronRight aria-hidden="true" className={`size-4 shrink-0 text-muted-foreground transition-transform ${open ? "rotate-90" : ""}`} />
+      </button>
+      {open && <div className="pl-4">{kills.map((k) => renderRow(k))}</div>}
+    </div>
+  );
+}
+
 export default function EventTimeline({ events }: { events: TimelineEvent[] }) {
   const [open, setOpen] = useState<TimelineEvent | null>(null);
 
@@ -64,9 +98,8 @@ export default function EventTimeline({ events }: { events: TimelineEvent[] }) {
     return <p className="py-4 text-center text-sm text-muted-foreground">No events recorded.</p>;
   }
 
-  return (
-    <>
-      {events.map((e) => {
+  const items = groupOomByDay(events);
+  const row = (e: TimelineEvent) => {
         const t = when(e.at);
         const summary = summarize(e);
         return (
@@ -110,7 +143,17 @@ export default function EventTimeline({ events }: { events: TimelineEvent[] }) {
             </div>
           </div>
         );
-      })}
+  };
+
+  return (
+    <>
+      {items.map((it) =>
+        it.kind === "event" ? (
+          row(it.event)
+        ) : (
+          <OomDay key={`oom-${it.day}`} day={it.day} kills={it.kills} repairs={it.repairs} renderRow={row} />
+        ),
+      )}
 
       <Dialog open={!!open} onOpenChange={(o) => !o && setOpen(null)}>
         <DialogContent>

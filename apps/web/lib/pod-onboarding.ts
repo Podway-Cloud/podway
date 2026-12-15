@@ -11,11 +11,14 @@ export type SetupStep = "creating" | "login" | "agent" | "ready";
 /** Full launch progression including the pre-pod configure step (for the bar). */
 export const WIZARD_STEPS = ["configure", "creating", "login", "agent", "ready"] as const;
 export type WizardStep = (typeof WIZARD_STEPS)[number];
+/** An app pod (cloud `kind: app`) opens on its running app; the agent is an optional later step
+ * (app-first, owner 2026-11-10), so its bar has no Connect/Start. */
+export const APP_WIZARD_STEPS: readonly WizardStep[] = ["configure", "creating", "ready"];
 export const WIZARD_STEP_LABELS: Record<WizardStep, string> = {
-  configure: "Configure",
-  creating: "Create",
-  login: "Sign in",
-  agent: "Start agent",
+  configure: "Name it",
+  creating: "Build",
+  login: "Connect",
+  agent: "Start",
   ready: "Ready",
 };
 
@@ -39,6 +42,8 @@ export interface OnboardingFields {
   /** When the pod was created. An old pod is past first-time setup even when a reconnect cleared its
    * authedAt/sessionUrl. */
   createdAt?: string | null;
+  /** A cloud app pod: ready as soon as it runs — the agent sign-in is optional, not a setup step. */
+  appFirst?: boolean;
 }
 
 /** A pod older than this is never in first-time setup. ponytail: age as a proxy for "finished setup
@@ -57,6 +62,7 @@ export function readyWaitMsForAgent(agent: string | null | undefined): number {
  * "login"; anything earlier ⇒ "creating". */
 export function deriveSetupStep(p: OnboardingFields, now = Date.now()): SetupStep {
   if (p.sessionUrl) return "ready";
+  if (p.appFirst) return p.status === "running" || p.authedAt ? "ready" : "creating";
   if (p.authedAt) {
     return now - Date.parse(p.authedAt) < readyWaitMsForAgent(p.agent) ? "agent" : "ready";
   }

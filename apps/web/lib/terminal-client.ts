@@ -36,10 +36,12 @@ export interface TerminalClientEvents {
   state: (state: ConnState) => void;
   /** The pod's tmux windows — the web terminal's tab strip (cheap-tabs). */
   windows: (windows: WindowInfo[]) => void;
+  /** The pane is scrolled back into tmux history (true) or live (false). */
+  scrolled: (active: boolean) => void;
 }
 
 export interface TerminalClientOptions {
-  /** Gateway base URL, e.g. wss://gateway.podway.cloud */
+  /** Gateway base URL, e.g. wss://gw.podway.site */
   gatewayUrl: string;
   podId: string;
   /** Injectable socket factory (defaults to browser WebSocket). */
@@ -50,7 +52,7 @@ export interface TerminalClientOptions {
    * "lost" and wait for a manual reconnect()). Stops a tab left open on a removed
    * or suspended pod from retrying the gateway forever. Default 8. */
   maxAttempts?: number;
-  /** Cross-domain auth (domain split): when the app (podway.io) and gateway (podway.cloud) don't
+  /** Cross-domain auth (domain split): when the app (podway.io) and gateway (gw.podway.site) don't
    * share a cookie, supply a function that returns a fresh short-lived bridge token. It's fetched
    * on EVERY (re)connect and appended as `?t=`, so tokens stay short-lived and reconnects re-mint.
    * Omit for same-origin/self-host, where the session cookie authenticates the upgrade directly. */
@@ -75,6 +77,7 @@ export class TerminalClient {
     exit: new Set(),
     state: new Set(),
     windows: new Set(),
+    scrolled: new Set(),
   };
 
   constructor(private readonly opts: TerminalClientOptions) {}
@@ -202,6 +205,9 @@ export class TerminalClient {
       case "exit":
         this.emit("exit", m.code);
         break;
+      case "scrolled":
+        this.emit("scrolled", m.active);
+        break;
     }
   }
 
@@ -224,6 +230,11 @@ export class TerminalClient {
   /** Switch the active tmux window (a tab click). */
   selectWindow(index: number): void {
     this.send({ type: "select-window", index });
+  }
+
+  /** Scroll tmux history: > 0 older, < 0 newer, 0 back to live. Ignored by pods on an older image. */
+  scroll(lines: number): void {
+    this.send({ type: "scroll", lines });
   }
 
   close(): void {

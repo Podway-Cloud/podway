@@ -1,0 +1,21 @@
+// Podway: your network is for your own access to your own devices and pods (Terms, section 4).
+// Devices reach each other (100.64.0.0/10 and fd7a:115c:a1e0::/48) and private home/office LANs
+// behind a subnet router you approve. No rule reaches the internet: there is no "*" destination and
+// no autogroup:internet, so an exit node carries nothing even if someone approves it, and there are
+// no autoApprovers (every route waits for the admin). caps.sh also withdraws any approved
+// 0.0.0.0/0 or ::/0 route. Read-only in the container; Headplane shows it but cannot edit it.
+{
+  "acls": [
+    {
+      "action": "accept",
+      "src": ["*"],
+      "dst": [
+        "100.64.0.0/10:*",
+        "fd7a:115c:a1e0::/48:*",
+        "10.0.0.0/8:*",
+        "172.16.0.0/12:*",
+        "192.168.0.0/16:*"
+      ]
+    }
+  ]
+}

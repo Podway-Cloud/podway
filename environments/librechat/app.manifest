@@ -1,0 +1,16 @@
+# LibreChat per-app config for the shared app-admin engine (environments/_shared/app-admin).
+APP_PROJECT=librechat
+APP_SERVICE=api
+APP_IMAGE_VAR=LIBRECHAT_IMAGE
+APP_HEALTH_URL=http://localhost:3000/health
+APP_HEALTH_RETRIES=80
+# Chats, users and settings live in MongoDB: a snapshot is a mongodump of the LibreChat database plus the
+# upload/image volumes. Meilisearch is only a search index LibreChat rebuilds from MongoDB, so not saved.
+DB_TYPE=mongo
+DB_SERVICE=mongodb
+DB_NAME=LibreChat
+APP_DATA_VOLUMES="uploads images"
+# CREDS_KEY encrypts the API keys users save in LibreChat: a changed key makes them unreadable.
+KEYGUARD_VAR=CREDS_KEY
+# LibreChat flags every GitHub release prerelease, stable ones too: check-upgrade takes plain vX.Y.Z tags.
+APP_PLAIN_TAG_IS_STABLE=1

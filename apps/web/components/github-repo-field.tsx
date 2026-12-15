@@ -19,7 +19,7 @@ import type { Repo } from "@/lib/github-connect";
  * "Work on your repo" field for the launch form of a BYO env. Drives the account
  * device-flow connect, then lets the user pick a repo. Reports the chosen repo
  * (or null) via onSelect. The token never touches this component — only the
- * login + repo names come back from the server. The repo is REQUIRED: a BYO pod
+ * login + repo names come back from the server. The repo is optional: a BYO pod
  * without one boots to an empty ~/work.
  */
 export function GithubRepoField({ onSelect }: { onSelect: (repo: string | null) => void }) {
@@ -31,9 +31,13 @@ export function GithubRepoField({ onSelect }: { onSelect: (repo: string | null) 
   const [device, setDevice] = useState<{ userCode: string; url: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // A failed request (network, 5xx, a blocked fetch) is NOT "GitHub isn't configured" — only the
+  // server's explicit configured:false says that. A failure offers a retry instead.
+  const [loadFailed, setLoadFailed] = useState(false);
   const pollTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  useEffect(() => {
+  function loadStatus() {
+    setLoadFailed(false);
     githubAccountStatus()
       .then((s) => {
         setConfigured(s.configured);
@@ -41,7 +45,11 @@ export function GithubRepoField({ onSelect }: { onSelect: (repo: string | null) 
         setLogin(s.login);
         if (s.connected) void loadRepos();
       })
-      .catch(() => setConfigured(false));
+      .catch(() => setLoadFailed(true));
+  }
+
+  useEffect(() => {
+    loadStatus();
     // If we just came back from the GitHub authorize round-trip, surface a denial/error (the
     // connected case is already reflected by the status read above).
     const outcome = new URLSearchParams(window.location.search).get("github");
@@ -55,7 +63,11 @@ export function GithubRepoField({ onSelect }: { onSelect: (repo: string | null) 
 
   async function loadRepos() {
     setRepos(null);
-    setRepos(await githubAccountRepos().catch(() => []));
+    try {
+      setRepos(await githubAccountRepos());
+    } catch {
+      setLoadFailed(true);
+    }
   }
 
   function pick(repo: string) {
@@ -121,15 +133,29 @@ export function GithubRepoField({ onSelect }: { onSelect: (repo: string | null) 
     setBusy(false);
   }
 
+  if (loadFailed)
+    return (
+      <div className="flex flex-col gap-2">
+        <Label id="github-repository-label" htmlFor="github-repository-picker">
+          Repository <span className="font-normal text-muted-foreground">(optional)</span>
+        </Label>
+        <p className="text-[13px] text-muted-foreground" role="status">
+          Couldn&apos;t load your repositories. Try again, or continue without one.
+        </p>
+        <div>
+          <Button variant="outline" size="sm" onClick={loadStatus}>
+            Try again
+          </Button>
+        </div>
+      </div>
+    );
   if (configured === null) return null; // still loading status
-  // No GitHub OAuth app configured. This env NEEDS a repo, so say so plainly —
-  // silently hiding the field left "Create pod" disabled with nothing to act on.
+  // No GitHub OAuth app configured: say so plainly (the repo is optional, so Create still works).
   if (!configured)
     return (
       <div className="flex flex-col gap-2">
         <Label id="github-repository-label" htmlFor="github-repository-picker">
-          Repository <span aria-hidden className="text-destructive">*</span>
-          <span className="sr-only"> required</span>
+          Repository <span className="font-normal text-muted-foreground">(optional)</span>
         </Label>
         <p className="text-[13px] text-muted-foreground">
           GitHub isn&apos;t configured on this deployment.
@@ -139,15 +165,27 @@ export function GithubRepoField({ onSelect }: { onSelect: (repo: string | null) 
 
   return (
     <div className="flex flex-col gap-3">
-      <Label id="github-repository-label" htmlFor="github-repository-picker">
-        Repository <span aria-hidden className="text-destructive">*</span>
-        <span className="sr-only"> required</span>
-      </Label>
+      {/* Label and the connected account share ONE row (owner, 2026-10-29): a separate account row
+          pushed "Create my pod" below the fold on a phone. Disconnect/reconnect is account-wide, so it
+          lives only in Settings — not linked from here. */}
+      <div className="flex items-center justify-between gap-2">
+        <Label id="github-repository-label" htmlFor="github-repository-picker">
+          Repository <span className="font-normal text-muted-foreground">(optional)</span>
+        </Label>
+        {login && (
+          <span
+            aria-label={`GitHub connected as @${login}`}
+            className="inline-flex min-w-0 items-center gap-1.5 truncate text-[13px] font-medium text-foreground"
+          >
+            <Check className="h-3.5 w-3.5 shrink-0 text-success" aria-hidden /> @{login}
+          </span>
+        )}
+      </div>
 
       {!login ? (
         <>
           <p className="text-[13px] text-muted-foreground">
-            Connect GitHub to choose a repository.
+            Connect GitHub to choose a repository — or skip it and add one later from the pod&apos;s Settings.
           </p>
           {device ? (
             <>
@@ -161,34 +199,19 @@ export function GithubRepoField({ onSelect }: { onSelect: (repo: string | null) 
           ) : (
             <div>
               <Button
+                pending={busy} pendingLabel="Connecting…"
                 variant="outline"
                 size="sm"
                 onClick={webFlow ? connectWeb : connect}
                 disabled={busy}
               >
-                {busy ? "Connecting…" : "Connect GitHub"}
+                Connect GitHub
               </Button>
             </div>
           )}
         </>
       ) : (
         <>
-          <div className="flex items-center justify-between gap-2">
-            <span
-              aria-label={`GitHub connected as @${login}`}
-              className="inline-flex items-center gap-1.5 text-[13px] font-medium text-foreground"
-            >
-              <Check className="h-3.5 w-3.5 text-success" aria-hidden /> @{login}
-            </span>
-            {/* Disconnect/reconnect is account-wide (it touches every pod), so it lives ONLY in
-                Settings — never here, where it would read as a per-launch action. */}
-            <a
-              href="/dashboard/settings"
-              className="text-[12px] font-medium text-muted-foreground hover:text-foreground hover:underline"
-            >
-              Manage in Settings
-            </a>
-          </div>
           {repos === null ? (
             <p className="text-[13px] text-muted-foreground" role="status">
               Loading repositories…
@@ -201,6 +224,7 @@ export function GithubRepoField({ onSelect }: { onSelect: (repo: string | null) 
               placeholder="Search repositories…"
               triggerId="github-repository-picker"
               labelledBy="github-repository-label"
+              clearable
             />
           )}
           {repos !== null && repos.length === 0 && (

@@ -1,0 +1,16 @@
+# Semaphore UI per-app config for the shared app-admin engine (environments/_shared/app-admin).
+APP_PROJECT=semaphore
+APP_SERVICE=semaphore
+APP_IMAGE_VAR=SEMAPHORE_IMAGE
+# /api/ping answers "pong" from the Go server once it is up and connected to its database.
+APP_HEALTH_URL=http://localhost:3000/api/ping
+# Postgres is a SIDECAR so snapshots are a real pg_dump (consistent while the app runs), not a tar of a
+# live BoltDB/SQLite file.
+DB_TYPE=postgres
+DB_SERVICE=postgres
+DB_USER=semaphore
+DB_NAME=semaphore
+# config = the generated /etc/semaphore/config.json; data = cloned repos + task working dirs.
+APP_DATA_VOLUMES="config data"
+# The key that encrypts stored SSH keys, passwords and tokens: a changed key bricks them silently.
+KEYGUARD_VAR=ACCESS_KEY_ENCRYPTION

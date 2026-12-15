@@ -1,10 +1,10 @@
 "use client";
 
 import { memo, useEffect, useRef, useState } from "react";
-import { ArrowUpRight, Eye, Globe, Lock, RotateCw } from "lucide-react";
+import { ArrowUpRight, Eye, Globe, Loader2, Lock, RotateCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { CopyCodeButton } from "@/components/copy-code-button";
-import { getPodAppListening } from "@/lib/actions";
+import { getPodAppListening, recordAppOpened } from "@/lib/actions";
 
 /**
  * The pod's live preview, as a browser-window card rather than a lone button in an
@@ -38,6 +38,9 @@ function PreviewCard({
   frameUrl = null,
   isPublic,
   running,
+  hideOpen = false,
+  app = false,
+  firstStart = false,
 }: {
   slug: string;
   url: string;
@@ -49,6 +52,12 @@ function PreviewCard({
   frameUrl?: string | null;
   isPublic: boolean;
   running: boolean;
+  /** The page already has ONE big "Open <app>" button (app-first landing): drop the row's duplicate. */
+  hideOpen?: boolean;
+  /** An app pod: nothing listening yet means its app is still starting, not "start a dev server". */
+  app?: boolean;
+  /** An app pod in its first minutes: say its first open can be slow (a login page after 15-30 s). */
+  firstStart?: boolean;
 }) {
   /** null = unknown. The frame is cross-origin, so we can NEVER read its contents to
    * tell "blank" from "a real page" — but the pod knows whether anything is listening
@@ -56,7 +65,7 @@ function PreviewCard({
    * had to hedge with a permanent "Blank? maybe…" caption under a perfectly good page. */
   const [appUp, setAppUp] = useState<boolean | null>(null);
   // Refreshes WITHOUT a flash (owner, 2026-10-11). An app can answer on :3000 a beat before its UI finishes
-  // its FIRST render (n8n runs DB migrations + serves a briefly blank shell), so a frame loaded then stays
+  // its FIRST render (e.g. an app that runs DB migrations + serves a briefly blank shell), so a frame loaded then stays
   // stale — hence the auto refreshes at 5 s and 13 s after it comes up (+ a manual Reload). They used to
   // re-key the VISIBLE iframe, so every cockpit open flashed twice. Now a refresh loads into a second,
   // hidden frame; once it has loaded and had SETTLE_MS to paint, it fades in over the old one, which is
@@ -139,11 +148,13 @@ function PreviewCard({
             >
               <RotateCw />
             </Button>
-            <Button asChild size="sm">
-              <a href={url} target="_blank" rel="noopener">
-                <Globe /> Open <ArrowUpRight />
-              </a>
-            </Button>
+            {!hideOpen && (
+              <Button asChild size="sm">
+                <a href={url} target="_blank" rel="noopener" onClick={() => void recordAppOpened(slug).catch(() => undefined)}>
+                  <Globe /> Open <ArrowUpRight />
+                </a>
+              </Button>
+            )}
           </div>
         )}
         <CopyCodeButton
@@ -165,23 +176,34 @@ function PreviewCard({
         </p>
       )}
 
-      {/* All non-iframe states reserve the SAME height as the live frame (h-[220px]/sm:h-[280px]) so
+      {/* From sm up, every non-iframe state reserves the SAME height as the live frame (sm:h-[280px]) so
           the preview block never grows when the app finishes loading — that growth used to shove the
           walkthrough coach-mark from the middle of the preview to the bottom, and made the cockpit
-          feel laggy (owner report, 2026-09-01). */}
+          feel laggy (owner report, 2026-09-01). On a PHONE an empty state is a short strip (h-28): a
+          220px empty box pushed the tabs off a 664px screen (podway ops, iPhone 13, 2026-11-23). */}
+      {firstStart && showPreview && (
+        <p className="px-3.5 pt-2 text-[12px] text-muted-foreground">First start can take up to a minute.</p>
+      )}
       {!running ? (
-        <p className="flex h-[220px] items-center justify-center px-3.5 text-center text-[13px] text-muted-foreground sm:h-[280px]">
+        <p className="flex h-28 items-center justify-center px-3.5 text-center text-[13px] text-muted-foreground sm:h-[280px]">
           The preview is live while the pod is running.
         </p>
       ) : appUp === null ? (
         // Still checking whether anything is listening. Show a light placeholder — NOT the heavy iframe
         // — so we never flash a full-site render we're about to hide (owner report, 2026-08-26).
-        <p className="flex h-[220px] items-center justify-center px-3.5 text-center text-[13px] text-muted-foreground sm:h-[280px]">
+        <p className="flex h-28 items-center justify-center px-3.5 text-center text-[13px] text-muted-foreground sm:h-[280px]">
           Checking the preview…
+        </p>
+      ) : appUp === false && app ? (
+        // An app pod's app is built and started by the pod itself — while nothing answers yet it is
+        // starting, and "start a dev server" would be the wrong advice.
+        <p role="status" className="flex h-28 items-center justify-center gap-2 px-3.5 text-center text-[13px] text-muted-foreground sm:h-[280px]">
+          <Loader2 className="size-4 shrink-0 animate-spin" aria-hidden />
+          Your app is starting…
         </p>
       ) : appUp === false ? (
         // We KNOW nothing is listening on the app port — don't frame a broken/error page; say so.
-        <p className="flex h-[220px] items-center justify-center px-3.5 text-center text-[13px] text-warning sm:h-[280px]">
+        <p className="flex h-28 items-center justify-center px-3.5 text-center text-[13px] text-warning sm:h-[280px]">
           Nothing is serving the preview yet — start your app in the pod (e.g. a dev server on port
           3000) and it appears here.
         </p>
@@ -214,6 +236,7 @@ function PreviewCard({
             target="_blank"
             rel="noopener"
             aria-label="Open the preview in a new tab"
+            onClick={() => void recordAppOpened(slug).catch(() => undefined)}
             className="absolute inset-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           />
         </div>

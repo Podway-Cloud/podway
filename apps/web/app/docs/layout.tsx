@@ -5,6 +5,7 @@ import { RootProvider } from "fumadocs-ui/provider/next";
 import { docsSource } from "@/lib/docs-source";
 import "fumadocs-ui/style.css";
 import "./podway-docs.css";
+import DocsDarkClass from "./docs-dark-class";
 
 function DocsWordmark() {
   return (
@@ -21,9 +22,12 @@ function DocsWordmark() {
 export default function Layout({ children }: { children: ReactNode }) {
   return (
     <RootProvider
-      theme={{ forcedTheme: "dark", enableSystem: false }}
+      // The root layout's ThemeProvider owns the theme (next-themes ignores a nested provider);
+      // the docs follow it — see podway-docs.css.
+      theme={{ enabled: false }}
       search={{ options: { defaultTag: undefined } }}
     >
+      <DocsDarkClass />
       <DocsLayout
         tree={docsSource.pageTree}
         nav={{ title: <DocsWordmark />, url: "/docs" }}

@@ -6,6 +6,12 @@ describe("protocol type guards", () => {
     expect(isClientMessage({ type: "input", data: "ls\n" })).toBe(true);
     expect(isClientMessage({ type: "resize", cols: 80, rows: 24 })).toBe(true);
     expect(isClientMessage({ type: "ping" })).toBe(true);
+    expect(isClientMessage({ type: "scroll", lines: 5 })).toBe(true);
+    expect(isClientMessage({ type: "scroll", lines: 0 })).toBe(true);
+    expect(isClientMessage({ type: "scroll", lines: 1.5 })).toBe(false);
+    expect(isClientMessage({ type: "scroll", lines: 100000 })).toBe(false);
+    expect(isAgentMessage({ type: "scrolled", active: true })).toBe(true);
+    expect(isAgentMessage({ type: "scrolled" })).toBe(false);
   });
 
   it("rejects invalid client messages", () => {

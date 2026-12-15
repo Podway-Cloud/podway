@@ -45,7 +45,7 @@ describe("revised landing bundles", () => {
   it("leads Agent Computer with the lasting-computer benefit and dashboard proof", () => {
     // Copy update (owner via the GTM pod, 2026-10-14): never-sleeps hero, free-pod banner, cloud vs pod, FAQ.
     expect(computer).toContain('Give <span className={styles.noWrap}>Claude Code</span> a computer that never sleeps.');
-    expect(computer).toContain("Your first pod is free during early access. No card needed.");
+    expect(computer).toContain("{FREE_OFFER}</p>");
     expect(computer).toContain("Claude Code cloud sessions or a pod?");
     expect(computer).toContain("A silent drop is caught within about 3 minutes.");
     expect(computer).not.toContain("QuoteWall");
@@ -53,15 +53,16 @@ describe("revised landing bundles", () => {
     expect(computer).not.toContain("dashboardImage");
     expect(computer).not.toContain("Start at your desk. Continue from your phone.");
     expect(computer).not.toContain("Open running apps and know when Claude is working or needs you.");
-    // The "Commute" demo film replaced the "Continue anywhere" laptop → phone picture (owner, 2026-09-29).
-    expect(computer).toContain("<LandingDemoFrame");
+    // The free-pod video replaced the "Commute" film as the hero visual (owner via GTM, 2026-12-14).
+    expect(computer).toContain('<HeroVideo className={styles.heroVideo} landing="main" />');
+    expect(computer).not.toContain("<LandingDemoFrame");
     expect(computer).not.toContain('/landing/session-continuity-v10.png');
     expect(computer).not.toContain("Continue anywhere.");
     expect(computer).not.toContain("Start here.");
     expect(computer).not.toContain("Conceptual walkthrough · example session shown for illustration.");
     expect(computer).not.toContain('/landing/pod-computer-v1.jpg');
     expect(computer).toContain("Self-host Podway");
-    expect(computer).toContain("Start with Podway");
+    expect(computer).toContain("Create my free pod"); // GTM SEO pass, 2026-10-25 (was "Start with Podway")
     expect(computer).toContain("You bring your Claude Pro or Max plan.");
     expect(computer).not.toContain("No Anthropic API key or usage markup.");
     expect(computer).not.toContain("Codex support is in pilot.");
@@ -120,7 +121,7 @@ describe("revised landing bundles", () => {
     expect(computer).not.toContain('id="demo"'); // the film is the hero visual now (2026-10-14)
     expect(computer).toContain('<figure className={styles.heroVisual}');
     expect(agentStyles).not.toContain(".continuityVisual");
-    expect(agentStyles).toContain(".demoFrame {");
+    expect(agentStyles).toContain(".heroVideo {");
   });
 
   it("shows separate pods exchanging owner-scoped durable messages", () => {

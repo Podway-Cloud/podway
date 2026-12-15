@@ -37,9 +37,24 @@ lifecycle: always-on
 
 preview: private
 
+# The /admin token: Podway makes it at pod creation and keeps it in the Secrets tab. Public sign-up is
+# OFF (compose.yaml), so the owner uses it once to invite their own email. The setup stores only an
+# Argon2 hash in .env (node's crypto.argon2Sync; plain token if that fails — Vaultwarden then warns).
+# With no secret (a scratch smoke pod) it generates one and keeps it as ADMIN_TOKEN_LOCAL in .env.
+secrets:
+  - key: ADMIN_TOKEN
+    description: "Vaultwarden admin token. Open <your address>/admin, paste it, invite your own email, then create your account with that email."
+    generate: true
+    signIn: {}
+
 setup:
   - >-
-    if [ ! -f .env ]; then printf 'VAULTWARDEN_IMAGE=%s\n' "vaultwarden/server:1.37.4" > .env; chmod 600 .env; fi
+    if [ ! -f .env ]; then
+    T="$ADMIN_TOKEN"; L=""; [ -z "$T" ] && T="$(openssl rand -hex 24)" && L="$T";
+    H="$(T="$T" node -e 'const c=require("crypto"),s=c.randomBytes(16),b=x=>x.toString("base64").replace(/=+$/,"");const h=c.argon2Sync("argon2id",{message:process.env.T,nonce:s,parallelism:4,tagLength:32,memory:65536,passes:3});console.log("$argon2id$v=19$m=65536,t=3,p=4$"+b(s)+"$"+b(h))')" || H="$T";
+    printf "VAULTWARDEN_IMAGE=%s\nADMIN_TOKEN_HASH='%s'\n" "vaultwarden/server:1.37.5" "$H" > .env;
+    [ -n "$L" ] && printf 'ADMIN_TOKEN_LOCAL=%s\n' "$L" >> .env;
+    chmod 600 .env; fi
   - chmod +x bin/app-admin.sh
   - APP_ADMIN_DIR="$PWD" bin/app-admin.sh deploy
 
@@ -54,13 +69,23 @@ kickoff: |
   - Secrets (if any) live in ~/work/.env — NEVER commit or echo them.
   - The maintenance engine is ~/work/bin/app-admin.sh. Always run it with `APP_ADMIN_DIR=~/work`.
 
+  Public sign-up is OFF (SIGNUPS_ALLOWED=false in compose.yaml) and there is no email (SMTP), so the
+  owner creates their account by INVITING their own email first. Never turn sign-ups back on.
+  Owner's first login (tell them these steps in plain words):
+  1. In the pod's Secrets tab, reveal and copy ADMIN_TOKEN.
+  2. Open <vault address>/admin, paste the token, go to Users, and invite your own email.
+  3. Open <vault address>, choose "Create account", use that same email and pick a master password.
+  If they prefer, they can tell you their email and you invite it via /admin for them (the plain
+  token is the ADMIN_TOKEN env var, or ADMIN_TOKEN_LOCAL in ~/work/.env on a pod without the secret;
+  .env holds only its Argon2 hash). Same steps for anyone else they want to add.
+
   First turn:
   1. Confirm health: `APP_ADMIN_DIR=~/work bin/app-admin.sh status` and open the preview. If it is up,
-     tell the owner their Vaultwarden is live and give them the preview link.
+     tell the owner their Vaultwarden is live, give them the preview link and the first-login steps.
   2. Offer, don't assume: back up now? Keep it to 1-2 sharp questions.
 
   Ongoing duties:
-  - LOG every change you make to the app (config, plugins, fixes, restarts): `APP_ADMIN_DIR=~/work bin/app-admin.sh log "<what>" "<who asked / why>" "<how to undo>"`. The engine logs its own snapshots, upgrades and restores; ~/work/admin-log.md is the owner's record. A weekly report + upkeep job runs on Mondays (podway schedule "Weekly app report").
+  - LOG every change you make to the app (config, plugins, fixes, restarts): `APP_ADMIN_DIR=~/work bin/app-admin.sh log "<what>" "<who asked / why>" "<how to undo>"`. The engine logs its own snapshots, upgrades and restores; ~/work/admin-log.md is the owner's record. On Mondays a script job cleans up (podway schedule "App upkeep": old images, old snapshots, Postgres vacuum) and a report job asks you to report to the owner (podway schedule "Weekly app report").
   - BEFORE ANY UPGRADE run `APP_ADMIN_DIR=~/work bin/app-admin.sh check-upgrade` and follow its ADVICE (SAFE / WAIT / REVIEW / RISKY = ask the owner). Tell the owner in plain words why you upgrade now or wait.
   - BACKUPS before any risky change: `APP_ADMIN_DIR=~/work bin/app-admin.sh snapshot`.
   - UPGRADES: NEVER just `docker compose pull`. Use

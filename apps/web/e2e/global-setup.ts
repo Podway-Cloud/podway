@@ -3,11 +3,12 @@ import { writeFileSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { PostgreSqlContainer } from "@testcontainers/postgresql";
-import { ADMIN_EMAILS, PREAPPROVE_EMAILS, USERS } from "./users";
+import { ADMIN_EMAILS, USERS } from "./users";
 
 const STATE = path.join(process.cwd(), ".e2e-state.json");
 // Ports per shard AND per CI runner, so shards and parallel runs never collide — see e2e/ports.ts.
-import { WEB_PORT as PORT, AGENT_PORT, GATEWAY_PORT } from "./ports";
+import { WEB_PORT as PORT, AGENT_PORT, GATEWAY_PORT, CLOUDFLARE_FAKE_PORT, UNAUTHED_AGENT_PORT, PROD_WEB_PORT } from "./ports";
+import { startFakeCloudflare } from "./fake-cloudflare";
 const SECRET = "e2e-test-secret-not-a-real-secret";
 
 /**
@@ -66,7 +67,9 @@ export default async function globalSetup(): Promise<void> {
   for (const k of Object.keys(process.env)) if (k.startsWith("STRIPE_")) delete process.env[k];
   // A resize must APPEAR to take time, or the transient progress it drives ("stopping · Ns",
   // read-only settings) collapses before it can be observed — the fake box resizes instantly.
-  process.env.PODWAY_FAKE_RESIZE_MS = process.env.PODWAY_FAKE_RESIZE_MS ?? "5000";
+  // 20 s: every resize spec asserts the screen WHILE it runs; pod-progress opens a 2nd (phone) page ~4 s in,
+  // and on CI a page load takes 2-6 s, so a 5 s resize was often over first (CI 2026-11-05; 3 s fails locally).
+  process.env.PODWAY_FAKE_RESIZE_MS = process.env.PODWAY_FAKE_RESIZE_MS ?? "20000";
   // The in-process pod-agent starts a relay SOCKS proxy on 1080 by default. On the self-hosted CI
   // box (and when developing on a real pod) something already owns 1080 — a LIVE pod's agent, or a
   // concurrent run — so the bind fails and spams `relay_proxy_start_failed`, a source of e2e
@@ -114,60 +117,105 @@ export default async function globalSetup(): Promise<void> {
   });
   (globalThis as Record<string, unknown>).__e2eTerminalStack = stack;
 
-  const server = spawn("pnpm", ["dev", "--port", String(PORT)], {
+  // Turbopack (fast-ship-loop D10): `next dev` compiles each route on first request, and with webpack that
+  // compile was a large share of the suite (3 specs: 390 s webpack vs 236 s Turbopack, 2026-11-03).
+  // cloudflare-stay-connected: the web server talks to this fake instead of api.cloudflare.com.
+  await startFakeCloudflare(CLOUDFLARE_FAKE_PORT);
+  const serverEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    PODWAY_DB: "pg",
+    DATABASE_URL: url,
+    PODWAY_TEST_LOGIN: "1",
+    // Turns the radar ingest ON for the app-pages spec (40+ chars; the route refuses shorter).
+    PODWAY_FAKE_PROVIDER: "1",
+    // A deploymentId, as in production, so DeploymentWatch runs (it is off without one); a spec mocks
+    // /api/version to play "a new deploy landed" (cockpit-keep-position.spec.ts).
+    NEXT_DEPLOYMENT_ID: "e2e",
+    // Sign-in codes go over HTTP to the pod-agent (not the terminal socket). Only a NO-SESSION pod signs
+    // in, and the stack serves those from the UNAUTHED agent (stack.ts).
+    PODWAY_FAKE_AGENT_INPUT: `http://127.0.0.1:${UNAUTHED_AGENT_PORT}`,
+    // Render the preview card, so the cockpit e2e sees the REAL layout (it is a
+    // big part of the page's height, and scroll behaviour depends on it).
+    PODWAY_PREVIEW_BASE: "preview.e2e.test",
+    // Quick (bundle) updates on: they only reach pods behind a "current" bundle row, which no spec has
+    // but bulk-update.spec.ts (it seeds its own and removes it). Nothing is fetched — the fake applies it.
+    PODWAY_BUNDLE_BASE_URL: "http://127.0.0.1:9/e2e-bundles",
+    // Shared fake-provider state: the Next server and this stack are separate
+    // processes and BOTH sweep for pending pods (see FakeProvider.stateFile).
+    PODWAY_FAKE_STATE_FILE: fakeStateFile,
+    PODWAY_FAKE_CODEX_RC: process.env.PODWAY_FAKE_CODEX_RC,
+    PODWAY_FAKE_RESIZE_MS: process.env.PODWAY_FAKE_RESIZE_MS!,
+    PODWAY_ACCOUNT_RAM_GB: process.env.PODWAY_ACCOUNT_RAM_GB!,
+    // …except the ram-budget spec's own account, which keeps the real no-card budget (16 GB).
+    PODWAY_E2E_TIGHT_RAM: `${USERS.ramcap.email}=16`,
+    // Hand fake pods an RC link so the wizard reaches READY at once instead of
+    // waiting out the 90s remote-control grace (see FakeProvider.sessionUrl).
+    PODWAY_FAKE_SESSION_URL: "https://claude.ai/code/session_e2efake",
+    // The fake "Add card" for app/dev-harness/create-after-card (billing is off in e2e: no Stripe).
+    NEXT_PUBLIC_PODWAY_E2E_FAKE_CARD: "1",
+    BETTER_AUTH_SECRET: SECRET,
+    BETTER_AUTH_URL: `http://localhost:${PORT}`,
+    // Enable the pod-secrets vault in the hermetic stack (32 zero bytes, base64) so
+    // secret set/paste flows are testable — real deploys use a random key from Fly.
+    PODWAY_CRED_KEY: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    // A dummy GitHub OAuth client id so the add-GitHub wizard PAGE renders (its
+    // device flow won't actually authorize — that's fine for layout checks).
+    PODWAY_GITHUB_OAUTH_CLIENT_ID: "e2e-github-client",
+    // Keep the connected-account launch flow hermetic: listRepos returns these only while
+    // PODWAY_TEST_LOGIN is also set, so no browser test reaches the real GitHub API.
+    // The /business hero's agreement writer returns a canned agreement (lib/landing-agreement.ts):
+    // no browser test reaches OpenRouter.
+    PODWAY_FAKE_AGREEMENT: "1",
+    // The Google tag renders in dev only for a context with the pw_e2e_ga cookie, its script at this
+    // unreachable address; consent.spec.ts routes it to the real gtag.js (components/google-analytics.tsx).
+    PODWAY_E2E_GTAG_SRC: "http://127.0.0.1:9/gtag.js",
+    // Cloudflare DNS goes to e2e/fake-cloudflare.ts (honored only with PODWAY_TEST_LOGIN). A dummy OAuth
+    // client makes the wizard offer Connect; no test runs the real consent flow.
+    PODWAY_FAKE_CLOUDFLARE_API: `http://127.0.0.1:${CLOUDFLARE_FAKE_PORT}`,
+    CLOUDFLARE_OAUTH_CLIENT_ID: process.env.CLOUDFLARE_OAUTH_CLIENT_ID ?? "e2e-cf-client",
+    CLOUDFLARE_OAUTH_CLIENT_SECRET: process.env.CLOUDFLARE_OAUTH_CLIENT_SECRET ?? "e2e-cf-secret",
+    PODWAY_FAKE_GITHUB_REPOS: JSON.stringify([
+      { fullName: "octocat/hello-world", private: false, updatedAt: "2026-01-01T00:00:00.000Z" },
+      // An older second repo so the launch picker's order-stability check has something to pick.
+      { fullName: "octocat/secret-lab", private: true, updatedAt: "2025-12-01T00:00:00.000Z" },
+    ]),
+    NEXT_PUBLIC_GATEWAY_URL: stack.gatewayUrl,
+    ADMIN_EMAILS,
+    // Support chat (support-chat.spec.ts routes the SDK to a stub). Overridable to point a local run at a
+    // real Chatwoot for screenshots.
+    CHATWOOT_URL: process.env.CHATWOOT_URL ?? "https://chatwoot.e2e.invalid",
+    CHATWOOT_WEBSITE_TOKEN: process.env.CHATWOOT_WEBSITE_TOKEN ?? "e2e-website-token",
+    CHATWOOT_HMAC_SECRET: process.env.CHATWOOT_HMAC_SECRET ?? "e2e-hmac-secret",
+  };
+  const server = spawn("pnpm", ["dev", "--port", String(PORT), "--turbopack"], {
     cwd: process.cwd(),
     detached: true,
     stdio: "inherit",
-    env: {
-      ...process.env,
-      PODWAY_DB: "pg",
-      DATABASE_URL: url,
-      PODWAY_TEST_LOGIN: "1",
-      // Prod has open sign-up (approved at creation); keep the approval QUEUE on here so the
-      // /pending gate + admin-approve specs still exercise it.
-      PODWAY_SIGNUP_REVIEW: "1",
-      // Turns the radar ingest ON for the app-pages spec (40+ chars; the route refuses shorter).
-      PODWAY_FAKE_PROVIDER: "1",
-      // Render the preview card, so the cockpit e2e sees the REAL layout (it is a
-      // big part of the page's height, and scroll behaviour depends on it).
-      PODWAY_PREVIEW_BASE: "preview.e2e.test",
-      // Shared fake-provider state: the Next server and this stack are separate
-      // processes and BOTH sweep for pending pods (see FakeProvider.stateFile).
-      PODWAY_FAKE_STATE_FILE: fakeStateFile,
-      PODWAY_FAKE_CODEX_RC: process.env.PODWAY_FAKE_CODEX_RC,
-      PODWAY_FAKE_RESIZE_MS: process.env.PODWAY_FAKE_RESIZE_MS!,
-      PODWAY_ACCOUNT_RAM_GB: process.env.PODWAY_ACCOUNT_RAM_GB!,
-      // …except the ram-budget spec's own account, which keeps the real no-card budget (16 GB).
-      PODWAY_E2E_TIGHT_RAM: `${USERS.ramcap.email}=16`,
-      // Hand fake pods an RC link so the wizard reaches READY at once instead of
-      // waiting out the 90s remote-control grace (see FakeProvider.sessionUrl).
-      PODWAY_FAKE_SESSION_URL: "https://claude.ai/code/session_e2efake",
-      BETTER_AUTH_SECRET: SECRET,
-      BETTER_AUTH_URL: `http://localhost:${PORT}`,
-      // Enable the pod-secrets vault in the hermetic stack (32 zero bytes, base64) so
-      // secret set/paste flows are testable — real deploys use a random key from Fly.
-      PODWAY_CRED_KEY: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-      // A dummy GitHub OAuth client id so the add-GitHub wizard PAGE renders (its
-      // device flow won't actually authorize — that's fine for layout checks).
-      PODWAY_GITHUB_OAUTH_CLIENT_ID: "e2e-github-client",
-      // Keep the connected-account launch flow hermetic: listRepos returns these only while
-      // PODWAY_TEST_LOGIN is also set, so no browser test reaches the real GitHub API.
-      PODWAY_FAKE_GITHUB_REPOS: JSON.stringify([
-        { fullName: "octocat/hello-world", private: false, updatedAt: "2026-01-01T00:00:00.000Z" },
-      ]),
-      NEXT_PUBLIC_GATEWAY_URL: stack.gatewayUrl,
-      ADMIN_EMAILS,
-      PREAPPROVE_EMAILS,
-    },
+    env: serverEnv,
   });
+  // PODWAY_E2E_PROD=1 (after `pnpm build`): ALSO serve the production build on PROD_WEB_PORT, same env and
+  // database. `next dev` and `next start` can disagree on status codes (streaming), and a production
+  // build has no test sign-in, so a spec signs in on the dev server and replays the session against
+  // this one (cookies ignore the port). e2e/nonowner-404-status.spec.ts uses it.
+  const prodServer =
+    process.env.PODWAY_E2E_PROD === "1"
+      ? spawn("pnpm", ["start", "--port", String(PROD_WEB_PORT)], {
+          cwd: process.cwd(),
+          detached: true,
+          stdio: "inherit",
+          env: serverEnv,
+        })
+      : undefined;
 
   await waitForServer(`http://localhost:${PORT}`, 120_000);
   await warmRoutes(`http://localhost:${PORT}`);
+  if (prodServer) await waitForServer(`http://localhost:${PROD_WEB_PORT}`, 60_000);
   writeFileSync(
     STATE,
     JSON.stringify({
       containerId: container?.getId(),
       serverPid: server.pid,
+      prodServerPid: prodServer?.pid,
       // The REAL database URL this run is using. Tests that need their own connection (e.g.
       // resetWalkthroughSeen) must read it from here: with an ephemeral container the host port is
       // assigned at random by testcontainers, so no constant can name it. A hardcoded guess was
@@ -208,7 +256,7 @@ async function warmRoutes(base: string): Promise<void> {
     "/dashboard/pods/new?env=nextjs-starter",
     // The expensive one. Any slug compiles the [slug] route; this pod need not exist.
     "/dashboard/pods/e2e-warmup",
-    "/dashboard/settings",
+    "/dashboard/settings/connections",
     "/dashboard/create",
     "/admin/relay",
     "/admin/pods",

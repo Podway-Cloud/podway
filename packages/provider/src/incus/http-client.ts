@@ -1,4 +1,4 @@
-import { request as httpsRequest } from "node:https";
+import { Agent, request as httpsRequest } from "node:https";
 import type { RequestOptions } from "node:https";
 
 /**
@@ -85,6 +85,12 @@ export class IncusApi {
   private readonly project: string;
   private readonly host: string;
   private readonly port: number;
+  /** Our own connection pool (not https.globalAgent), so the watchdog can swap it. Idle pooled sockets
+   * close after 15 s, so a dead one is never handed to a request long after the fact. */
+  private agent = IncusApi.newAgent();
+  private static newAgent(): Agent {
+    return new Agent({ keepAlive: true, timeout: 15_000 });
+  }
 
   constructor(private readonly opts: IncusClientOptions) {
     // Pods live in Incus's `default` project. A `podbay` project existed from an early
@@ -117,6 +123,7 @@ export class IncusApi {
       key: this.opts.clientKeyPem,
       rejectUnauthorized: false, // self-signed daemon cert; see class doc
       headers,
+      agent: this.agent,
     };
     return new Promise((resolve, reject) => {
       const req = httpsRequest(options, (res) => {
@@ -131,6 +138,14 @@ export class IncusApi {
       if (body !== undefined) req.write(body);
       req.end();
     });
+  }
+
+  /** New requests get a fresh pool and dial fresh connections. In-flight ones (a long operation /wait)
+   * are left alone to finish or time out; the old pool's idle sockets close on their own. The gateway's
+   * incus watchdog calls this when a probe fails (2026-12-11: every call hung 30 s for 20 min while
+   * incusd answered locally in 50 ms; only a gateway restart cleared it). */
+  resetConnections(): void {
+    this.agent = IncusApi.newAgent();
   }
 
   private async req<T>(method: string, path: string, body?: unknown, timeoutMs?: number): Promise<IncusResponse<T>> {
@@ -388,8 +403,8 @@ export class IncusApi {
   }
 
   /** Server config (incl. the box's `user.*` keys, e.g. user.podway.hostmem). */
-  async serverConfig(): Promise<Record<string, string>> {
-    return (await this.req<{ config?: Record<string, string> }>("GET", "/1.0")).metadata.config ?? {};
+  async serverConfig(timeoutMs?: number): Promise<Record<string, string>> {
+    return (await this.req<{ config?: Record<string, string> }>("GET", "/1.0", undefined, timeoutMs)).metadata.config ?? {};
   }
 
   /** Storage-pool space used/total (bytes). */

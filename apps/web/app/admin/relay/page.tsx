@@ -1,3 +1,4 @@
+import { relayHealthFlags } from "@podway/shared/relay-health";
 import { requireAdmin, listUsersDetailed } from "@/lib/access";
 import { getRelayAdmin, getRelayLiveState } from "@/lib/relay-actions";
 import { getPodService } from "@/lib/pod-service";
@@ -156,6 +157,7 @@ export default async function RelayAdminPage() {
                       <th className="py-2 pr-4 text-right font-medium">Tunnels</th>
                       <th className="py-2 pr-4 text-right font-medium">Data</th>
                       <th className="py-2 pr-4 font-medium">Tunnel</th>
+                      <th className="py-2 pr-4 font-medium">Relay</th>
                       <th className="py-2 pr-4 font-medium">Since</th>
                       <th className="py-2 font-medium">Last seen</th>
                     </tr>
@@ -233,6 +235,23 @@ export default async function RelayAdminPage() {
                                   </span>
                                 );
                               return <span className="text-muted-foreground">unknown</span>;
+                            })()}
+                          </td>
+                          {/* The relay's own health report (0.2.8+): version · memory · restarts, warning-
+                              tinted when outdated / memory high. None = a relay older than 0.2.8. */}
+                          <td className="py-2 pr-4 text-[12px] tabular-nums">
+                            {(() => {
+                              const h = c.relayHealth;
+                              const { memoryHigh, outdated } = relayHealthFlags(h);
+                              if (!h) return <span className="text-warning" data-flag="outdated">&lt; 0.2.8</span>;
+                              return (
+                                <span title={h.lastExitReason ? `last exit: ${h.lastExitReason}` : undefined}>
+                                  <span className={outdated ? "text-warning" : "text-muted-foreground"} data-flag={outdated ? "outdated" : undefined}>v{h.version}</span>
+                                  <span className="text-muted-foreground"> · </span>
+                                  <span className={memoryHigh ? "text-warning" : "text-muted-foreground"} data-flag={memoryHigh ? "memory-high" : undefined}>{h.rssMb} MB</span>
+                                  {h.restarts > 0 && <span className="text-muted-foreground"> · {h.restarts}↻</span>}
+                                </span>
+                              );
                             })()}
                           </td>
                           <td className="py-2 pr-4 text-[12px] tabular-nums text-muted-foreground">{when(c.connectedAt)}</td>

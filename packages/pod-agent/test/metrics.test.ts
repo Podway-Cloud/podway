@@ -2,15 +2,48 @@ import { describe, expect, it } from "vitest";
 import {
   MetricsSampler,
   parseCpu,
+  parseCpuCores,
+  coreDeltas,
   parseMem,
   parsePressure,
   parseNet,
   parseCgroupMem,
   parseCgroupCpuMax,
   parseCpuStat,
+  diskMb,
   type SamplerDeps,
 } from "../src/metrics.js";
 import type { MetricSample } from "@podway/shared/metrics-types";
+
+describe("stats accuracy (audit 2026-11-04)", () => {
+  it("CPU leaves out steal: a loaded box gave other VMs 40 of 1040 jiffies — 21%, not 24%", () => {
+    // user nice system idle iowait irq softirq steal
+    const c = parseCpu("cpu  200 0 10 790 0 0 0 40 0 0");
+    expect(Math.round((c.busy / c.total) * 100)).toBe(21);
+  });
+
+  it("cgroup memory leaves out idle page cache (inactive_file), like MemAvailable", () => {
+    const G = 1024 * 1024 * 1024;
+    const m = parseCgroupMem(String(16 * G), String(12 * G), `anon ${2 * G}\nfile ${9 * G}\ninactive_file ${8 * G}\n`);
+    expect(m).toEqual({ usedMb: 4096, totalMb: 16384 });
+  });
+
+  it("disk % matches df (root-reserved blocks are not free space), and the swapfile is not data", () => {
+    const B = 4096, GB = (1024 * 1024 * 1024) / B; // blocks per GB
+    const s = { bsize: B, blocks: 100 * GB, bfree: 30.3 * GB, bavail: 25.3 * GB };
+    const d = diskMb(s);
+    expect(Math.round((d.usedMb / d.totalMb) * 100)).toBe(73); // df says 73%; the old used/blocks said 70%
+    const noSwap = diskMb(s, 4 * 1024 * 1024 * 1024);
+    expect(noSwap).toEqual({ usedMb: Math.round(65.7 * 1024), totalMb: Math.round(91 * 1024) });
+  });
+
+  it("currentMem (the memory alerts' source) prefers the pod's cgroup limit over the host's /proc", () => {
+    const { deps } = scriptedDeps();
+    const s = new MetricsSampler({ ...deps, readCgroupMem: () => ({ usedMb: 3500, totalMb: 4096 }) });
+    expect(s.currentMem()).toEqual({ usedMb: 3500, totalMb: 4096 });
+    expect(new MetricsSampler(deps).currentMem()).toEqual({ usedMb: 2000, totalMb: 4000 });
+  });
+});
 
 describe("metrics parsers", () => {
   it("parseCpu sums jiffies and treats idle+iowait as idle", () => {
@@ -96,6 +129,25 @@ function scriptedDeps(): { deps: SamplerDeps; step: () => void } {
 }
 
 describe("MetricsSampler", () => {
+  it("latestUsage reports the newest tick's CPU + home disk and reads / on demand (null before a sample)", () => {
+    const { deps, step } = scriptedDeps();
+    let rootReads = 0;
+    const s = new MetricsSampler(
+      { ...deps, readRootDisk: () => (rootReads++, { totalMb: 20480, usedMb: 5120 }) },
+      { intervalMs: 1000, maxSamples: 100 },
+    );
+    expect(s.latestUsage()).toBeNull();
+    s.tick();
+    step();
+    s.tick();
+    expect(s.latestUsage()).toEqual({ cpuPct: 100, homeUsedMb: 4096, homeTotalMb: 10240, rootUsedMb: 5120, rootTotalMb: 20480, memUsedMb: 2000, memTotalMb: 4000 });
+    expect(rootReads).toBe(1);
+    // A failing / read must not break healthz — root goes null, the rest still reports.
+    const broken = new MetricsSampler({ ...deps, readRootDisk: () => { throw new Error("EACCES"); } }, { intervalMs: 1000, maxSamples: 100 });
+    broken.tick();
+    expect(broken.latestUsage()).toMatchObject({ homeUsedMb: 4096, rootUsedMb: null, rootTotalMb: null });
+  });
+
   it("first tick is a warm-up (no prior counters → cpu/net 0), then reports deltas", () => {
     const { deps, step } = scriptedDeps();
     const s = new MetricsSampler(deps, { intervalMs: 1000, maxSamples: 100 });
@@ -220,5 +272,50 @@ describe("MetricsSampler", () => {
     s.start();
     s.stop();
     expect(s.snapshot().series.length).toBe(1); // just the warm-up; no crash
+  });
+});
+
+describe("per-core CPU (cpuN lines of /proc/stat)", () => {
+  const stat = (c0: [number, number], c1: [number, number]) =>
+    // user nice system idle iowait irq softirq steal — busy in `user`, idle in `idle`
+    `cpu  ${c0[0] + c1[0]} 0 0 ${c0[1] + c1[1]} 0 0 0 0\ncpu0 ${c0[0]} 0 0 ${c0[1]} 0 0 0 0\ncpu1 ${c1[0]} 0 0 ${c1[1]} 0 0 0 0\nintr 1 2 3\n`;
+
+  it("parseCpuCores reads each cpuN line in order and skips the aggregate", () => {
+    const cores = parseCpuCores(stat([30, 70], [5, 95]));
+    expect(cores).toEqual([
+      { busy: 30, total: 100 },
+      { busy: 5, total: 100 },
+    ]);
+    expect(parseCpuCores("cpu  1 2 3 4\n")).toEqual([]);
+  });
+
+  it("the sampler stores per-core busy % per sample (warm-up tick has none)", () => {
+    let k = 0;
+    const steps: [number, number][][] = [
+      [[0, 0], [0, 0]],
+      [[90, 10], [20, 80]], // core0 90% busy, core1 20%
+    ];
+    const { deps } = scriptedDeps();
+    const s = new MetricsSampler({ ...deps, readProcStat: () => stat(steps[k][0], steps[k][1]) });
+    expect(s.tick().cpuCores).toBeUndefined();
+    k = 1;
+    expect(s.tick().cpuCores).toEqual([90, 20]);
+  });
+
+  it("a cgroup-limited pod stores no per-core data (its cpuN lines are the host's cores)", () => {
+    const { deps, step } = scriptedDeps();
+    let usage = 0;
+    const s = new MetricsSampler({
+      ...deps,
+      readProcStat: () => stat([usage, 100], [usage, 100]),
+      readCgroupCpu: () => ({ usageUsec: (usage += 1000), quotaCores: 1 }),
+    });
+    s.tick();
+    step();
+    expect(s.tick().cpuCores).toBeUndefined();
+  });
+
+  it("coreDeltas refuses a changed core count instead of mismatching cores", () => {
+    expect(coreDeltas([{ busy: 0, total: 0 }], [{ busy: 1, total: 2 }, { busy: 1, total: 2 }])).toBeUndefined();
   });
 });

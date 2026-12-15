@@ -1,7 +1,7 @@
 "use client";
 
-import { useEffect, useState, useTransition } from "react";
-import { useQuery, keepPreviousData } from "@tanstack/react-query";
+import { useEffect, useId, useState, useTransition } from "react";
+import { useQuery, useQueryClient, keepPreviousData } from "@tanstack/react-query";
 import { qk } from "@/lib/query-keys";
 import {
   DndContext,
@@ -29,13 +29,10 @@ import { Button } from "@/components/ui/button";
 import { BulkUpdateDialog, type BulkTargetImage } from "@/components/bulk-update-dialog";
 import { RefreshCw } from "lucide-react";
 import { agentNeedsReconnect, agentSignedIn } from "@/lib/pod-visual-state";
+import { bulkResultLine } from "@/lib/pod-copy";
 
-/** Idle DWELL for the bulk button — a pod idle < this is skipped (a pause between turns, not
- * genuinely inactive). Must match IDLE_UPDATE_DWELL_MS in lib/actions.ts (the server re-checks). */
-const IDLE_UPDATE_DWELL_MS = 10 * 60 * 1000;
-/** Idle-by-inactivity floor for a pod whose agent status is UNKNOWN (null). Mirrors the control-plane
- * UNKNOWN_STATUS_IDLE_MS — a much longer "clearly abandoned" bar for a pod we can't confirm idle live. */
-const UNKNOWN_STATUS_IDLE_MS = 4 * 60 * 60 * 1000;
+/** The server's bulk-update plan (GET /api/pods/update-plan): the pods the button offers. */
+type BulkPlan = { pods: { id: string; name: string; kind: "full" | "quick"; idleMs: number; digest: string | null }[] };
 
 /**
  * The dashboard's pod list with MANUAL drag-to-reorder. The WHOLE card is the drag target (an 8 px
@@ -66,12 +63,15 @@ export default function PodCardList({
   cards,
   bulkUpdate = false,
   targetImage = null,
+  targetBundle = null,
 }: {
   cards: PodCardProps[];
   /** Cloud-only: show the "Update N idle pods" bulk button (self-host updates are host-level). */
   bulkUpdate?: boolean;
   /** The current pod-base image (what eligible pods update TO) — for the bulk-update modal. */
   targetImage?: BulkTargetImage | null;
+  /** The current app bundle (what Quick pods update TO) and the shipped bundles they catch up on. */
+  targetBundle?: BulkTargetImage | null;
 }) {
   const [order, setOrder] = useState(() => cards.map((c) => c.slug));
   // Live signals via react-query: fetched off the render path (the server no longer blocks on them),
@@ -94,6 +94,7 @@ export default function PodCardList({
           agentStatus: r.agentStatus,
           codexStatus: r.codexStatus,
           agentWaitingFor: r.agentWaitingFor,
+          agentBackgroundTasks: r.agentBackgroundTasks,
           agentIdleMs: r.agentIdleMs,
           agents: r.agents,
           appListening: r.appListening,
@@ -128,6 +129,9 @@ export default function PodCardList({
     );
   }, [cards]);
 
+  // dnd-kit numbers its aria-describedby id from a module counter, so the server and the browser disagreed
+  // ("DndDescribedBy-0" vs "-2") on every dashboard load; a React id is the same on both sides.
+  const dndId = useId();
   const sensors = useSensors(
     // MOUSE: an 8 px move starts a drag, so a plain click still opens the pod.
     // TOUCH: a 0.4 s long-press picks the card up (like the iPhone home screen). It was 0.18 s — about
@@ -142,73 +146,22 @@ export default function PodCardList({
   const byId = new Map(cards.map((c) => [c.slug, { ...c, live: live[c.slug] ?? c.live ?? null }]));
   const ordered = order.map((s) => byId.get(s)).filter(Boolean) as PodCardProps[];
 
-  // Pods this session already handed to a bulk update. The server starts EVERY eligible pod but
-  // recreates them a few at a time, and a row only flips to `updating` when its own recreate begins —
-  // so without this the still-queued ones read as idle+eligible and the button re-offers pods that are
-  // already spoken for. Cleared per slug once the pod is no longer behind (it updated) or is visibly
-  // updating, so this never wedges the button shut.
-  const [claimed, setClaimed] = useState<string[]>([]);
-
-  // Bulk "update idle pods" (cloud-only). Client-side count for the button's visibility + label;
-  // the server action re-derives eligibility from scratch (never trusts this list). Mirrors the
-  // control-plane predicate: behind + running + not-updating + not-excluded + agent idle + dwell.
-  const now = Date.now();
-  const eligibleIdle = !bulkUpdate
-    ? []
-    : cards.filter((c) => {
-        const l = live[c.slug];
-        if (!c.updateReady || c.updating || l?.updating) return false;
-        if (c.queued) return false; // server already scheduled this one behind a batch — don't re-count it
-        if (claimed.includes(c.slug)) return false; // already handed to a running bulk update (this session)
-        if ((l?.status ?? c.status) !== "running") return false;
-        if (c.autoUpdate === "off") return false;
-        if (c.t3Control) return false; // T3 drives the session — auto-update would interrupt it (excl. T3)
-        // Keep in sync with control-plane updatableIdlePods.
-        const anyBusy =
-          l?.agentStatus === "busy" ||
-          l?.agentStatus === "waiting" ||
-          l?.agentStatus === "shell" ||
-          l?.codexStatus === "busy";
-        if (anyBusy) return false;
-        // TRUE idle — the agent's session mtime (counts app/RC + autonomous turns), NOT lastActiveAt
-        // (client-proxied traffic only). Fall back to lastActiveAt when the pod doesn't report idleMs.
-        const idleMs =
-          l?.agentIdleMs ?? (c.lastActiveAtIso ? now - Date.parse(c.lastActiveAtIso) : null);
-        if (idleMs === null) return false;
-        // Affirmatively idle for the dwell, OR unknown status (null) but clearly inactive for far longer.
-        const someIdle = l?.agentStatus === "idle" || l?.codexStatus === "idle";
-        const statusUnknown = l?.agentStatus == null && l?.codexStatus == null;
-        return (
-          (someIdle && idleMs >= IDLE_UPDATE_DWELL_MS) ||
-          (statusUnknown && idleMs >= UNKNOWN_STATUS_IDLE_MS)
-        );
-      });
+  // Bulk "update idle pods" (cloud-only). The button's count and the modal's list are the SERVER's plan —
+  // the same rules the action runs, never a client copy (the copy drifted and over-counted: "Update 4 idle
+  // pods" started 3, then read "Update 1 idle pod", owner 2026-11-12). Polled with the live signals, and
+  // re-read right after the action, so a queued or skipped pod never comes back as a stray button.
+  const queryClient = useQueryClient();
+  const { data: plan } = useQuery({
+    queryKey: qk.bulkUpdatePlan(),
+    queryFn: () => apiGet<BulkPlan>("/api/pods/update-plan"),
+    enabled: bulkUpdate,
+    refetchInterval: 10_000,
+    placeholderData: keepPreviousData,
+  });
+  const bulkPods = bulkUpdate ? (plan?.pods ?? []) : [];
   const [bulkPending, startBulk] = useTransition();
   const [bulkMsg, setBulkMsg] = useState<string | null>(null);
   const [bulkOpen, setBulkOpen] = useState(false);
-  // The pods the modal lists — name, current image (what they're leaving), and the agent's TRUE idle
-  // time (session mtime), falling back to lastActiveAt only when the pod doesn't report it.
-  const bulkPods = eligibleIdle.map((c) => {
-    const l = live[c.slug];
-    const idleMs = l?.agentIdleMs ?? (c.lastActiveAtIso ? now - Date.parse(c.lastActiveAtIso) : null);
-    return { name: c.name?.trim() || c.slug, digest: c.imageDigest ?? null, idleMs };
-  });
-
-  // Release a claim once the pod's OWN state carries the truth — it is no longer behind (the update
-  // landed) or its row now shows `updating`. Without this the claim would be the only thing gating the
-  // button and a failed recreate would hide the pod from bulk update until a page reload.
-  useEffect(() => {
-    setClaimed((prev) =>
-      prev.filter((slug) => {
-        const c = cards.find((x) => x.slug === slug);
-        if (!c) return false;
-        const l = live[slug];
-        if (!c.updateReady) return false; // updated (or no longer eligible) — claim is spent
-        if (c.updating || l?.updating) return false; // the row says it, we no longer need to
-        return true;
-      }),
-    );
-  }, [cards, live]);
 
   // Auto-dismiss the "Updating N pods…" notice — it's an informational toast, not durable state. Left
   // to a plain setState it lingered until a page reload (owner, 2026-08-26); clear it once the updates
@@ -225,27 +178,25 @@ export default function PodCardList({
     // busy state made its footer buttons flash/overlap the dialog as it later dismissed (owner,
     // 2026-09-11). Progress shows in the `bulkMsg` toast instead.
     setBulkOpen(false);
+    const confirmed = new Set(bulkPods.map((p) => p.id));
     startBulk(async () => {
       const r = await updateIdlePods();
-      if (!("error" in r)) setClaimed((prev) => [...new Set([...prev, ...r.slugs])]);
-      setBulkMsg(
-        "error" in r
-          ? r.error
-          : r.started === 0
-            ? "No idle pods were eligible just now."
-            : `Updating ${r.started} pod${r.started === 1 ? "" : "s"} — each resumes in ~1 min.`,
-      );
+      // The plan the owner confirmed is spent: read the server's new one before the button can show again.
+      await queryClient.refetchQueries({ queryKey: qk.bulkUpdatePlan() });
+      // Name only the pods the owner was shown and did not start — not every behind pod (off, …).
+      setBulkMsg("error" in r ? r.error : bulkResultLine(r.started, r.skipped.filter((s) => confirmed.has(s.id))));
     });
   }
 
   const onDragEnd = (e: DragEndEvent) => {
     const { active, over } = e;
     if (!over || active.id === over.id) return;
-    setOrder((cur) => {
-      const next = arrayMove(cur, cur.indexOf(String(active.id)), cur.indexOf(String(over.id)));
-      void reorderPods(next); // fire-and-forget; the next server render confirms
-      return next;
-    });
+    // Save NOW, in the handler — not inside a setOrder updater. React runs updaters lazily at the next
+    // render; on a slow phone that render was the user's next TAP, so the save (which refreshes
+    // /dashboard) started with the tap and cancelled the navigation into the pod (CI flake, 2026-10-17).
+    const next = arrayMove(order, order.indexOf(String(active.id)), order.indexOf(String(over.id)));
+    setOrder(next);
+    void reorderPods(next); // fire-and-forget; the next server render confirms
   };
 
   // Fleet reconnect summary — pods whose Claude/Codex login is expired or expiring within ~7 days, so
@@ -273,24 +224,27 @@ export default function PodCardList({
         onOpenChange={setBulkOpen}
         count={bulkPods.length}
         target={targetImage}
+        bundle={targetBundle}
         pods={bulkPods}
         busy={bulkPending}
         onConfirm={confirmBulkUpdate}
       />
-      {(eligibleIdle.length > 0 || bulkMsg) && (
+      {(bulkPods.length > 0 || bulkPending || bulkMsg) && (
         <div className="mb-3 flex items-center justify-end gap-3">
-          {bulkMsg && <span className="text-[12.5px] text-muted-foreground">{bulkMsg}</span>}
-          {eligibleIdle.length > 0 && (
-            <Button variant="outline" size="sm" disabled={bulkPending} onClick={() => setBulkOpen(true)}>
+          {bulkMsg && (
+            <span data-testid="bulk-update-result" className="text-[12.5px] text-muted-foreground">
+              {bulkMsg}
+            </span>
+          )}
+          {(bulkPods.length > 0 || bulkPending) && (
+            <Button pending={bulkPending} pendingLabel="Starting…" variant="outline" size="sm" disabled={bulkPending} onClick={() => setBulkOpen(true)}>
               <RefreshCw className="mr-1.5 size-3.5" />
-              {bulkPending
-                ? "Starting…"
-                : `Update ${eligibleIdle.length} idle pod${eligibleIdle.length === 1 ? "" : "s"}`}
+              {`Update ${bulkPods.length} idle pod${bulkPods.length === 1 ? "" : "s"}`}
             </Button>
           )}
         </div>
       )}
-      <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={onDragEnd}>
+      <DndContext id={dndId} sensors={sensors} collisionDetection={closestCenter} onDragEnd={onDragEnd}>
         <SortableContext items={order} strategy={verticalListSortingStrategy}>
           <ul className="flex flex-col gap-3">
             {ordered.map((c) => (

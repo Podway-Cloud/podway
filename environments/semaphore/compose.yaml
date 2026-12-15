@@ -1,0 +1,44 @@
+# Semaphore UI stack for an app-pod: the official server image (Go + Ansible/Terraform/OpenTofu runners)
+# with Postgres as a sidecar. Docker's data-root is on the persistent /home/dev volume, so the named
+# volumes survive a pod restart AND an image update. `restart: unless-stopped` brings the stack back on
+# every boot. Only Semaphore's MIT core is used: no Pro/Enterprise subscription key is installed.
+services:
+  postgres:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: semaphore
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_DB: semaphore
+    volumes: [ "pg:/var/lib/postgresql/data" ]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U semaphore"]
+      interval: 5s
+      retries: 15
+  semaphore:
+    image: ${SEMAPHORE_IMAGE}
+    restart: unless-stopped
+    depends_on:
+      postgres: { condition: service_healthy }
+    # Semaphore already listens on 3000 — the one port the cockpit preview forwards.
+    ports: [ "3000:3000" ]
+    volumes: [ "config:/etc/semaphore", "data:/var/lib/semaphore" ]
+    environment:
+      SEMAPHORE_DB_DIALECT: postgres
+      SEMAPHORE_DB_HOST: postgres
+      SEMAPHORE_DB_PORT: "5432"
+      SEMAPHORE_DB: semaphore
+      SEMAPHORE_DB_USER: semaphore
+      SEMAPHORE_DB_PASS: ${DB_PASSWORD}
+      SEMAPHORE_DB_OPTIONS: '{"sslmode":"disable"}'
+      # First admin, created on first start. There is no public sign-up: only an admin adds users.
+      SEMAPHORE_ADMIN: admin
+      SEMAPHORE_ADMIN_NAME: Admin
+      SEMAPHORE_ADMIN_EMAIL: admin@localhost
+      SEMAPHORE_ADMIN_PASSWORD: ${ADMIN_PASSWORD}
+      SEMAPHORE_ACCESS_KEY_ENCRYPTION: ${ACCESS_KEY_ENCRYPTION}
+      SEMAPHORE_WEB_ROOT: ${MAIN_URL}
+volumes:
+  pg: {}
+  config: {}
+  data: {}

@@ -43,12 +43,23 @@ function Button({
   variant = "default",
   size = "default",
   asChild = false,
+  pending,
+  pendingLabel,
+  children,
+  disabled,
   ...props
 }: React.ComponentProps<"button"> &
   VariantProps<typeof buttonVariants> & {
     asChild?: boolean
+    /** With `pendingLabel`: show that label instead of `children` and disable the button. */
+    pending?: boolean
+    /** The in-flight label ("Cloning…"). Both labels share one grid cell, so the button keeps the
+     *  wider one's width: swapping a long label for a short one shrank the button, and iOS Safari left
+     *  a ghost of the old (wider, mid-press-scaled) paint beside the new one (owner, iPhone, 2026-11-22). */
+    pendingLabel?: React.ReactNode
   }) {
   const Comp = asChild ? Slot.Root : "button"
+  const busy = pendingLabel !== undefined && !!pending
 
   return (
     <Comp
@@ -56,8 +67,22 @@ function Button({
       data-variant={variant}
       data-size={size}
       className={cn(buttonVariants({ variant, size, className }))}
+      disabled={disabled || busy}
       {...props}
-    />
+    >
+      {pendingLabel === undefined ? (
+        children
+      ) : (
+        <span className="inline-grid justify-items-center gap-[inherit]">
+          <span className={cn("col-start-1 row-start-1 inline-flex items-center gap-[inherit]", busy && "invisible")} aria-hidden={busy || undefined}>
+            {children}
+          </span>
+          <span className={cn("col-start-1 row-start-1 inline-flex items-center gap-[inherit]", !busy && "invisible")} aria-hidden={!busy || undefined}>
+            {pendingLabel}
+          </span>
+        </span>
+      )}
+    </Comp>
   )
 }
 

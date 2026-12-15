@@ -6,7 +6,7 @@ export default function CookiesPage() {
   return (
     <LegalDoc
       title="Cookie Policy"
-      updated="August 6, 2026"
+      updated="November 23, 2026"
       intro="What cookies Podway uses, why, and how to control them."
     >
       <h2>What cookies are</h2>
@@ -25,7 +25,7 @@ export default function CookiesPage() {
         </li>
         <li>
           <strong>Cookie-choice cookie</strong> (<code>pb-cookie-consent</code>) — remembers whether
-          you accepted or declined analytics, so we don&rsquo;t ask again.
+          you accepted or declined analytics and advertising cookies, so we don&rsquo;t ask again.
         </li>
       </ul>
 
@@ -65,16 +65,20 @@ export default function CookiesPage() {
       </p>
       <h2>Advertising cookies (Google Ads)</h2>
       <p>
-        We run ads on Google. To measure which ads lead to a sign-up, every page loads the{" "}
-        <strong>Google Ads</strong> tag, which sets Google&rsquo;s advertising cookies (such as{" "}
-        <code>_gcl_au</code>) on every visit, whether or not you accept analytics. When you create an
-        account, it records one anonymous &ldquo;sign-up&rdquo; event. You can block these cookies in your
+        We run ads on Google. To measure which ads lead to a sign-up, pages load the{" "}
+        <strong>Google Ads</strong> tag in the same <em>Consent Mode</em>: until you accept, it sets{" "}
+        <strong>no</strong> advertising cookies (such as <code>_gcl_au</code>, or Google&rsquo;s{" "}
+        <code>IDE</code> and <code>test_cookie</code> on doubleclick.net) and sends only cookieless
+        signals. When you accept, it may set them. When you create an account, it records one anonymous
+        &ldquo;sign-up&rdquo; event. Declining keeps these cookies off; you can also block them in your
         browser or with Google&rsquo;s ad settings.
       </p>
       <p>
         We deliberately limit what analytics can see: the pod terminal and secret inputs are excluded
-        from any session recording, outbound events are scrubbed of credential-shaped values, and the
-        fleet&rsquo;s fetch-memory stores only a domain — never a URL, page content, or who asked.
+        from any session recording, and anything that looks like a password or key is removed from what
+        we send. When an AI agent on a pod reads a web page, Podway remembers only whether that website
+        could be reached, by its name (like example.com): never the full address, the page&rsquo;s
+        content, or who asked.
       </p>
 
       <h2>The support chat</h2>

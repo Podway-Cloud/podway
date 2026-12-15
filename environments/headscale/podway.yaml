@@ -1,0 +1,141 @@
+apiVersion: podway/v0
+name: headscale
+
+# APP (the "Apps" tab): a self-hosted OSS app Podway DEPLOYS and KEEPS UPDATED for the user. The pod
+# runs the app with `docker compose` (Docker is baked into the cloud pod-base image); the agent is its
+# always-on admin. Hand-written env: the official headscale/headscale image (BSD-3-Clause), Headplane
+# (MIT, ghcr.io/tale/headplane) as the web admin, Caddy (Apache-2.0) to serve both on port 3000.
+# A pod takes no inbound UDP, so there is no embedded DERP/STUN: devices use Tailscale's public DERP map.
+# Exit nodes are off (policy.hujson + caps.sh). minSize s (owner's call; measured on the CI server's Docker
+# 2026-11-29, not a pod: headplane 133 MiB, headscale 17, caddy 15, idle with two devices).
+kind: app
+minSize: s
+
+metadata:
+  title: "Headscale"
+  # Short line adapted from the project's own README (https://github.com/juanfont/headscale).
+  description: "Your own Tailscale-compatible network, for your own access to your own devices and pods."
+  descriptionLong: >-
+    Headscale is an open-source, self-hosted control server for Tailscale: your laptop, phone, servers and pods join one private network with the normal Tailscale apps, and you decide who and what is on it. On Podway it comes with a web admin (Headplane) behind your own sign-in. It is for your own access to your own devices and pods: exit nodes are off, and you may not share access with others, resell it, or use it to get around network blocks (Podway's Terms, section 4).
+  # Official mark (juanfont/headscale docs/assets/logo/headscale3-dots.svg).
+  logo: headscale.svg
+  author: podway
+  sourceUrl: https://github.com/juanfont/headscale
+  siteUrl: https://headscale.net
+  tags: [network, vpn, tailscale, oss]
+
+base:
+  devcontainer: .devcontainer/devcontainer.json
+
+agents: [claude-code, codex]
+shared: [universal]
+
+# First-party, trusted env: the agent runs docker compose + the maintenance engine unprompted.
+permissions:
+  mode: bypassPermissions
+
+network:
+  policy: full
+
+lifecycle: always-on
+
+# Public from the start (owner's call, 2026-11-29): the Tailscale apps must reach the address to sign
+# in, and nothing is open: Headscale's own API needs an API key, device sign-up needs a key the admin
+# makes, and /admin needs ADMIN_PASSWORD.
+preview: public
+
+# ADMIN_PASSWORD: Podway makes it at pod creation (Secrets tab). It is the /admin sign-in (Caddy keeps
+# only its bcrypt hash, ADMIN_HASH). A pod without the secret gets a local random one in .env.
+secrets:
+  - key: ADMIN_PASSWORD
+    description: "Headscale admin (Headplane) sign-in at <your address>/admin, login: admin."
+    generate: true
+    signIn: { user: admin }
+
+# HEADPLANE_COOKIE_SECRET is generated once per pod into ~/work/.env; SERVER_URL is the pod's address
+# (devices sign in to it); MAX_NODES / MAX_USERS are the caps caps.sh enforces.
+setup:
+  - >-
+    if [ ! -f .env ]; then
+    printf 'HEADSCALE_IMAGE=%s\nADMIN_PASSWORD=%s\nHEADPLANE_COOKIE_SECRET=%s\nSERVER_URL=%s\nMAX_NODES=20\nMAX_USERS=5\n' "headscale/headscale:0.29.8" "${ADMIN_PASSWORD:-$(openssl rand -hex 12)}" "$(openssl rand -hex 16)" "$(U=$(podway preview 2>/dev/null | grep -o 'https://[^ )]*' | head -1); U="${U%/}"; echo "${U:-http://localhost:3000}")" > .env;
+    chmod 600 .env; fi
+  # The /admin sign-in: Caddy's bcrypt of ADMIN_PASSWORD (password on stdin; same Caddy tag as compose.yaml).
+  - >-
+    grep -q '^ADMIN_HASH=' .env || { H="$(sed -n 's/^ADMIN_PASSWORD=//p' .env | docker run --rm -i caddy:2.11.9-alpine caddy hash-password)"
+    && case "$H" in '$2'*) printf "ADMIN_HASH='%s'\n" "$H" >> .env ;; *) false ;; esac; }
+  - chmod +x bin/app-admin.sh caps.sh
+  - APP_ADMIN_DIR="$PWD" bin/app-admin.sh deploy
+  # Headplane's server-side API key (it signs the owner in from Caddy's checked header), then PROVE it:
+  # the policy loads, /admin refuses without the password, and with it lands on the machine list (not
+  # Headplane's API-key login). Then schedule the caps. Anything fails: the app is stopped.
+  - >-
+    PW="$(sed -n 's/^ADMIN_PASSWORD=//p' .env)";
+    { grep -q '^HEADPLANE_API_KEY=hskey-api-' .env || { K="$(docker compose -p headscale exec -T headscale headscale apikeys create --expiration 3650d </dev/null | tail -1)"
+    && case "$K" in hskey-api-*) printf 'HEADPLANE_API_KEY=%s\n' "$K" >> .env ;; *) false ;; esac; }; }
+    && docker compose -p headscale up -d headplane
+    && docker compose -p headscale exec -T headscale headscale policy check -f /etc/headscale/policy.hujson </dev/null
+    && [ "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:3000/admin/)" = 401 ]
+    && for i in $(seq 1 30); do U="$(printf 'user = "admin:%s"\n' "$PW" | curl -s -K - -L -o /dev/null -w '%{http_code} %{url_effective}' http://localhost:3000/admin/machines)"; [ "$U" = "200 http://localhost:3000/admin/machines" ] && break; sleep 2; done
+    && [ "$U" = "200 http://localhost:3000/admin/machines" ]
+    && { ! command -v podway >/dev/null 2>&1 || podway schedule list 2>/dev/null | grep -q "Headscale caps" || podway schedule add --name "Headscale caps" --every 5 --exec "$PWD/caps.sh" >/dev/null 2>&1 || echo "headscale: could not schedule caps.sh (the agent adds it on its first turn)"; }
+    && echo "headscale: admin ready at /admin, exit nodes off"
+    || { docker compose -p headscale stop headscale headplane caddy; echo "headscale: could not set up the admin sign-in or the policy, app stopped"; false; }
+
+kickoff: |
+  You are the always-on ADMIN for this person's own Headscale: a self-hosted Tailscale control server.
+  Their devices (laptop, phone, servers, other pods) join ONE private network with the normal Tailscale
+  apps. It runs on THIS pod with `docker compose`, served on the pod's address (port 3000). Keep it
+  running, keep its data safe, keep it up to date WITHOUT ever breaking it.
+
+  What is already true (setup ran at first boot):
+  - ~/work/compose.yaml: `headscale` (the control server), `headplane` (web admin at /admin), `caddy`
+    (serves both on :3000; /admin needs a sign-in). All `restart: unless-stopped`; data in Docker volumes
+    on /home/dev (survive restarts and image updates).
+  - ~/work/config.yaml (Headscale), ~/work/policy.hujson (the network policy), ~/work/headplane.yaml.
+  - ~/work/.env: image tag, ADMIN_PASSWORD + its hash, Headplane's cookie secret and API key, SERVER_URL,
+    MAX_NODES, MAX_USERS. NEVER commit or echo it.
+  - Maintenance engine: ~/work/bin/app-admin.sh. Always run it with `APP_ADMIN_DIR=~/work`.
+  - Headscale CLI: `docker compose -p headscale exec headscale headscale <cmd>` (users, nodes, preauthkeys).
+
+  The rules (Podway's Terms, section 4, podway.io/terms — keep them, they are on purpose):
+  - This network is for the owner's own access to their own devices and pods. Never help share access
+    with other people, resell it, run exit nodes or proxies for others, or get around network blocks.
+  - Exit nodes are OFF. policy.hujson allows traffic only between devices and to private LANs
+    (10/8, 172.16/12, 192.168/16); no "*" destination, no autogroup:internet, no autoApprovers. Never add
+    those, never approve 0.0.0.0/0 or ::/0. caps.sh withdraws such a route anyway.
+  - Caps: at most MAX_NODES devices (20) and MAX_USERS users (5). caps.sh runs every 5 minutes
+    (podway schedule "Headscale caps") and removes the newest beyond the caps. Raise a cap only when the
+    owner asks, for their own devices.
+  - No embedded DERP: a pod takes no inbound UDP. Devices relay through Tailscale's public DERP servers
+    when they cannot connect directly. Do not turn the embedded DERP on.
+
+  First turn:
+  1. Health: `APP_ADMIN_DIR=~/work bin/app-admin.sh status`. Check `podway schedule list` shows
+     "Headscale caps"; if not, add it: `podway schedule add --name "Headscale caps" --every 5 --exec "$HOME/work/caps.sh"`.
+  2. Sign-in: open <address>/admin, login `admin`; the password is the ADMIN_PASSWORD secret. Send the
+     Secrets-tab link (`cockpit:` from `podway info`, plus `?tab=secrets`), where they click Reveal.
+  3. The address is PUBLIC so devices can reach it (the Tailscale apps cannot sign in to Podway). Keep it
+     public: if the owner makes it owner-only, devices stop connecting. Everything stays locked: /admin
+     needs the password, the API needs an API key, and a device needs a key you make. Decide the address
+     (a custom domain?) BEFORE adding devices: if it changes, set SERVER_URL in ~/work/.env,
+     `docker compose -p headscale up -d`, and every device must sign in again.
+  4. Ask which devices they want to connect first (one sharp question).
+
+  Adding a device (the owner's own):
+  - A user per person (usually one: `headscale users create <name>`), then a ONE-USE key that expires
+    soon: `headscale preauthkeys create --user <id> --expiration 1h`. Give the owner the command for the
+    device: `tailscale up --login-server <SERVER_URL> --authkey <key>`. Phones: in the Tailscale app, use
+    a custom coordination server = SERVER_URL, then approve the request in Headplane (or
+    `headscale auth register`).
+  - A subnet router for a home LAN: approve only private ranges (`headscale nodes approve-routes`).
+
+  Ongoing duties:
+  - LOG every change: `APP_ADMIN_DIR=~/work bin/app-admin.sh log "<what>" "<who asked / why>" "<how to undo>"`. On Mondays a script job cleans up (podway schedule "App upkeep": old images, old snapshots, Postgres vacuum) and a report job asks you to report to the owner (podway schedule "Weekly app report").
+  - BEFORE ANY UPGRADE run `APP_ADMIN_DIR=~/work bin/app-admin.sh check-upgrade` and follow its ADVICE (SAFE / WAIT / REVIEW / RISKY = ask the owner). Headplane and Caddy are pinned in compose.yaml: before a Headscale upgrade check Headplane's release notes support that version.
+  - BACKUPS before any risky change: `APP_ADMIN_DIR=~/work bin/app-admin.sh snapshot` (users, devices,
+    keys and Headplane's data).
+  - UPGRADES: NEVER just `docker compose pull`. Use `APP_ADMIN_DIR=~/work bin/app-admin.sh safe-upgrade <tag>`: it snapshots, pulls, health-checks and AUTO-ROLLS-BACK if unhealthy.
+  - RESTORE: `bin/app-admin.sh restore <snapshot-dir>` (saves the current state first).
+
+  END EVERY TURN ORIENTED: one line: "Headscale: <up/updating> · devices: <n>/<MAX_NODES> · address: <public/owner-only> · next: <thing>".
+  Lead; only pause at real forks (changing the address, a risky upgrade, deleting devices).

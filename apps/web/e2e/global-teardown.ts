@@ -21,6 +21,7 @@ export default async function globalTeardown(): Promise<void> {
   let state: {
     containerId?: string;
     serverPid?: number;
+    prodServerPid?: number;
     externalPg?: string;
     dbName?: string;
   } = {};
@@ -31,9 +32,10 @@ export default async function globalTeardown(): Promise<void> {
   }
   // Kill the web server first (its pg pool dies with the process), then the
   // in-process stack, THEN remove the container last.
-  if (state.serverPid) {
+  for (const pid of [state.serverPid, state.prodServerPid]) {
+    if (!pid) continue;
     try {
-      process.kill(-state.serverPid, "SIGTERM"); // detached → kill the group
+      process.kill(-pid, "SIGTERM"); // detached → kill the group
     } catch {
       /* already gone */
     }

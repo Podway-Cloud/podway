@@ -82,6 +82,21 @@ the destruction was what unblocked the flow, which is the clearest sign the cond
   lives there and OAuth rejects the URL without it
 - **AND** the rejoin SHALL still stop at a row that is not part of the URL, such as a shell prompt,
   so no surrounding text is swallowed into the link
+- **AND** a padded final row that holds only the tail of a parameter value (pure base64url, no `=` or
+  `&`, because the wrap split `state=` mid-value) SHALL also be kept (ogo.co.il dev, 2026-11-22: a
+  26-char state reached the owner and Claude answered "Invalid request format")
+- **AND** a Claude sign-in URL SHALL be served only when its `state` and `code_challenge` are each
+  exactly 43 characters, so a cut link is never shown
+
+#### Scenario: Claude Code's short sign-in link is accepted only when whole
+
+- **WHEN** Claude Code (2.1.330 and later) prints the short sign-in link
+  `https://claude.ai/oauth/authorize?<token>`, with no query parameters
+- **THEN** the pod-agent, the web sign-in button and the CLI-drift probe SHALL treat it as a complete
+  sign-in URL only when the token is exactly 45 base64url characters (a 2-char scope mask followed by
+  the 43-char `code_challenge`), rejoining it first if a narrow pane wrapped it
+- **AND** a shorter token SHALL be refused as a cut link, and the long form keeps its `redirect_uri` /
+  `state` / 43-char rules unchanged
 
 #### Scenario: A reconnect's sign-in prompt survives an autonomous agent
 
@@ -314,6 +329,16 @@ failure if it does not.
 - **THEN** the pod SHALL start `codex login --device-auth` in the `signin-codex` window, report
   success, and serve the NEW device code printed there
 
+#### Scenario: A Codex that is not signed in yet gets ONE login, in its own window (2026-12-01)
+
+- **WHEN** the owner asks for a new Codex link or code (a method switch, "Get a new link", the wizard's stall
+  recovery) while Codex has no credential, so its own window is already running `codex login`
+- **THEN** the pod SHALL restart the login IN Codex's window (respawn with the requested method, scrollback
+  cleared) and SHALL NOT open `signin-codex`: two `codex login`s fight for 127.0.0.1:1455, each new one
+  cancelling the other ("Login cancelled"), so the owner's link died and Codex's window ended a bare shell
+  (dedistock.com). Codex starts in that window the moment the login lands; `/agent/restart` honours
+  `codexLogin` the same way
+
 #### Scenario: A renewal that lands clears a stale "Login expired"
 
 - **WHEN** a relogin lands (the credential expiry moved forward) while the agent's own pane still
@@ -328,6 +353,12 @@ failure if it does not.
 - **THEN** the pod SHALL NOT report needsReauth; and if a flag was raised while the credential file
   never changed, the pod SHALL NOT respawn the agent when it clears (a respawn ends the session and
   claude.ai archives it)
+
+#### Scenario: A Cloudflare block in front of the API is not signed out
+
+- **WHEN** the CLI's error line reads "Please run /login · API Error: 403 Attention Required! | Cloudflare"
+  (a block page, not an auth answer; podway GTM and ogo.co.il prod, 2026-11-13)
+- **THEN** the pod SHALL NOT report needsReauth, so the owner gets no "signed out" notice
 
 #### Scenario: The pod reports one classified sign-in state
 
@@ -351,19 +382,89 @@ failure if it does not.
   bounded time, and SHALL return an error when it does not — a value that was already shown before
   the action does not count
 
-#### Scenario: Renewing the 1-year token does not turn T3 on
-
-- **WHEN** the owner completes a setup-token renewal outside the enable-T3 flow
-- **THEN** the system SHALL NOT start a T3 enable; only the renew-then-T3 wizard SHALL
-
 #### Scenario: Every surface renders the one classified state
 
 - **WHEN** the cockpit agent card, the sign-in wizard, or the dashboard pod card shows an agent's sign-in
 - **THEN** it SHALL derive it from `authState` alone (the raw fields only when it is absent), so the
   surfaces cannot disagree; the wizard SHALL close only on `signed-in` after a not-signed-in frame; one
   wizard SHALL serve both agents (Codex: the device code with a copy button, the OpenAI device page,
-  a countdown, and "Get a new code"); a value from an ended login SHALL NOT be shown; "Renew" SHALL be
-  offered only while T3 drives the pod, and `wrong-mode` SHALL offer the subscription sign-in
+  a countdown, and "Get a new one" inside step 1); a value from an ended login SHALL NOT be shown; no "Renew" (setup-token) action
+  SHALL be offered, and `wrong-mode` SHALL offer the subscription sign-in
+
+#### Scenario: Codex signs in by pasting the link (browser sign-in, 2026-11-10)
+
+- **WHEN** Codex is enabled or signed in again and no device code was asked for
+- **THEN** the pod SHALL run `codex login` in browser mode (`BROWSER=true`, ended after 15 minutes) and serve
+  its ChatGPT authorize link as the sign-in value; the wizard SHALL show the same two steps as Claude:
+  step 1 "Connect ChatGPT" with a warning card "The next page will show an error — that's normal." holding
+  three steps (sign in with ChatGPT; "You'll see an error page like this" with a brand-free HTML drawing of
+  that page — its highlighted address bar reading `127.0.0.1:1455/auth/callback?code=…` (the real redirect),
+  "This site can't be reached" / "127.0.0.1 refused to connect.", described for screen readers; copy its address and come back), and the "Sign in with
+  ChatGPT ↗" button INSIDE that card, below the drawing, so ChatGPT cannot be opened without seeing it
+  (owner, 2026-11-24); step 2 "Paste the link" with a Paste button, a typed fallback and "How do I copy it?"
+- **AND** the pod-agent SHALL accept ONLY `http://127.0.0.1:1455/auth/callback` or
+  `http://localhost:1455/auth/callback` with one `code` and one `state` (or that bare query; any other parameter, such as ChatGPT's `scope`, is ignored and never forwarded), SHALL make
+  one GET to `127.0.0.1:1455/auth/callback` inside the pod with only those two values, SHALL never log
+  the code or the address, and SHALL answer ok, `state_mismatch`, `expired` or `invalid`; the cockpit SHALL
+  say "That link is old — sign in again" for `expired` and "That isn't the link from the page that
+  didn't load" otherwise
+- **AND** a two-option switch at the TOP of the sign-in step (a radiogroup with arrow keys and one tab stop),
+  "With a link" ("No ChatGPT setting needed · an error page opens, you copy its address") | "With a code"
+  ("No error page · turn on Device code login in ChatGPT once"), SHALL replace the old bottom text links;
+  picking "With a code" SHALL start `codex login --device-auth` (the device-code flow below) and "With a
+  link" the browser login; the switch stays visible (disabled) while the chosen login starts
+
+#### Scenario: A phone leads with the Codex device code (2026-11-24)
+
+- **WHEN** the sign-in wizard opens on a touch or narrow screen (`(pointer: coarse), (max-width: 640px)`)
+- **THEN** a reconnect SHALL start the device-code login, and a sign-in that finds the pod's browser link
+  SHALL switch it to a device code once ("Starting sign-in…" meanwhile), because copying an error page's
+  address is hardest on a phone; the switch's "With a link" SHALL start the browser login and stay on it
+- **AND** a computer SHALL keep the browser ("Paste the link") sign-in first
+
+#### Scenario: Starting a Codex sign-in never loses a working login (2026-11-10)
+
+- **WHEN** a Codex sign-in starts (browser or device code) on a pod whose Codex is still signed in, and the
+  owner cancels it, lets it time out, or it fails
+- **THEN** the login SHALL run with a scratch `CODEX_HOME` (`~/.podway/codex-login/<ts>`, mode 700), the live
+  `~/.codex/auth.json` SHALL stay unchanged, and the scratch dir SHALL be removed
+- **AND** only a login that exits 0 and wrote an `auth.json` that parses SHALL replace the live file (tmp +
+  mv, mode 600, the previous one kept as `auth.json.bak`); the live file changing is how the pod sees the
+  login land, as before. (`codex login` deletes `$CODEX_HOME/auth.json` the moment it starts; Claude's
+  login does not, so Claude is unchanged.)
+
+#### Scenario: A pasted Codex link finishes the sign-in and lands back on the pod (2026-11-11)
+
+- **WHEN** the pasted link is accepted and `codex login` answers with a redirect to its own `/success` page
+- **THEN** the pod-agent SHALL load that page once (only a path on the same 127.0.0.1/localhost port, never
+  another host) so `codex login` exits and the new login is swapped in
+- **AND** the cockpit SHALL return to the pod page with "✓ Codex connected"; pairing the ChatGPT app SHALL stay a
+  separate, optional action, and the self-reported paired-device list SHALL be cleared (Codex cannot list its
+  pairings, so devices paired before the new login cannot be vouched for)
+- **AND** a "Sign in"/"Reconnect" tap SHALL show "Starting sign-in…" at once, the wizard SHALL show ONE title,
+  ONE plan line and the interrupt warning once (reconnect only), and SHALL NOT show "That sign-in ended" for a
+  login the owner just started or a link already sent
+- **AND** once the wizard has shown a link or code, a login that ends SHALL show "That sign-in ended" with "Get a
+  new link" — never start another behind the owner's back (that flashed "Starting sign-in…" and swapped the link
+  he had open, dedistock.com 2026-12-01); a dead login found BEFORE any link was shown still restarts at once
+
+#### Scenario: An abandoned Codex reconnect clears (2026-11-11)
+
+- **WHEN** a reconnect's signin window is gone (cancelled, timed out or killed) and the login file did not change
+- **THEN** the pod SHALL stop serving that link and a still-valid login SHALL read signed-in again; a scratch
+  login dir older than an hour (left by a killed login) SHALL be removed by the next login
+
+#### Scenario: Codex sign-in names the setting first-timers miss
+
+- **WHEN** the Codex device code is shown (set-up page or reconnect wizard)
+- **THEN** step 1 SHALL be "Turn on Device code login in ChatGPT (once)" with a button to ChatGPT's security
+  settings (`https://chatgpt.com/#settings/Security`) and the path Settings → Security → Device code login
+  (on a work account, the admin turns it on), linking OpenAI's Codex auth docs; then the code with its copy
+  button, then OpenAI's device page; when the caller offers it, the method switch above the steps shows
+  "With a code" selected and "With a link" switches to the browser sign-in. This matters because with the setting off
+  `codex login --device-auth` polls silently until it times out; after 3 minutes on the same code a
+  "Still waiting?" line SHALL repeat the check and offer a new code (a new code restarts the wait);
+  Claude's sign-in SHALL NOT show either
 
 #### Scenario: A login that ended is not served
 
@@ -503,7 +604,9 @@ when added to an existing pod, reuses it. The connection SHALL NOT self-expire; 
 explicitly. Connecting or reconnecting SHALL install the token on the owner's reachable pods;
 disconnecting SHALL clear it from the owner's reachable pods AND delete the stored connection. The
 fan-out SHALL be best-effort per pod — an unreachable (suspended) pod is skipped rather than failing
-the whole operation. Disconnect and reconnect SHALL be available ONLY in Settings; the launch and
+the whole operation. A pod that does not hold the token (it was launched after the connect without a
+repo picked, or it was unreachable during the fan-out) SHALL receive it before a clone into ~/work
+and whenever its GitHub status is read while the account is connected. Disconnect and reconnect SHALL be available ONLY in Settings; the launch and
 add-to-pod wizards MAY show connection status but SHALL NOT offer disconnect (it is account-wide).
 Self-host is exempt — it connects GitHub in-pod, per pod, with no central account connection.
 
@@ -512,6 +615,13 @@ Self-host is exempt — it connects GitHub in-pod, per pod, with no central acco
 - **WHEN** the owner connects GitHub in Settings
 - **THEN** the token SHALL be installed on each of the owner's reachable pods, and every future pod
   SHALL reuse the same connection without a per-pod sign-in
+
+#### Scenario: A pod launched after the connect, with no repo, can still clone
+
+- **GIVEN** the owner connected GitHub before launching a pod, and launched it without choosing a repo
+- **WHEN** the owner opens the pod's GitHub settings or clones a repo into ~/work
+- **THEN** the account token SHALL be installed on the pod first, so git and gh are authenticated
+  and the clone succeeds
 
 #### Scenario: Disconnect revokes access across pods
 
@@ -676,13 +786,19 @@ The pod-agent SHALL read the pod's auth mode from the pod-spec each time it is n
 - **WHEN** the owner reverts a setup-token pod to subscription
 - **THEN** the next agent start runs the subscription login
 
-### Requirement: Setup-token is only offered when T3 drives the pod
-The Renew (setup-token) flow SHALL be offered only when T3 drives the pod and SHALL NOT enable T3. A
-`wrong-mode` agent SHALL offer only "Sign in with your subscription".
+### Requirement: Setup-token is never offered in the web UI
+The Renew (setup-token) flow was T3-only and was removed with T3 Code (2026-11-26); the web UI SHALL NOT
+offer minting a 1-year token. A `wrong-mode` agent SHALL offer only "Sign in with your subscription".
 
-#### Scenario: T3 switched off
-- **WHEN** T3 is turned off on a setup-token pod
+#### Scenario: A setup-token pod
+- **WHEN** a pod's Claude is on a setup-token login
 - **THEN** Claude shows "Sign in with your subscription", not Renew
+
+#### Scenario: The pod card reads a wrong-mode login as working, not signed out
+- **WHEN** an agent is `wrong-mode` (a setup-token login, which has an expiry date)
+- **THEN** the pod card shows "Needs you" with "Claude — no remote control with this login" and the ribbon
+  "Claude's login can't use remote control. Sign in again to use it from the Claude app." — never
+  "Signed out … about once a month" (test:2, 2026-11-05)
 
 ### Requirement: Sign-in success is verified
 Sign-in, reconnect, renew and revert actions SHALL report success only after the pod reports the target
@@ -691,6 +807,50 @@ Sign-in, reconnect, renew and revert actions SHALL report success only after the
 #### Scenario: A code that does not land
 - **WHEN** the owner submits a code and no usable login appears within the timeout
 - **THEN** the wizard stays open and shows the failure
+
+### Requirement: A pasted sign-in code always reaches the pod, or says why not
+
+The cockpit and the sign-in wizard SHALL send a pasted code through the pod-agent input action over HTTP,
+never through the terminal socket: a phone suspends the tab while the owner is on the Claude page, its
+socket closes, and a closed socket drops input with no error (Android sign-up, 2026-10-15). The action
+types into the window that is asking (the signin window when one is open). When the send fails, the card
+SHALL say "Couldn't send the code to your pod: <reason>" and what to do. A sign-in that does not finish
+SHALL say so instead of silently returning to the paste box.
+
+Each outcome SHALL be one `claude_signin_result` analytics event: `result` success or fail, `agent`, the
+failure `reason` (`send`, `new-link`, `pod`, `timeout`) or the Claude `plan` when known. A failure SHALL
+also go to error capture. No event SHALL carry the code, the link or an email.
+
+#### Scenario: The socket died during the app switch
+- **WHEN** an Android owner opens the sign-in page, the tab's terminal socket closes, and the owner pastes
+  the code and presses Connect (or Paste code)
+- **THEN** the code SHALL reach the pod
+
+#### Scenario: The send fails
+- **WHEN** the pod-agent cannot take the code
+- **THEN** the card SHALL show "Couldn't send the code to your pod" with the reason, and one
+  `claude_signin_result` fail event with reason `send` SHALL be sent
+
+### Requirement: A pasted code gets a result within 30 seconds
+
+After the owner pastes a Claude code (or a Codex link) on the set-up page or in the sign-in wizard, the
+screen SHALL show one result within 30 s: signed in (the flow moves on), a specific failure, or a timeout.
+- **rejected**: a new link arrived, or the pod counted a rejected code — "Claude did not accept that code.
+  Get a new link and sign in again." (Codex: "ChatGPT did not accept that link.")
+- **expired**: the login ended while the code was on its way — "That code expired. Get a new link and sign
+  in again."
+- **timeout**: no answer in 30 s — "That didn't connect. Get a new link and try again."
+A failure shown with the paste box SHALL carry one "Get a new link" button, which starts a fresh login.
+Each paste SHALL fire one event: `paste_ok`, `paste_rejected` (with `reason`) or `paste_timeout`, never with
+the code. These replace the silent 45 s / 90 s fallbacks.
+
+#### Scenario: No answer
+- **WHEN** the owner pastes a code and the pod neither signs in nor rejects it for 30 s
+- **THEN** the card shows "That didn't connect" with "Get a new link", and one `paste_timeout` event is sent
+
+#### Scenario: Claude returns a new link
+- **WHEN** a new sign-in link arrives after the paste
+- **THEN** step 1 shows the new link with "Claude did not accept that code", and one `paste_rejected` event
 
 ### Requirement: Auth changes pass the real-pod e2e gate
 Changes to agent sign-in SHALL pass `scripts/incus/auth-e2e.sh`, which runs every transition for both
@@ -740,3 +900,116 @@ owner per threshold and SHALL respect the owner's reminder-email setting.
 #### Scenario: Reminder emails turned off
 - **WHEN** the owner turned reminder emails off
 - **THEN** no reminder email SHALL be sent, and the dashboard and pod message SHALL continue
+
+### Requirement: Claude can sign in through the pod for networks that block claude.ai
+
+For owners whose network (a company firewall, an ISP) blocks claude.ai, the Claude Connect step SHALL
+offer "Sign in through your pod". This is NOT a region workaround: it exists only for networks that
+block claude.ai. It SHALL exist only behind the `?remote_signin=1` flag, and only for the Claude agent
+(Codex's device code already works from any network).
+
+The flag SHALL work from the FIRST create screen: a `?remote_signin=1` on `/start`, `/dashboard/create`
+or `/dashboard/pods/new` SHALL be carried through the wizard — `/start` forwards it through sign-in
+(its `next`) and into the wizard redirect, and the tab remembers it (sessionStorage) so the gallery hop
+and the sign-in round trip keep it — and the redirect to the new pod's page SHALL carry it. With the
+flag, the Claude sign-in step SHALL BE the pod browser: the viewer SHALL open by itself as soon as the
+step is reached, the link and paste-code steps SHALL NOT be shown, and the step SHALL offer one
+primary "Open sign-in" button to reopen it after a Close. Without the flag nothing changes.
+
+Opening it SHALL start, ON DEMAND, a pod-side Google Chrome (stable, NO automation flags and NO
+remote-debugging port — Google's sign-in refuses an automated browser) on an Xvfb screen sized to the
+viewer in device pixels, with Chrome's window sized in CSS pixels (the screen divided by the device
+scale — `--window-size` is in DIPs) so the page fits the screen; the viewer SHALL lower that scale so the window is at least 500 DIPs wide, because Chrome on Linux never draws a narrower window and a 390-point phone otherwise lost the right side of the page, shared by x11vnc bound to loopback only, and SHALL run `claude auth login` as the pod user
+with `BROWSER` pointed at that Chrome. The CLI opens the sign-in page itself with a localhost
+callback, so the sign-in completes inside the pod with no code to paste. The viewer SHALL reach it
+only through the gateway's owner-authenticated WebSocket `/pods/<id>/remote-signin?w=&h=&s=&tz=&lang=` (same
+auth and ownership checks as the terminal; only the numeric screen params, `stop`, and a `tz` that is an
+IANA zone name / a `lang` that is a BCP-47 tag (bounded length; anything else dropped) are forwarded), which
+pod-agent bridges to the loopback VNC port as binary RFB frames. The viewer SHALL show ONLY the pod's
+Chrome (noVNC's RFB client, no noVNC UI) and a typing box that opens the device's own keyboard and
+sends each change as keys (Enter, Backspace and Tab mapped). The typing box SHALL be a password field
+by default (`autocomplete="current-password"`, so the device's password manager can fill it) with an
+eye toggle to show the text; it never echoes into a visible label. A paste on the pod screen (Cmd/Ctrl+V
+or the browser's paste) SHALL type this device's clipboard text into the pod — the shortcut is kept
+from noVNC, held Ctrl/Meta/Super are released first, line breaks become Return; a paste into the
+typing box flows through it like typing. Right-click is noVNC's own (mouse button 3; two-finger tap or
+long-press on touch).
+
+The pod's Chrome SHALL be an HONEST, complete desktop browser — never a disguise (no fingerprint
+spoofing, no user-agent faking, no automation-hiding, no proxies). Its profile SHALL be PERSISTENT at
+`~/.podway/remote-signin/chrome-profile` (mode 700, owned by the pod user) so cookies and the device
+trust Google/Claude grant survive between sessions; stale `Singleton*` lock files from a killed Chrome
+SHALL be removed before each start, and a new session SHALL wait until the previous session's
+processes are gone. Wiping it is `rm -rf ~/.podway/remote-signin/chrome-profile` on the pod. Chrome
+SHALL render WebGL in software (`--use-angle=swiftshader --enable-unsafe-swiftshader`), hide the
+crash-restore bubble a kill would leave, and start with the viewer's time zone (`TZ`) and language
+(`--lang`) when valid; Xvfb runs at depth 24 with a DPI of 96 × the device scale. The image SHALL bake
+`fonts-liberation fonts-noto-core fonts-noto-color-emoji`. When its socket drops while it is open
+(the phone switched apps or networks) or the page becomes visible again, the viewer SHALL dial again
+by itself — joining the pod's session, or starting a new one if it ended — with no "Start again" step;
+only a run of dials that never connect SHALL stop and offer "Try again". Close SHALL stop the session
+at once (`?stop=1`).
+
+Because it costs ~0.5–0.9 GB while running, the session SHALL stop — SIGTERM to Xvfb, x11vnc, Chrome and
+the login (so Chrome writes its cookies to the profile), SIGKILL to what is left 3 s later; the
+persistent profile is KEPT — when the Claude credential lands (the same
+expiry-moved-forward check a reconnect uses), when the login process exits, when the owner presses Close, when no viewer
+has been connected for 2 minutes (long enough for a phone app switch), and after 10 minutes regardless. The existing pending login is
+not touched: the new credential file is what moves the agent on, exactly as for a pasted code.
+
+Both editions route it through the same gateway code; the Docker (self-host) image bakes Chrome on
+amd64 only.
+
+#### Scenario: Hidden by default
+- **WHEN** the owner opens the Claude Connect step without `?remote_signin=1`
+- **THEN** the link and paste-code steps SHALL be shown and no pod browser offered
+
+#### Scenario: Flag from the first create screen
+- **WHEN** the owner starts at `/dashboard/create?remote_signin=1` (or `/start?…&remote_signin=1`) and creates a pod
+- **THEN** the new pod's page SHALL carry the flag, and its Claude sign-in step SHALL open the pod
+  browser by itself, without the link and paste-code steps
+
+#### Scenario: Leaving and coming back
+- **WHEN** the viewer's socket drops while it is open, within 2 minutes
+- **THEN** the viewer SHALL reconnect to the same pod browser by itself
+
+#### Scenario: Signing in through the pod
+- **WHEN** the owner opens it with the flag and signs in inside the pod's browser
+- **THEN** the credential SHALL land with no code to paste, the pod browser SHALL stop, and the
+  viewer SHALL show "Claude is connected" and close
+
+#### Scenario: Abandoned
+- **WHEN** the owner closes the viewer, or 10 minutes pass
+- **THEN** every process of the session SHALL be gone, and its Chrome profile SHALL be kept for the
+  next session
+
+#### Scenario: Coming back another day
+- **WHEN** the owner opens the pod browser again after an earlier session (even one that was killed)
+- **THEN** Chrome SHALL start on the same profile, with its cookies, and no stale profile lock
+
+#### Scenario: Not the owner
+- **WHEN** an unauthenticated or non-owner client opens `/pods/<id>/remote-signin`
+- **THEN** the gateway SHALL refuse it (401 / 404) and never reach the pod
+
+### Requirement: A blanked Claude login reads as signed out
+
+pod-agent SHALL treat a Claude credential whose tokens were emptied after a rejected refresh
+(`refreshToken` is empty, or `accessToken` is empty with `expiresAt` 0) as expired and not signed in,
+even when `refreshTokenExpiresAt` is still in the future. Claude writes this shape on `invalid_grant`
+and keeps the hard expiry, so the hard expiry alone would report the pod as healthy.
+
+#### Scenario: A rejected refresh
+- **WHEN** the credential has empty tokens and a hard expiry 20 days away
+- **THEN** pod-agent reports the agent as signed out (expired), so the owner is asked to reconnect at once
+
+### Requirement: A renewed Claude login suggests a passkey once
+
+After a Claude login is RENEWED from the cockpit (the reconnect wizard of an expiring or dead login, or a
+1-year token renewal), the cockpit SHALL show one short tip — "Make the next sign-in one tap" — suggesting
+a passkey on the owner's Claude account, with "Add a passkey on claude.ai" (opens claude.ai settings in a
+new tab) and "Not now". Either action SHALL hide the tip for good in that browser. A first-time sign-in and
+a Codex reconnect SHALL NOT show it.
+
+#### Scenario: Tip after a reconnect
+- **WHEN** a Claude reconnect lands and the wizard returns to the cockpit
+- **THEN** the tip SHALL show, and after "Not now" it SHALL be gone and remembered

@@ -75,6 +75,28 @@ restart-attribution path below.
   already-killed one. When the figure is absent or unreadable the field SHALL default to 0 (no hint),
   never blocking the sample.
 
+### Requirement: A pod whose machine stops on its own is started again and reported
+
+When the reconcile sweep finds a pod the record says is `running` but whose machine is stopped, and no
+update/resize owns it and the owner did not suspend it (suspend writes the status itself), the pod crashed —
+for example the box's OOM killer stopped its VM. The gateway SHALL start it again (status `waking`), record a
+`pod_crashed` event ("Stopped unexpectedly — Podway started it again"), and alert ops. It SHALL restart a pod at
+most 3 times an hour; after that it SHALL only alert, so a pod that keeps dying is not thrown back at a full box.
+Before this, the sweep only relabelled the pod "suspended": ogo.co.il prod sat down for 77 minutes with no alert
+(2026-11-15). Self-host behaves the same (a container stopped outside `podway` is started again).
+
+#### Scenario: The box kills a running pod
+- **WHEN** a running pod's VM is stopped by the host and the next sweep sees it stopped
+- **THEN** the pod SHALL be started again within that sweep and ops SHALL get one alert saying so
+
+#### Scenario: A pod keeps dying
+- **WHEN** the same pod stops on its own a fourth time within an hour
+- **THEN** the gateway SHALL NOT start it, SHALL leave it `suspended`, and SHALL alert that it was not restarted
+
+#### Scenario: The owner suspends a pod
+- **WHEN** the owner suspends a running pod
+- **THEN** the sweep SHALL NOT treat it as a crash
+
 ### Requirement: An agent restart the owner did not cause is explained to them, in the session
 
 Any restart of a pod's agent that the owner did not personally initiate SHALL be explained to
@@ -102,6 +124,54 @@ disappearance of their session. The same events SHALL also be recorded in the co
 - **WHEN** an admin action (update or resize) restarts the owner's pod
 - **THEN** the owner SHALL be told, in the session, what happened, so the restart is
   attributable rather than mysterious
+
+### Requirement: One cockpit card per process
+
+When the live health strip shows the dev server's "keeps crashing" card, the incident banner SHALL NOT also
+show "your dev server was restarted" for it: the live card is the current state.
+
+#### Scenario: A crash-looping dev server
+- **WHEN** the dev server is both restarted and then backed off
+- **THEN** the cockpit SHALL show only the live card for it
+
+### Requirement: Owner problems go to the owner, agent problems go to the agent
+
+Pod alerts SHALL be split by who can act (alerts option B, owner 2026-11-15, after crypto sail club's
+`t01-shadow` job produced a red card, a yellow "recovered" banner and a bug report for a job that only
+its agent could fix). A background job the agent added (`repair-gave-up:startup:<slug>`, any slug but
+`dev-server`) is an AGENT problem; it SHALL be classified from the issue id alone, so a pod on an older
+bundle that still reports it as critical is treated the same.
+
+For an agent problem:
+- the Control tab SHALL show nothing and no incident banner SHALL appear: the watchdog's restart of the job
+  (`pod_repaired`, target `startup:<slug>`) is an info timeline line, not a banner, and it is not paged to
+  ops as "agent not running";
+- the agent SHALL get ONE pod message from `podway` (the existing agent-messaging path, routed on
+  reconcile) naming the job, its exit code, its log, and the exact `podway startup restart` /
+  `podway startup remove` commands. Its message id is the dedupe key: built from the issue's `since` (when
+  the job's failing episode began — held through flapping, reset only after the job stayed up 10
+  minutes), so the agent is told once per problem and again only if it recurs after a real fix; a pod on
+  an older bundle (no `since`) is told at most once per UTC day;
+- Admin › Pod health SHALL show it as a quiet grey row: "<job> keeps exiting · Claude was told · <time
+  ago> · nothing for you to do", with no fix button, and no Admin-tab dot;
+- no automatic platform bug report and no owner email.
+
+A repair the owner ran through doctor (`pod_repaired` with `by: doctor`) is planned: an info timeline line,
+never "your agent stopped unexpectedly". History stays in the Activity timeline. Self-host behaves the same:
+the web app, the pod-agent and the reconcile that routes the message are shared by both editions.
+
+#### Scenario: An agent's job exits at once
+- **WHEN** a `podway startup` job keeps exiting and the watchdog backs off
+- **THEN** the Control tab SHALL show no card, no banner SHALL appear, the agent SHALL get one pod message,
+  and Admin › Pod health SHALL show a grey "Claude was told" row
+
+#### Scenario: The job flaps
+- **WHEN** a recovery respawn keeps the job up for a moment and it exits again, over many reconciles
+- **THEN** the agent SHALL still have exactly one message about it
+
+#### Scenario: An older bundle
+- **WHEN** a pod on an older bundle reports `repair-gave-up:startup:<slug>` as critical
+- **THEN** the cockpit, the dashboard card and the ops alert SHALL treat it as an agent problem
 
 ### Requirement: The cockpit activity timeline reads as distinct, self-explanatory lines
 
@@ -228,18 +298,111 @@ in the future) is caught.
 The gateway SHALL read every running pod's `/healthz` every 15 minutes (`PODWAY_FLEET_HEALTH_MS`; only
 when `TELEGRAM_OPS_*` is set) and SHALL send ONE ops Telegram message when a pod newly shows: Claude's
 Remote Control `down` (auto-restore gave up; Codex is not counted), a dead agent or session (2 sweeps
-in a row), scheduled jobs held back more than 2 hours (`jobsOverdueMs`, a new `/healthz` field), the
-pod's own `disk-low`/`disk-critical` issue (under 15% free), or a pod-agent that does not answer (2
-sweeps). It SHALL send one "resolved" message when the problem clears, SHALL NOT repeat an open alert,
-and SHALL NOT resolve anything while the pod does not answer. Pods are named by their owner-given name,
-slug in brackets. Older images without `jobsOverdueMs` skip that check.
+in a row; includes an agent exited to a bare shell, `agent-dead:*`, and one that did not come back after
+an update, `post-update-down:*`), scheduled jobs held back more than 2 hours (`jobsOverdueMs`) — only when the
+pod also reports its `job-held` issue, whose title (the job's name and why) the alert quotes — a disk with
+under 500 MB free (home or system, from `usage`; a pod-agent without `usage` falls back to its critical disk
+issues — above 500 MB the pod's own gc/trim copes, and the same pods paged every few hours), an agent stopped at a
+prompt it cannot answer itself (`agent-menu-stuck:*`, e.g. a permission prompt — one sat 37 hours unseen on
+test:1, 2026-11-14), a failed scheduled job whose one-line notice has waited over 30 minutes to be typed
+into the agent (`job-alert-held`, raised by the pod itself; first sweep), or a pod-agent that does not answer (2 sweeps). It SHALL
+send at most ONE alert per pod per problem per 24 hours, durably (an `ops_alert` pod event, meta.key; a gateway restart or
+a problem that clears and comes back does not page again), SHALL send a "resolved" message only for an alert it sent
+whose problem lasted over 30 minutes, and SHALL NOT resolve anything while the pod does not answer. Pods are named by
+their owner-given name, slug in brackets. Every ops alert (fleet health, frozen, crash, abuse, incident, app
+auto-update, custom domain, web crash, the daily digest) SHALL end with ONE plain "What to do:" line ("Nothing — …"
+when Podway handles it) and no runbook paths: the owner reads them on a phone (ops-alert-noise, 2026-12-02). Older images without `jobsOverdueMs` skip that check. Held-back jobs SHALL NOT alert while no agent on the pod
+is signed in (`authState.state === "signed-in"`, or `authed` from images without `authState`): only chat jobs
+are ever held back, and with no agent they wait for one rather than being overdue.
 
 #### Scenario: Remote Control restore gives up
 
 - **WHEN** a pod's Claude `rcState` becomes `down`
 - **THEN** ops gets one message naming the pod and the problem, and no repeat while it stays down
 
+#### Scenario: A flapping disk pages once a day
+
+- **WHEN** a pod's disk drops under 500 MB free, recovers, and drops again 4 hours later, and the gateway restarts
+- **THEN** ops gets one message that day, ending with a "What to do:" line
+
+#### Scenario: Jobs overdue without a name stay silent
+
+- **WHEN** a pod reports `jobsOverdueMs` over 2 hours but no `job-held` issue (an older pod-agent)
+- **THEN** no alert is sent; with `job-held`, the alert quotes its title
+
+#### Scenario: A chat job on a pod without an agent does not page
+
+- **WHEN** an app pod with no Claude/Codex signed in reports `jobsOverdueMs` over 2 hours
+- **THEN** no jobs-overdue alert is sent
+
 #### Scenario: A problem clears
 
 - **WHEN** the same pod reads healthy again
 - **THEN** ops gets one "resolved" message
+
+
+### Requirement: Problems Podway fixed itself go in one daily digest
+
+The gateway SHALL send one ops digest at 08:00 UTC of the last 24 hours: unplanned warn-severity events, plus
+the problems Podway fixed by itself — a frozen pod it force-restarted (`pod_auto_restarted`) and a pod that
+stopped on its own and was started again (`pod_crashed`, meta.restarted). Those two SHALL NOT alert one by one;
+a crashed pod NOT started again (the hourly restart cap) SHALL alert at once, once per pod per 24 hours. An
+empty window sends nothing.
+
+#### Scenario: A crash Podway recovered
+- **WHEN** a pod stops on its own and Podway starts it again
+- **THEN** no ops alert is sent, and the next 08:00 UTC digest lists it under the pod's name
+### Requirement: A pod whose health service keeps dying is flagged for a resize
+
+When a pod's `oom_killed` events for `podway-agent.service` reach 3 within 24 hours, the control plane
+SHALL record ONE `pod_agent_oom_repeated` event (meta: kills), at most one per 24 hours, classified as a
+critical unplanned incident with a resize action, and alert admins like any critical incident. Cloud
+only: self-host has no control-plane incident path. Kills of other processes SHALL NOT count.
+
+#### Scenario: The pod-agent is killed three times
+
+- **WHEN** a pod reports three OOM kills of `podway-agent.service` in one day
+- **THEN** one critical "keeps running out of memory — resize it" incident is recorded, and a fourth kill
+  that day records no second one
+
+### Requirement: A pod reports its CPU and disk use on /healthz
+
+The pod-agent's `/healthz` SHALL include `usage`: CPU % (busy across all vCPUs, from the sampler's newest
+tick — the cgroup quota when the pod is CPU-limited; steal time, which the host gave to other VMs, SHALL NOT
+count as busy), RAM used/total in MB (total minus MemAvailable; on a cgroup-limited pod, memory.current minus
+inactive_file against memory.max), and disk used/total in MB for `/home/dev` (sampled) and `/` (one statfs
+per read; null when unreadable), or `null` before the first sample. Disk SHALL be computed like `df`: total =
+used + space available to a normal user (root-reserved blocks excluded), and the `/home/dev/.swapfile` SHALL
+be left out of both used and total. The disk-low/critical and memory-low/critical issues SHALL use these same
+readings. No new process,
+timer or pod-to-host call is added: the backoffice reads it on the fleet health sweep it already makes
+(one `/healthz` per running pod, cached 30 s), and the provider bounds every number at the trust
+boundary (CPU 0–100, disk and RAM non-negative and finite). A pod-agent
+that predates `usage` reaches pods by bundle; until then the field is absent and every view SHALL show
+"—", never 0. The same sanitizer SHALL keep `memPressurePct` (bounded 0–100).
+
+#### Scenario: A pod on an older bundle
+- **WHEN** a running pod's `/healthz` has no `usage`
+- **THEN** its CPU and Disk cells on /admin/pods show "—" and it is in no usage-based view because of them
+
+#### Scenario: A hostile pod reports nonsense
+- **WHEN** `/healthz` reports `cpuPct: 1e300` and a negative disk size
+- **THEN** the backoffice sees CPU 100% and disk 0, never the raw values
+
+### Requirement: The sampler records per-core CPU
+
+Each metric sample SHALL carry `cpuCores` — busy % (integer, 0–100) per vCPU from the `cpuN` lines of
+`/proc/stat`, as the delta since the previous tick — when the pod is NOT under a cgroup `cpu.max` quota
+(there `cpuN` is the host's cores and would contradict the per-pod total). The field is optional: the
+warm-up tick, a core-count change between ticks, and older pod-agents omit it. The rollup SHALL fold it
+to the per-core peak of each bucket, like `cpuPct`, skipping samples that lack it. `/metrics?windowMs=`
+accepts any positive window and serves it at the finest tier that covers it.
+
+#### Scenario: A 4-vCPU pod with one busy core
+- **WHEN** the sampler ticks while core 0 is busy and the rest idle
+- **THEN** the sample's `cpuCores` reads e.g. `[90, 3, 2, 1]` alongside the aggregate `cpuPct`
+
+#### Scenario: A cgroup-limited self-host pod
+- **WHEN** the pod has a `cpu.max` quota
+- **THEN** its samples carry no `cpuCores`
+

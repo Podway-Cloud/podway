@@ -1,0 +1,58 @@
+# HeyForm stack for an app-pod, after upstream's compose (docker-compose.development.yml + the self-hosting
+# docs): the app, MongoDB and Redis. MongoDB is the official image (it carries mongodump/mongorestore for the
+# engine's snapshots) and Redis replaces the KeyDB of older upstream docs (same protocol; queues only).
+# Docker is provided by the pod image with its data-root on the persistent /home/dev volume, so the volumes
+# survive a pod restart AND an image update. `restart: unless-stopped` brings all three back on every boot.
+services:
+  heyform:
+    image: ${HEYFORM_IMAGE}
+    restart: unless-stopped
+    # The cockpit preview forwards ONLY port 3000 → map HeyForm's 9157 onto 3000.
+    ports: [ "3000:9157" ]
+    volumes: [ "uploads:/app/packages/server/static/upload" ]
+    environment:
+      # The pod's address (links, cookies). Setup writes it from `podway preview`.
+      APP_HOMEPAGE_URL: ${APP_HOMEPAGE_URL:?APP_HOMEPAGE_URL missing from .env}
+      # Nobody signs up: the owner's account is made at setup, others join only by a workspace invite link.
+      APP_DISABLE_REGISTRATION: "true"
+      # No mail on the pod: an emailed verification code would lock every new account out.
+      VERIFY_USER_EMAIL: "false"
+      # podway-gateway is the one proxy in front; the rate limiter keys on the visitor it reports.
+      TRUST_PROXY: "1"
+      # Signs sessions, encrypts form tokens and stored integration credentials. Generated per pod.
+      SESSION_KEY: ${SESSION_KEY:?SESSION_KEY missing from .env}
+      FORM_ENCRYPTION_KEY: ${FORM_ENCRYPTION_KEY:?FORM_ENCRYPTION_KEY missing from .env}
+      INTEGRATION_ENCRYPTION_KEY: ${INTEGRATION_ENCRYPTION_KEY:?INTEGRATION_ENCRYPTION_KEY missing from .env}
+      MONGO_URI: mongodb://mongo:27017/heyform
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+    depends_on:
+      mongo:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+  mongo:
+    image: mongo:8.0.20
+    restart: unless-stopped
+    command: [ "mongod", "--quiet", "--bind_ip_all" ]
+    volumes: [ "mongo-data:/data/db" ]
+    healthcheck:
+      test: [ "CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/27017" ]
+      interval: 5s
+      timeout: 30s
+      start_period: 0s
+      start_interval: 1s
+      retries: 30
+  redis:
+    image: redis:7.4.12-alpine
+    restart: unless-stopped
+    command: [ "redis-server", "--appendonly", "yes" ]
+    volumes: [ "redis-data:/data" ]
+    healthcheck:
+      test: [ "CMD", "redis-cli", "ping" ]
+      interval: 5s
+      retries: 15
+volumes:
+  uploads: {}
+  mongo-data: {}
+  redis-data: {}

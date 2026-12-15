@@ -1,0 +1,62 @@
+---
+title: Sizes and billing
+description: Pod sizes, monthly prices, the free pod, the signup credit, and cancelling.
+---
+
+{/* Sources (checked 2026-11-24): packages/shared/src/tiers.ts (POD_TIERS, SUSPENDED_USD, SIGNUP_CREDIT_CENTS);
+    lib/free-offer.ts (FREE_OFFER); lib/pricing-catalog.ts ("Unlimited bandwidth"); lib/claude-plan-faq.ts and
+    app/business/business-hero.tsx ("from $20/month" Claude plan); components/connect-agent.tsx (ChatGPT
+    Plus, Pro or Business for Codex). */}
+
+Each pod has a size. You pay a flat monthly price per pod, by size. There are no usage meters and no
+bandwidth charges.
+
+| Size | CPU | Memory | Disk | Price |
+| --- | --- | --- | --- | --- |
+| Mini | 1 vCPU | 1 GB | 6 GB | $4 / month |
+| Small | 2 vCPU | 2 GB | 12 GB | $7 / month |
+| Medium | 2 vCPU | 4 GB | 24 GB | $12 / month |
+| Large | 4 vCPU | 8 GB | 48 GB | $22 / month |
+| XL | 6 vCPU | 16 GB | 96 GB | $42 / month |
+
+A vCPU is a virtual processor core. A suspended pod costs $1 a month, whatever its size.
+
+## Your AI plan is separate
+
+- **App pods** need no AI plan.
+- **Workspace pods** use your own Claude Pro or Max plan, from $20 a month, paid to Anthropic.
+- **Codex** uses your own ChatGPT Plus, Pro or Business plan, paid to OpenAI.
+
+Podway adds no markup on AI use.
+
+## Free pod and credit
+
+- **During early access, one Small pod is free.** New accounts add a card to start their free pod; the free
+  pod is not charged.
+- **Add a card to create more pods**, and you get $15 of credit. Credit is spent first; your card is
+  charged only when it runs out.
+- If you resize your free pod above Small, it is billed at the full price of its new size. If you
+  also run another pod of Small or smaller, that pod becomes your free one.
+
+The create page shows the price (or "Free") before you confirm.
+
+## Changing size
+
+Use **Change** next to **Size** on the pod's **Settings** tab. Resizing restarts the pod. Disk only
+grows: a pod resized down keeps its larger disk.
+
+On a self-hosted install there are no prices; pods are sized against your own machine.
+
+## Cancelling and refunds
+
+There is no contract. To cancel a pod, delete it (**Delete this pod** on its **Admin** tab), and
+billing for it stops at once. If you keep other paid pods, the unused part of its month comes back as
+credit on your next invoice. Deleting your last paid pod ends your subscription, and you are not
+charged again. To keep a pod's data without paying full price, suspend it instead ($1 a month).
+
+Removing your card does not delete your pods. If a payment fails, nothing is lost: see
+[If a payment fails](/docs/billing/payment-failed). For what each account can run, see
+[Limits](/docs/billing/limits). Before you leave, see [Your data and leaving](/docs/core-concepts/your-data).
+
+For a refund, or any question about pricing or a charge, email
+[support@podway.io](mailto:support@podway.io).

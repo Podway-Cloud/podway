@@ -30,6 +30,10 @@
       "types": "./dist/crypto.d.ts",
       "default": "./dist/crypto.js"
     },
+    "./boxes": {
+      "types": "./dist/boxes.d.ts",
+      "default": "./dist/boxes.js"
+    },
     "./tiers": {
       "types": "./dist/tiers.d.ts",
       "default": "./dist/tiers.js"
@@ -41,6 +45,22 @@
     "./pane": {
       "types": "./dist/pane.d.ts",
       "default": "./dist/pane.js"
+    },
+    "./pod-operation": {
+      "types": "./dist/pod-operation.d.ts",
+      "default": "./dist/pod-operation.js"
+    },
+    "./codex-callback": {
+      "types": "./dist/codex-callback.d.ts",
+      "default": "./dist/codex-callback.js"
+    },
+    "./wake-schedule": {
+      "types": "./dist/wake-schedule.d.ts",
+      "default": "./dist/wake-schedule.js"
+    },
+    "./relay-health": {
+      "types": "./dist/relay-health.d.ts",
+      "default": "./dist/relay-health.js"
     }
   },
   "scripts": {

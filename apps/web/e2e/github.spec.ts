@@ -21,8 +21,9 @@ test.describe("github → clone into ~/work", () => {
     await scriptPodGithub(slug, { gh: true, workEmpty: true });
 
     await page.goto(`/dashboard/pods/${slug}/github`);
-    // Connected → the inline repo list; pick the repo directly (no dropdown to open).
-    const option = page.getByRole("option", { name: /octocat\/hello-world/i });
+    // Connected → the repo field; open its sheet and pick the repo (picking closes the sheet).
+    await page.getByRole("button", { name: /choose a repository/i }).click({ timeout: 20_000 });
+    const option = page.getByRole("radio", { name: /octocat\/hello-world/i });
     await expect(option).toBeVisible({ timeout: 20_000 });
     await option.click();
     await page.getByRole("button", { name: /clone to ~\/work/i }).click();
@@ -41,7 +42,8 @@ test.describe("github → clone into ~/work", () => {
     await scriptPodGithub(slug, { gh: true, workEmpty: false });
 
     await page.goto(`/dashboard/pods/${slug}/github`);
-    const option = page.getByRole("option", { name: /octocat\/hello-world/i });
+    await page.getByRole("button", { name: /choose a repository/i }).click({ timeout: 20_000 });
+    const option = page.getByRole("radio", { name: /octocat\/hello-world/i });
     await expect(option).toBeVisible({ timeout: 20_000 });
     await option.click();
     await page.getByRole("button", { name: /clone to ~\/work/i }).click();

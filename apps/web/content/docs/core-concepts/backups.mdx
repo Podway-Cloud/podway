@@ -1,0 +1,47 @@
+---
+title: Backups and restores
+description: What Podway backs up, how long copies are kept, and how to get something back.
+---
+
+{/* Sources (checked 2026-11-23): scripts/incus/backup-to-storagebox.sh + podbay-backup.timer (nightly, restic,
+    keep 7 daily / 4 weekly, live box config confirms 7/4); packages/provider/src/incus/http-client.ts
+    HOME_SNAPSHOTS (daily, 7d) and provider.ts protectHome (before update and resize);
+    environments/_shared/app-admin/app-admin.sh (app snapshots, rollback, restore);
+    openspec/specs/control-plane "Automatic app updates". */}
+
+Every pod has three layers of protection. The first two run on their own; the third is for apps.
+
+## The nightly off-site copy
+
+Every night, Podway copies each pod's home folder to separate storage, away from the server your pod
+runs on. That covers your files, databases, app data and the agent's login. The copy is encrypted. Podway keeps
+the last 7 daily copies and 4 weekly ones, so you can go back about a month.
+
+Things that can be downloaded again are left out: app images and package caches.
+
+## Daily restore points on the server
+
+Podway also takes a daily snapshot of the pod's home folder. A snapshot is a frozen copy of the
+folder at one moment, also called a restore point. Each one is kept for 7 days. It takes an extra one right before every pod update and every resize. If a snapshot fails,
+the update or resize does not go ahead.
+
+## App snapshots before every upgrade
+
+App pods save the app's database, data and settings before every app upgrade. That includes the
+weekly [automatic update](/docs/hosting-an-app#what-podway-does-for-you) and any upgrade you asked for.
+If the new version fails its health check, the old version and its data come back on their own. For
+the weekly update, you get an email either way. These snapshots live on the pod, so the nightly copy
+includes them.
+
+## Getting something back
+
+- **An app's data, from before an upgrade:** if you connected Claude or Codex, ask the AI admin to
+  restore a snapshot. It saves the current state first, so nothing is lost for good.
+- **Files or a whole pod, from the nightly copy or a restore point:** email
+  [support@podway.io](mailto:support@podway.io) with the pod's name and the day you want. Podway does
+  the restore for you. There is no restore button yet.
+
+A restore takes you back in time: anything written after that copy is not in it.
+
+Still push code to GitHub, and export data that would be costly to lose. A copy you hold yourself
+does not depend on anyone else.

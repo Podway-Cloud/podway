@@ -1,0 +1,144 @@
+apiVersion: podway/v0
+name: dolibarr
+
+# APP (the "Apps" tab): a self-hosted OSS app Podway DEPLOYS and KEEPS UPDATED for the user. The pod
+# runs the app with `docker compose` (Docker is baked into the cloud pod-base image); the agent is its
+# always-on admin. Hand-written env from upstream's examples/with-cron: the official dolibarr/dolibarr
+# image, a cron container on the same image (scheduled jobs), MariaDB. LICENSE: GPL-3.0 (unmodified image).
+# minSize s, measured 2026-11-22 (scratch pods, no agent running): Mini (934 MB) passes the smoke but uses
+# 626 MB idle with 72 MB swapped and peaks at 624 MB + 151 MB swap under a signed-in load (no room for the
+# agent); Small (1940 MB) idle 710 MB, peak 763 MB (39%), no swap (dolibarr ~80 MB, mariadb ~110, cron ~12).
+kind: app
+minSize: s
+
+metadata:
+  title: "Dolibarr"
+  # Short line adapted from the project's own README (https://github.com/Dolibarr/dolibarr).
+  description: "ERP and CRM for small businesses: customers, quotes, invoices, stock."
+  descriptionLong: >-
+    Dolibarr runs the business side of a small company or freelancer in one place: customers, suppliers and contacts, quotes, orders, invoices and payments, products and stock, projects, and much more, each a module you turn on when you need it. On Podway the admin account is created for you, the web installer is locked, and nobody can sign up: you add each user yourself.
+  # Official mark (Dolibarr/dolibarr htdocs/theme/dolibarr_256x256_color.png).
+  logo: dolibarr.png
+  author: podway
+  sourceUrl: https://github.com/Dolibarr/dolibarr
+  siteUrl: https://www.dolibarr.org
+  tags: [erp, crm, invoicing, business, oss]
+
+base:
+  devcontainer: .devcontainer/devcontainer.json
+
+agents: [claude-code, codex]
+shared: [universal]
+
+# First-party, trusted env: the agent runs docker compose + the maintenance engine unprompted.
+permissions:
+  mode: bypassPermissions
+
+network:
+  policy: full
+
+lifecycle: always-on
+
+preview: private
+
+# ADMIN_PASSWORD: Podway makes it at pod creation (Secrets tab). The image's install creates the `admin`
+# login from it at first start; setup then stores it the way Dolibarr's own installer would. A pod without
+# the secret gets a local random one in .env.
+secrets:
+  - key: ADMIN_PASSWORD
+    description: "Dolibarr sign-in password (login: admin). Change it in Dolibarr after you sign in."
+    generate: true
+    signIn: { user: admin }
+
+# DB_PASSWORD, DOLI_INSTANCE_UNIQUE_ID (the key Dolibarr encrypts stored passwords with; upstream's fallback
+# is a PUBLIC value) and DOLI_CRON_KEY are GENERATED once per pod into ~/work/.env, so they survive every
+# restart and upgrade. DOLI_URL_ROOT (dolibarr_main_url_root) is the pod's address.
+setup:
+  - >-
+    if [ ! -f .env ]; then
+    printf 'DOLIBARR_IMAGE=%s\nADMIN_PASSWORD=%s\nDB_PASSWORD=%s\nDOLI_INSTANCE_UNIQUE_ID=%s\nDOLI_CRON_KEY=%s\nDOLI_URL_ROOT=%s\n' "dolibarr/dolibarr:24.0.3" "${ADMIN_PASSWORD:-$(openssl rand -hex 12)}" "$(openssl rand -hex 24)" "$(openssl rand -hex 32)" "$(openssl rand -hex 24)" "$(U=$(podway preview 2>/dev/null | grep -o 'https://[^ )]*' | head -1); U="${U%/}"; echo "${U:-http://localhost:3000}")" > .env;
+    chmod 600 .env; fi
+  - chmod +x bin/app-admin.sh start.sh
+  - APP_ADMIN_DIR="$PWD" bin/app-admin.sh deploy
+  # The image installed before Apache started: it made `admin` from ADMIN_PASSWORD and wrote install.lock,
+  # which shuts install.php. But it skips what Dolibarr's own installer (install/step5.php) sets, so the
+  # password sits as an unsalted md5. Set those constants (bcrypt hashes, no clear-text copy, a random
+  # payment-link token) and store ADMIN_PASSWORD again with Dolibarr's own setPassword; then PROVE it: one
+  # user only, install.php refuses, and a real sign-in with ADMIN_PASSWORD reaches a signed-in page.
+  # The password goes in on stdin, never on a command line. Anything fails: the app is stopped.
+  - >-
+    PW="$(sed -n 's/^ADMIN_PASSWORD=//p' .env)"; J="$(mktemp)";
+    [ -n "$PW" ] && printf '%s\n' "$PW" | docker compose -p dolibarr exec -T dolibarr php -r
+    '$pw = rtrim(stream_get_contents(STDIN), "\n"); define("NOSESSION", 1); require "/var/www/html/master.inc.php";
+    require_once DOL_DOCUMENT_ROOT."/core/lib/admin.lib.php"; require_once DOL_DOCUMENT_ROOT."/user/class/user.class.php";
+    dolibarr_set_const($db, "DATABASE_PWD_ENCRYPTED", "1", "chaine", 0, "", 0); dolibarr_set_const($db, "MAIN_SECURITY_HASH_ALGO", "password_hash", "chaine", 0, "", 0);
+    if (!getDolGlobalString("PAYMENT_SECURITY_TOKEN")) dolibarr_set_const($db, "PAYMENT_SECURITY_TOKEN", bin2hex(random_bytes(12)), "chaine", 0, "", 0);
+    $u = new User($db); if ($u->fetch(0, "admin") <= 0 || empty($u->admin) || !is_string($u->setPassword($u, $pw, 0, 1, 1))) exit(1);
+    $r = $db->fetch_object($db->query("SELECT COUNT(*) AS n, MAX(pass) AS clear, MAX(pass_crypted) AS h FROM ".MAIN_DB_PREFIX."user"));
+    if ($r->n != 1 || $r->clear !== null || !password_verify($pw, $r->h)) exit(2);'
+    && docker compose -p dolibarr exec -T dolibarr test -f /var/www/documents/install.lock
+    && curl -s http://localhost:3000/install/index.php | grep -q "disabled for security"
+    && T="$(curl -s -c "$J" http://localhost:3000/index.php | grep -o 'name="token" value="[^"]*"' | head -1 | cut -d'"' -f4)"
+    && printf '%s' "$PW" | curl -s -b "$J" -c "$J" -o /dev/null -d "token=$T&actionlogin=login&loginfunction=loginfunction&username=admin" --data-urlencode password@- http://localhost:3000/index.php
+    && curl -s -b "$J" http://localhost:3000/user/list.php | grep -q "logout.php"
+    && { rm -f "$J"; echo "dolibarr: admin ready, installer locked"; }
+    || { rm -f "$J"; docker compose -p dolibarr stop dolibarr cron; echo "dolibarr: could not lock the installer or set up the admin, app stopped (a stranger must never reach install.php or a default login)"; false; }
+
+kickoff: |
+  You are the always-on ADMIN for this person's own Dolibarr, an ERP and CRM for small businesses
+  (customers, suppliers, quotes, orders, invoices, payments, products, stock, projects). It runs on THIS
+  pod with `docker compose` and is served on the pod's preview (port 3000). Keep it running, keep its
+  data safe, and keep it up to date WITHOUT ever breaking it.
+
+  What is already true when you start (the env's setup ran at first boot):
+  - Docker is installed from the pod image; its data-root is on /home/dev, so the data survives a pod
+    restart AND an image update. The stack is ~/work/compose.yaml: `dolibarr` (the web app), `cron`
+    (the same image, runs Dolibarr's scheduled jobs every 5 minutes) and `mariadb`, all
+    `restart: unless-stopped`. Generated PDFs and attachments are in the `documents` volume.
+  - ~/work/.env holds the image tag, the admin password, the database password, DOLI_INSTANCE_UNIQUE_ID,
+    DOLI_CRON_KEY and DOLI_URL_ROOT. NEVER commit or echo it. NEVER change DOLI_INSTANCE_UNIQUE_ID:
+    Dolibarr encrypts stored passwords with it (the engine refuses a change).
+  - The maintenance engine is ~/work/bin/app-admin.sh. Always run it with `APP_ADMIN_DIR=~/work`.
+
+  How it is locked (keep it this way, it is on purpose):
+  - The web installer (/install) is shut by documents/install.lock, and ~/work/start.sh refuses to
+    start Apache without it. Never delete install.lock by hand: on an upgrade start.sh lets the image
+    migrate the database before anything is served, then the lock is back.
+  - The only account is the admin: login `admin`; the password is the ADMIN_PASSWORD secret. Dolibarr
+    has no public sign-up. Its public pages (membership sign-up, tickets, online payment, event
+    registration, the REST API) stay off until their module is turned on. Before turning one on, tell
+    the owner that anyone with the address can then use that page, and do it only if they want it.
+  - DOLI_URL_ROOT is the address used in links in emails and PDFs. If the owner adds a custom domain,
+    set DOLI_URL_ROOT in ~/work/.env and `docker compose -p dolibarr up -d` (the config is rewritten
+    when the containers are recreated).
+  - Adding a person: Users & Groups > New user in Dolibarr, then give them only the rights they need.
+
+  First turn:
+  1. Confirm health: `APP_ADMIN_DIR=~/work bin/app-admin.sh status` and open the preview. If it is up,
+     tell the owner their Dolibarr is live and give them the preview link.
+  2. Give the first sign-in in plain words: open the address, login `admin`; the password is the
+     ADMIN_PASSWORD secret. Send the Secrets-tab link (`cockpit:` from `podway info`, plus `?tab=secrets`),
+     where they click Reveal. Suggest they change the password (top right > their card) after signing in.
+  3. Dolibarr asks for the company first. Ask for the company name and country (it sets taxes and
+     legal defaults), then which areas they need now (e.g. third parties, invoices, products, stock,
+     projects), and turn on only those modules in Home > Setup > Modules. Keep it to 1-2 sharp questions.
+
+  Ongoing duties:
+  - LOG every change you make to the app (config, modules, fixes, restarts): `APP_ADMIN_DIR=~/work bin/app-admin.sh log "<what>" "<who asked / why>" "<how to undo>"`. The engine logs its own snapshots, upgrades and restores; ~/work/admin-log.md is the owner's record. On Mondays a script job cleans up (podway schedule "App upkeep": old images, old snapshots, Postgres vacuum) and a report job asks you to report to the owner (podway schedule "Weekly app report").
+  - Email: the pod sends no mail until the owner gives an SMTP server (Home > Setup > Emails). Say so
+    when they first want to email an invoice.
+  - BEFORE ANY UPGRADE run `APP_ADMIN_DIR=~/work bin/app-admin.sh check-upgrade` and follow its ADVICE (SAFE / WAIT / REVIEW / RISKY = ask the owner). Tell the owner in plain words why you upgrade now or wait.
+  - BACKUPS before any risky change: `APP_ADMIN_DIR=~/work bin/app-admin.sh snapshot` (a database dump
+    plus the documents and custom-module volumes).
+  - UPGRADES: NEVER just `docker compose pull`. Use
+    `APP_ADMIN_DIR=~/work bin/app-admin.sh safe-upgrade <tag>` — it snapshots, pulls, health-checks and
+    AUTO-ROLLS-BACK code AND data if the new version is unhealthy. Apply only upgrades you class as SAFE.
+    After it, check the version in Home > Setup > About and that no migration error is left in
+    documents/migration_error.html; if the migration failed, restore the snapshot.
+  - RESTORE: if anything is unhealthy, OR the owner reports a quiet break after an upgrade (app up, a
+    feature broken), restore the pre-upgrade snapshot: `bin/app-admin.sh restore <snapshot-dir>`. It
+    saves the CURRENT state as a fresh snapshot first. Tell the owner data written since the upgrade is
+    kept in that fresh snapshot.
+
+  END EVERY TURN ORIENTED: one line — "Dolibarr: <up/updating> · modules: <on> · data: <backed-up when> · next: <thing>".
+  Lead; only pause at real forks (a risky upgrade, deleting data, turning on a public page).

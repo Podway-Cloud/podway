@@ -8,5 +8,14 @@ services:
     # The cockpit preview forwards ONLY port 3000 → map the app's internal 80 onto 3000.
     ports: [ "3000:80" ]
     volumes: [ "data:/data" ]
+    # No public sign-up: the pod's address can become public (custom domain). The owner makes their
+    # account by inviting their own email from /admin (ADMIN_TOKEN_HASH = an Argon2 hash of the
+    # ADMIN_TOKEN pod secret), then registering it; with no SMTP an invited email may register.
+    environment:
+      SIGNUPS_ALLOWED: "false"
+      ADMIN_TOKEN: ${ADMIN_TOKEN_HASH:-}
+      # The login/admin limiters key on this header. podway-gateway sets X-Real-IP to the trusted visitor
+      # address and drops any client-sent one, so it cannot be forged (and is not the shared gateway IP).
+      IP_HEADER: X-Real-IP
 volumes:
   data: {}

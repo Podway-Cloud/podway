@@ -13,7 +13,7 @@ export default function robots(): MetadataRoute.Robots {
         userAgent: "*",
         allow: "/",
         // Auth-gated + internal surfaces: nothing to index, and some are per-user.
-        disallow: ["/dashboard/", "/admin/", "/api/", "/preview/", "/dev-harness/", "/new", "/pending", "/pods/"],
+        disallow: ["/dashboard/", "/admin/", "/api/", "/preview/", "/dev-harness/", "/new", "/pending", "/pods/", "/for/"],
       },
     ],
     sitemap: "https://podway.io/sitemap.xml",

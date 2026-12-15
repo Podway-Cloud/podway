@@ -1,7 +1,9 @@
 "use client";
 
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
+import { Search } from "lucide-react";
 import AppCard, { type CardEntry } from "@/components/app-card";
+import { Input } from "@/components/ui/input";
 
 const SCROLL_KEY = "catalog-apps-scroll-y";
 
@@ -29,8 +31,14 @@ function setScrollTop(c: HTMLElement | Window, y: number): void {
  * row (owner call). On card click we save the scroll position, and restore it on mount, so returning
  * from a launch (browser Back) lands at the same place in the grid instead of the top.
  */
-export default function AppsGrid({ apps, enabled, publicRef }: { apps: CardEntry[]; enabled: boolean; publicRef?: string }) {
+export default function AppsGrid({ apps, enabled, publicRef, freeGb = null }: { apps: CardEntry[]; enabled: boolean; publicRef?: string; freeGb?: number | null }) {
   const ref = useRef<HTMLUListElement>(null);
+  // A plain text filter over name + description (QA F21: 40+ cards, no way to find one).
+  const [q, setQ] = useState("");
+  const needle = q.trim().toLowerCase();
+  const shown = needle
+    ? apps.filter((a) => `${a.title} ${a.name} ${a.description ?? ""}`.toLowerCase().includes(needle))
+    : apps;
   useEffect(() => {
     let y: number | null = null;
     try {
@@ -70,16 +78,32 @@ export default function AppsGrid({ apps, enabled, publicRef }: { apps: CardEntry
     // available space shrinks (the dashboard content area is narrower than the viewport when a side
     // panel is open). `min(100%, …)` keeps a single column from overflowing on a phone. This replaces
     // fixed sm/lg breakpoints, which ignored the real container width and kept cropping card text.
-    <ul
-      ref={ref}
-      onClickCapture={saveScroll}
-      className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,320px),1fr))] gap-4"
-    >
-      {apps.map((a) => (
-        <li key={a.name}>
-          <AppCard entry={a} enabled={enabled} variant="app" publicRef={publicRef} />
-        </li>
-      ))}
-    </ul>
+    <div className="flex flex-col gap-4">
+      <div className="relative max-w-sm">
+        <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" aria-hidden />
+        <Input
+          type="search"
+          value={q}
+          onChange={(e) => setQ(e.target.value)}
+          placeholder={`Search ${apps.length} apps`}
+          aria-label="Search apps"
+          className="pl-9"
+        />
+      </div>
+      {shown.length === 0 && (
+        <p className="text-sm text-muted-foreground">No app matches “{q.trim()}”.</p>
+      )}
+      <ul
+        ref={ref}
+        onClickCapture={saveScroll}
+        className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,320px),1fr))] gap-4"
+      >
+        {shown.map((a) => (
+          <li key={a.name}>
+            <AppCard entry={a} enabled={enabled} variant="app" publicRef={publicRef} freeGb={freeGb} />
+          </li>
+        ))}
+      </ul>
+    </div>
   );
 }

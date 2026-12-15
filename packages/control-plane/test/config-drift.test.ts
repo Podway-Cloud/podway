@@ -1,5 +1,7 @@
 import { describe, it, expect, beforeEach } from "vitest";
 import path from "node:path";
+import os from "node:os";
+import { promises as fs } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { PodService } from "../src/service.js";
 import { InMemoryPodStore } from "../src/store.js";
@@ -86,5 +88,34 @@ describe("reconcile — auto-sync config on drift", () => {
     await provider.sleep(rec.id);
     await svc.reconcile(rec.id);
     expect(provider.refreshConfigCalls).toHaveLength(0);
+  });
+
+  // The env tree is baked into the gateway image, so the sweep must not re-read + re-parse it for every
+  // running pod on every pass (~10-15% of gateway CPU, 2026-12-04 profile). It reuses the resolved layer;
+  // an explicit refresh (or a new process) resolves fresh.
+  it("reuses the resolved layer across sweeps instead of re-reading the env from disk", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "pb-cfgcache-"));
+    const envDir = path.join(root, "plain");
+    await fs.mkdir(path.join(envDir, ".claude"), { recursive: true });
+    await fs.writeFile(path.join(envDir, "podway.yaml"), "apiVersion: podway/v0\nname: plain\nbase:\n  image: ubuntu:24.04\n");
+    const rule = path.join(envDir, ".claude", "CLAUDE.md");
+    await fs.writeFile(rule, "v1\n");
+    svc = new PodService(provider, store, { environmentsRoot: root });
+    const rec = await svc.launchPod("u1", "plain", { size: "s" });
+    await svc.provisionPending();
+    await store.update(rec.id, { sessionUrl: "wss://mock/session" });
+    await svc.reconcile(rec.id); // baseline
+    const baseline = (await store.get(rec.id))!.configHash;
+
+    await fs.writeFile(rule, "v2\n"); // only a new process / explicit refresh may see this
+    await svc.reconcile(rec.id);
+    expect(provider.refreshConfigCalls).toHaveLength(0);
+    expect((await store.get(rec.id))!.configHash).toBe(baseline);
+
+    // A fresh service (= a gateway deploy, or a test resetting the cache) resolves from disk again.
+    const fresh = new PodService(provider, store, { environmentsRoot: root });
+    await fresh.reconcile(rec.id);
+    expect(provider.refreshConfigCalls).toHaveLength(1);
+    expect((await store.get(rec.id))!.configHash).not.toBe(baseline);
   });
 });

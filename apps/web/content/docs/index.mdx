@@ -1,72 +1,57 @@
 ---
 title: Podway documentation
-description: Learn what Claude can accomplish with a persistent cloud computer and how to stay in control of the work.
+description: Podway gives you a private cloud computer, a pod, that runs 24/7. Host a ready-made app on it, or let an AI agent build and run your project.
 ---
 
-Podway gives Claude a computer of its own: a private cloud workspace with your project, tools, data,
-and running services. You work from the official Claude desktop or mobile app. The pod keeps the
-workspace available when the conversation pauses or your laptop closes.
+{/* Sources (checked 2026-11-24): openspec/specs/dashboard "An app pod opens on its running app; Claude is
+    optional"; lib/claude-plan-faq.ts; components/first-pod-picker.tsx ("Start my workspace", popular apps);
+    components/codex-pair-panel.tsx (Codex runs in the ChatGPT app). */}
 
-Start with the result you want. Claude handles the machinery inside the pod.
+A **pod** is a private cloud computer for one project. It has its own files, a Postgres database and
+a web address. It runs around the clock, so your app stays up and work goes on after you close your
+laptop.
+
+## Two ways to use Podway
+
+**Host an app.** Pick a ready-made open-source app, such as Ghost, Umami or Vaultwarden. Podway
+installs it and keeps it running. It checks the app every 5 minutes and applies safe updates each
+week. You use the app in your browser. You don't need a Claude plan. See
+[Hosting an app](/docs/hosting-an-app).
+
+**Build with an AI agent.** Start a workspace pod. Claude Code (or OpenAI's Codex) runs on it. You
+describe the result you want, and the AI does most of the setup: it installs what the project needs,
+starts it, checks it and sends you the link. You talk to it from the Claude app on your phone or
+computer (or the ChatGPT app for Codex). This needs your own Claude Pro or Max plan, from $20 a month,
+paid to Anthropic. See [Get started](/docs/getting-started).
+
+You can mix both. An app pod can get an AI admin later, if you connect your own Claude or ChatGPT
+plan.
 
 <Cards>
-  <Card
-    title="Set up your first pod"
-    description="Create a workspace, sign Claude in, and continue in the official Claude app."
-    href="/docs/getting-started"
-  />
-  <Card
-    title="See what Claude can do"
-    description="Run a full project, keep services alive, research, automate work, and recover failures."
-    href="/docs/capabilities"
-  />
-  <Card
-    title="Give Claude recurring work"
-    description="Schedule briefs, source checks, reports, and monitors that use the same project context."
-    href="/docs/automation/scheduled-work"
-  />
-  <Card
-    title="Open the result"
-    description="Ask Claude for a private live link, then share it only when you are ready."
-    href="/docs/connectivity/previews"
-  />
+  <Card title="Get started" description="Create your account and your first pod." href="/docs/getting-started" />
+  <Card title="Hosting an app" description="What Podway does for an app, with or without AI." href="/docs/hosting-an-app" />
+  <Card title="Your app's address" description="Preview link, public or private, your own domain." href="/docs/connectivity/previews" />
+  <Card title="Sizes and billing" description="What each size costs and what is free." href="/docs/billing" />
 </Cards>
 
-## How to think about Podway
+## What the AI can do in a pod
 
-You talk to Claude. Claude works inside the pod. Podway keeps the computer and its supporting pieces
-available.
+- Set up a project and run it with its database, workers and other services.
+- Keep those services running after a crash or a restart.
+- Give you a link to the running app, and put it on your own domain.
+- Run jobs on a schedule, like a morning brief or a nightly data sync.
+- Ask another of your pods to do something and report back.
+- Reach websites that block cloud servers, through your own connection ([Relay](/docs/connectivity/web-access-and-relay)).
 
-| Your role | Claude's role | Podway's role |
-| --- | --- | --- |
-| Describe the result, constraints, and approvals | Build, configure, run, check, and explain | Keep the workspace, session, services, schedules, and access controls working |
+Some examples of what to ask:
 
-You should not need to operate the machine day to day. Ask Claude for an outcome such as:
+> Get this project running with its database and worker. Check the main flow and send me the link.
 
-> Get this project running with its database and worker. Verify the main flow and send me a private
-> link when it is ready.
+> Every weekday at 08:30 my time, check these sources and tell me only what changed.
 
-> Every weekday morning, check these sources and update the brief. Tell me only when something
-> meaningfully changed.
+## What stays your decision
 
-> Ask my documentation pod whether this feature is covered. Bring back its answer, but do not
-> publish anything.
-
-Use the Podway dashboard when you want to add secrets, change preview access, inspect health and
-resources, update the pod, or suspend it.
-
-<Callout title="Private alpha">
-  Podway is evolving quickly. The docs call out important limits and features that depend on a
-  particular environment or deployment. When the live pod differs from a page, ask Claude to check
-  the pod's current capabilities before it acts.
-</Callout>
-
-## Start with what you want to do
-
-- **Create your first workspace:** [Get started](/docs/getting-started)
-- **Understand the possibilities:** [What Claude can do in a pod](/docs/capabilities)
-- **Work from desktop or phone:** [Claude on desktop and mobile](/docs/claude-apps)
-- **Run a full application:** [Services and databases](/docs/automation/services-and-processes)
-- **Give Claude recurring work:** [Scheduled work and monitors](/docs/automation/scheduled-work)
-- **Connect a project account:** [Secrets and access](/docs/core-concepts/secrets)
-- **Run Podway on your own hardware:** [Self-hosting](/docs/self-hosting)
+The AI has a free hand inside its pod. It still asks you before anything leaves the pod: pushing
+code, publishing, sending messages, spending money or changing an outside account. Only you can add
+secrets, make an app public, resize, or delete a pod. New to the words here? See the
+[Glossary](/docs/reference/glossary).

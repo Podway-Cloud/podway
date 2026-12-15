@@ -28,6 +28,13 @@
   .links {
     justify-content: flex-start;
     flex-wrap: wrap;
-    gap: 10px 18px;
+    gap: 0 18px;
+  }
+
+  /* 44 px tap targets on a phone (QA F18: the links were 21 px tall). */
+  .links a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
   }
 }

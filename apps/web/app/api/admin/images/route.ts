@@ -89,6 +89,8 @@ export async function POST(req: Request): Promise<Response> {
       sizeBytes: typeof body.sizeBytes === "number" ? body.sizeBytes : null,
       builtBy: typeof body.builtBy === "string" ? body.builtBy : null,
       builtAt: typeof body.builtAt === "string" ? new Date(body.builtAt) : null,
+      // The app bundle this image carries (fast-ship-loop D4); only a well-formed content id is kept.
+      bundleId: typeof body.bundleId === "string" && /^[0-9a-f]{16}$/.test(body.bundleId) ? body.bundleId : null,
       promote,
     });
     log.info("image_recorded", { digest, env: row.env, toSha: row.toSha, promote });

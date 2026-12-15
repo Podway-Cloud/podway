@@ -112,9 +112,9 @@ describe("DunningService.evaluateOwner (the rule)", () => {
     const db = await freshDb();
     await db.insert(user).values({ id: "ins", name: "ins", email: "ins@example.com", freeOffer: "selfhst-insider" });
     const noCard = new DunningService(db, fakeBilling({ ins: { creditCents: 0, hasCard: false } }), fakePods([]));
-    expect(await noCard.evaluateOwner("ins", [pod("p1", "ins", "s")])).toEqual({ delinquent: false, amountDueCents: 0 });
+    expect(await noCard.evaluateOwner("ins", [pod("p1", "ins", "s")])).toMatchObject({ delinquent: false, amountDueCents: 0 });
     // Small + Medium, no card: owes only the Medium ($12), not the Small.
-    expect(await noCard.evaluateOwner("ins", [pod("p1", "ins", "s"), pod("p2", "ins", "m")])).toEqual({
+    expect(await noCard.evaluateOwner("ins", [pod("p1", "ins", "s"), pod("p2", "ins", "m")])).toMatchObject({
       delinquent: true,
       amountDueCents: 1200,
     });
@@ -124,19 +124,40 @@ describe("DunningService.evaluateOwner (the rule)", () => {
     expect((await tile.evaluateOwner("tile", [pod("p1", "tile", "s")])).delinquent).toBe(false);
   });
 
-  it("grandfathered early access: the first Mini stays free for life, even with a card; ending early access only affects NEW accounts", async () => {
+  it("grandfathered early access: the first Small stays free for life, even with a card; ending early access only affects NEW accounts", async () => {
     const db = await freshDb();
     await db.insert(user).values({ id: "ea", name: "ea", email: "ea@example.com", createdAt: new Date("2026-10-01T00:00:00Z") });
     await db.insert(user).values({ id: "late", name: "late", email: "late@example.com", createdAt: new Date("2027-02-01T00:00:00Z") });
-    // Carded, a payment failed, no credit: the Mini is not on the bill — only the Small ($7) is owed.
+    // Carded, a payment failed, no credit: the free Small is not on the bill — only the Mini ($4) is owed.
     const billing = fakeBilling({ ea: { creditCents: 0, hasCard: true, openInvoice: true }, late: { creditCents: 0, hasCard: true, openInvoice: true } });
     const svc = new DunningService(db, billing, fakePods([]));
-    expect(await svc.evaluateOwner("ea", [pod("p1", "ea", "mini"), pod("p2", "ea", "s")])).toEqual({ delinquent: true, amountDueCents: 700 });
+    expect(await svc.evaluateOwner("ea", [pod("p1", "ea", "mini"), pod("p2", "ea", "s")])).toMatchObject({ delinquent: true, amountDueCents: 400 });
     vi.stubEnv("PODWAY_EARLY_ACCESS_ENDED_AT", "2027-01-01T00:00:00Z");
     try {
-      // Early access ended: the early account keeps its free Mini; an account created after pays for both.
-      expect((await svc.evaluateOwner("ea", [pod("p1", "ea", "mini"), pod("p2", "ea", "s")])).amountDueCents).toBe(700);
+      // Early access ended: the early account keeps its free Small; an account created after pays for both.
+      expect((await svc.evaluateOwner("ea", [pod("p1", "ea", "mini"), pod("p2", "ea", "s")])).amountDueCents).toBe(400);
       expect((await svc.evaluateOwner("late", [pod("p1", "late", "mini"), pod("p2", "late", "s")])).amountDueCents).toBe(1100);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("free pod needs a card (PODWAY_FREE_POD_NEEDS_CARD_FROM): a new no-card account has no free budget; with a card its Small is still free", async () => {
+    const db = await freshDb();
+    await db.insert(user).values({ id: "old", name: "old", email: "old@example.com", createdAt: new Date("2026-12-01T00:00:00Z") });
+    await db.insert(user).values({ id: "new", name: "new", email: "new@example.com", createdAt: new Date("2026-12-20T00:00:00Z") });
+    vi.stubEnv("PODWAY_FREE_POD_NEEDS_CARD_FROM", "2026-12-13T00:00:00Z");
+    try {
+      const noCard = new DunningService(db, fakeBilling({ old: { creditCents: 0, hasCard: false }, new: { creditCents: 0, hasCard: false } }), fakePods([]));
+      // The no-card budget alone (no early-access pod in play): before the cutoff it covers a Mini…
+      vi.stubEnv("PODWAY_EARLY_ACCESS_ENDED_AT", "2026-11-01T00:00:00Z");
+      expect((await noCard.evaluateOwner("old", [pod("p1", "old", "mini")])).delinquent).toBe(false);
+      // …after it, no card means no budget: the Mini is owed.
+      expect((await noCard.evaluateOwner("new", [pod("p1", "new", "mini")])).delinquent).toBe(true);
+      vi.stubEnv("PODWAY_EARLY_ACCESS_ENDED_AT", "");
+      // With a card on file the free Small is not on the bill.
+      const carded = new DunningService(db, fakeBilling({ new: { creditCents: 0, hasCard: true, openInvoice: true } }), fakePods([]));
+      expect(await carded.evaluateOwner("new", [pod("p1", "new", "s")])).toMatchObject({ delinquent: false, amountDueCents: 0 });
     } finally {
       vi.unstubAllEnvs();
     }
@@ -169,6 +190,48 @@ describe("DunningService.evaluateOwner (the rule)", () => {
     const svc = new DunningService(db, fakeBilling({}), fakePods([]));
     // mini $4 + m $12 + xl $42 = $58
     expect(svc.amountDueCents([pod("a", "u", "mini"), pod("b", "u", "m"), pod("c", "u", "xl")])).toBe(5800);
+  });
+});
+
+describe("PODWAY_BILLING_MOCK_CHARGES — no account is penalized (owner, 2026-12-14)", () => {
+  afterEach(() => {
+    delete process.env.PODWAY_BILLING_MOCK_CHARGES;
+  });
+
+  it("mock ON: a delinquent-by-rule account opens no grace clock, gets no email, is never suspended", async () => {
+    process.env.PODWAY_BILLING_MOCK_CHARGES = "1";
+    const db = await freshDb();
+    await seedUser(db, "u1");
+    const pods = [pod("p1", "u1", "m")];
+    const emails: DunningEmailInfo[] = [];
+    let t = Date.UTC(2026, 0, 1);
+    const svc = new DunningService(db, fakeBilling({ u1: { creditCents: 0, hasCard: true, openInvoice: true } }), fakePods(pods), {
+      now: () => t,
+      sendEmail: async (i) => void emails.push(i),
+    });
+    await svc.sweep();
+    t += (DUNNING_GRACE_DAYS + 1) * DAY;
+    await svc.sweep();
+    expect(emails).toHaveLength(0);
+    expect(pods[0].status).toBe("running");
+    expect(await db.select().from(billingDelinquencies)).toHaveLength(0);
+  });
+
+  it("mock ON: an account already suspended for non-payment is restored to good standing", async () => {
+    const db = await freshDb();
+    await seedUser(db, "u1");
+    const pods = [pod("p1", "u1", "m")];
+    let t = Date.UTC(2026, 0, 1);
+    const svc = new DunningService(db, fakeBilling({ u1: { creditCents: 0, hasCard: false } }), fakePods(pods), { now: () => t });
+    await svc.sweep();
+    t += (DUNNING_GRACE_DAYS + 1) * DAY;
+    await svc.sweep();
+    expect(pods[0].status).toBe("suspended"); // mock off: the safety net works as before
+    process.env.PODWAY_BILLING_MOCK_CHARGES = "1";
+    const res = await svc.sweep();
+    expect(res.resolved).toBe(1);
+    expect(pods[0].nonpaymentSuspendedAt).toBeNull();
+    expect(await db.select().from(billingDelinquencies)).toHaveLength(0);
   });
 });
 
@@ -212,7 +275,7 @@ describe("DunningService.sweep (the clock)", () => {
     expect(emails[1].graceDay).toBe(2);
   });
 
-  it("suspends the account's pods only after the full grace period", async () => {
+  it("suspends the account's pods only after the full grace period — never its free pod", async () => {
     const db = await freshDb();
     await seedUser(db, "u1");
     const pods = [pod("p1", "u1", "m"), pod("p2", "u1", "s")];
@@ -227,7 +290,8 @@ describe("DunningService.sweep (the clock)", () => {
     t += DUNNING_GRACE_DAYS * DAY; // now day 8 (> 7)
     const res = await svc.sweep();
     expect(res.suspended).toBe(1);
-    expect(pods.every((p) => p.status === "suspended")).toBe(true);
+    // The Medium is owed and suspended; the early-access free Small is not on the bill, so it keeps running.
+    expect(pods.map((p) => p.status)).toEqual(["suspended", "running"]);
     const rows = await db.select().from(billingDelinquencies).where(eq(billingDelinquencies.ownerId, "u1"));
     expect(rows[0]?.suspendedAt).not.toBeNull();
   });

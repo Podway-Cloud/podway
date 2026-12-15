@@ -1,0 +1,36 @@
+---
+title: Limits
+description: What one account and one pod can do, in one place.
+---
+
+{/* Sources (checked 2026-11-24): apps/web/lib/account-limits.ts (freePodTaken: no card and no credit = one
+    pod; CARDED_RAM_GB ceiling); packages/shared/src/tiers.ts (XL is the largest size); lib/pricing-catalog.ts
+    ("Unlimited bandwidth"); connectivity/previews.mdx (one exposed port, one domain per pod);
+    automation/scheduled-work.mdx (agent runs at most hourly); core-concepts/pods.mdx (update hold ≤ 24 h);
+    openspec/specs/agent-messaging (own account only); no pod sharing exists in the schema (single owner). */}
+
+## Your account
+
+- **One free pod per account** (see [Sizes and billing](/docs/billing)). More pods need a card or
+  credit.
+- **With a card**, there is a ceiling on the total memory of your running pods. It guards against a
+  surprise bill from a mistake.
+- **One owner per pod.** Pods can't be shared with a teammate yet. Others can use your app through
+  its public link, but only you see the dashboard.
+
+## Each pod
+
+- **Biggest size:** XL, with 6 vCPU, 16 GB of memory and 96 GB of disk ([sizes](/docs/billing)).
+- **Disk only grows.** Resizing down keeps the larger disk.
+- **One web address.** Each pod has one preview link. It shows whatever the pod serves on port 3000
+  (one "door" for web traffic). Other ports are not reachable from outside.
+- **One custom domain** per pod. A bare domain and its `www` name count as one.
+- **No bandwidth charges.** Web traffic to and from your pod is not billed.
+
+## Running work
+
+- **AI-run scheduled jobs** run at most once an hour. Plain scripts can run as often as every minute.
+  See [Scheduled jobs](/docs/automation/scheduled-work).
+- **An update hold** keeps automatic updates away from a long job for at most 24 hours.
+- **Messages between pods** only travel inside your own account.
+- **Apps** run only on podway.io, not on a self-hosted install.

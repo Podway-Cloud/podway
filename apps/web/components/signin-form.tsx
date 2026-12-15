@@ -1,8 +1,9 @@
 "use client";
 
 import { useState, type FormEvent } from "react";
+import { KeyRound } from "lucide-react";
 import { authClient } from "@/lib/auth-client";
-import { track } from "@/lib/track";
+import { track, markSigninStart } from "@/lib/track";
 import styles from "@/app/signin/signin.module.css";
 
 /** A strong, copy-pasteable password from the browser CSPRNG (no ambiguous chars). */
@@ -21,9 +22,13 @@ export default function SignInForm({
   ownerExists = true,
   ownerEmail = "owner@localhost",
   hasGoogle = false,
+  passkey = false,
   setupNote,
+  authError,
 }: {
   next: string;
+  /** Cloud: better-auth's error code when a social sign-in came back refused or cancelled (`?error=`). */
+  authError?: string;
   /** Self-host edition: email+password owner instead of the GitHub button. */
   oss?: boolean;
   /** OSS only: does an owner credential exist yet? false ⇒ first-run SETUP, true ⇒ LOGIN. */
@@ -32,13 +37,15 @@ export default function SignInForm({
   ownerEmail?: string;
   /** Cloud: also offer "Continue with Google" (only when Google OAuth is configured). */
   hasGoogle?: boolean;
+  /** Passkey sign-in is enabled on this install (isPasskeyEnabled): offer "Sign in with a passkey". */
+  passkey?: boolean;
   /** Cloud: one line naming the app the visitor is setting up (from `next`), e.g. "free during early access". */
   setupNote?: string;
 }) {
   if (oss) {
-    return <OwnerForm next={next} setup={!ownerExists} ownerEmail={ownerEmail} />;
+    return <OwnerForm next={next} setup={!ownerExists} ownerEmail={ownerEmail} passkey={passkey && ownerExists} />;
   }
-  return <CloudForm next={next} hasGoogle={hasGoogle} setupNote={setupNote} />;
+  return <CloudForm next={next} hasGoogle={hasGoogle} passkey={passkey} setupNote={setupNote} authError={authError} />;
 }
 
 /** GitHub octocat mark (inherits the button's text colour). */
@@ -62,10 +69,56 @@ function GoogleIcon() {
   );
 }
 
-/** Cloud: social sign-in — GitHub, plus Google when it's configured. */
-function CloudForm({ next, hasGoogle, setupNote }: { next: string; hasGoogle: boolean; setupNote?: string }) {
-  const [busy, setBusy] = useState<null | "github" | "google">(null);
+/** "Sign in with a passkey" (passkey-signin). Only for an existing account: a first-time visitor signs up
+ * with GitHub/Google and adds a passkey in Settings. A cancelled browser prompt shows nothing. */
+function PasskeyButton({ next, disabled }: { next: string; disabled?: boolean }) {
+  const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  async function go() {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    track("sign_in_initiated", { provider: "passkey" });
+    try {
+      const r = await authClient.signIn.passkey();
+      if (r?.error) {
+        // Browsers report "cancelled" and "no passkey here" the same way (NotAllowedError), so one calm line.
+        setError("Passkey sign-in did not finish. No passkey for Podway yet? Use GitHub or Google, then add one in Settings.");
+        setBusy(false);
+        return;
+      }
+      window.location.assign(next);
+    } catch {
+      setBusy(false);
+    }
+  }
+  return (
+    <>
+      <button
+        className={`${styles.oauthButton} ${styles.oauthPasskey}`}
+        type="button"
+        disabled={disabled || busy}
+        onClick={go}
+        data-testid="signin-passkey"
+      >
+        <KeyRound aria-hidden="true" />
+        <span>{busy ? "Waiting for your passkey…" : "Sign in with a passkey"}</span>
+      </button>
+      {error && <p className={styles.error} aria-live="polite">{error}</p>}
+    </>
+  );
+}
+
+/** Cloud: social sign-in — GitHub, plus Google when it's configured. */
+function CloudForm({ next, hasGoogle, passkey, setupNote, authError }: { next: string; hasGoogle: boolean; passkey: boolean; setupNote?: string; authError?: string }) {
+  const [busy, setBusy] = useState<null | "github" | "google">(null);
+  const [error, setError] = useState<string | null>(
+    authError === "account_not_linked"
+      ? "This email already has a Podway account, but the address isn't verified on both sides, so we didn't connect them. Sign in the way you did the first time."
+      : authError
+        ? `Sign-in did not finish (${authError.slice(0, 64)}). Please try again.`
+        : null,
+  );
   const label = (p: "github" | "google") => (p === "github" ? "GitHub" : "Google");
 
   async function start(provider: "github" | "google") {
@@ -73,8 +126,11 @@ function CloudForm({ next, hasGoogle, setupNote }: { next: string; hasGoogle: bo
     setBusy(provider);
     setError(null);
     track("sign_in_initiated", { provider });
+    markSigninStart(provider);
     try {
-      const result = await authClient.signIn.social({ provider, callbackURL: next });
+      // A refused or cancelled sign-in comes back here with `?error=` (sign_in_result + a message), not to
+      // better-auth's bare error page.
+      const result = await authClient.signIn.social({ provider, callbackURL: next, errorCallbackURL: `/signin?next=${encodeURIComponent(next)}` });
       if (result.error) {
         setError(`${label(provider)} sign-in could not start. Please try again.`);
         setBusy(null);
@@ -94,6 +150,7 @@ function CloudForm({ next, hasGoogle, setupNote }: { next: string; hasGoogle: bo
       </p>
 
       <div className={styles.oauthButtons} aria-busy={Boolean(busy)}>
+        {passkey && <PasskeyButton next={next} disabled={Boolean(busy)} />}
         <button
           className={`${styles.oauthButton} ${styles.oauthGithub}`}
           type="button"
@@ -119,8 +176,7 @@ function CloudForm({ next, hasGoogle, setupNote }: { next: string; hasGoogle: bo
       <p className={styles.error} aria-live="polite">{error}</p>
 
       <p className={styles.footnote}>
-        Approved accounts go straight to your dashboard; new requests are reviewed for access.
-        Sign-in is separate from repository access and Claude/Codex.
+        Signing in here only creates your Podway account. You connect GitHub and Claude separately, later.
       </p>
       <p className={styles.legal}>
         By continuing you agree to our <a href="/terms">Terms</a> and{" "}
@@ -131,7 +187,7 @@ function CloudForm({ next, hasGoogle, setupNote }: { next: string; hasGoogle: bo
 }
 
 /** Self-host: first-run owner SETUP or normal LOGIN (email + password). */
-function OwnerForm({ next, setup, ownerEmail }: { next: string; setup: boolean; ownerEmail: string }) {
+function OwnerForm({ next, setup, ownerEmail, passkey }: { next: string; setup: boolean; ownerEmail: string; passkey: boolean }) {
   const [email, setEmail] = useState(ownerEmail);
   const [password, setPassword] = useState("");
   const [generated, setGenerated] = useState(false);
@@ -179,6 +235,11 @@ function OwnerForm({ next, setup, ownerEmail }: { next: string; setup: boolean; 
           : "Enter your owner password to continue."}
       </p>
 
+      {passkey && (
+        <div className={styles.oauthButtons}>
+          <PasskeyButton next={next} disabled={busy} />
+        </div>
+      )}
       <form className={styles.authForm} onSubmit={submit} aria-busy={busy}>
         <div className={styles.field}>
           <label className={styles.fieldLabel} htmlFor="owner-email">Email</label>

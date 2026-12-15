@@ -1,7 +1,7 @@
 import { cn } from "@/lib/utils";
 
 /**
- * The header row shared by the full-page phase views (T3Enabling / PodUpdating / PodSuspended):
+ * The header row shared by the full-page phase views (PodUpdating / PodSuspended):
  * a status dot, the pod title, and an uppercase status pill — identical markup that had drifted
  * across three copies (0audit UI-drift #6). One tone map keeps the dot + pill in lockstep; `enable`
  * and `warning` pulse (an in-progress phase), `muted` is a static neutral (a resting phase).

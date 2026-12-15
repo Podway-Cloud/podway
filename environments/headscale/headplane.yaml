@@ -1,0 +1,31 @@
+# Headplane (the web admin at /admin) for a Podway pod, from upstream's config.example.yaml (v0.8.2).
+# Read-only in the container. base_url, cookie_secret and the Headscale API key come from compose
+# (HEADPLANE_* overrides from ~/work/.env).
+server:
+  host: "0.0.0.0"
+  port: 3000
+  base_url: "http://localhost:3000"
+  cookie_secure: true
+  cookie_max_age: 86400
+  data_path: "/var/lib/headplane"
+  # Sign-in is Caddy's (admin + ADMIN_PASSWORD on /admin). Headplane trusts the Remote-User header
+  # Caddy sets; it is reachable only on the stack's own Docker network (no published port), and
+  # Caddy overwrites any identity header a client sends.
+  proxy_auth:
+    enabled: true
+    user_header: "Remote-User"
+    allowed_cidrs:
+      - "10.0.0.0/8"
+      - "172.16.0.0/12"
+      - "192.168.0.0/16"
+
+headscale:
+  url: "http://headscale:8080"
+  # Shown read-only in the UI (mounted :ro). The policy is a read-only file too (policy.mode: file).
+  config_path: "/etc/headscale/config.yaml"
+
+integration:
+  agent:
+    enabled: false
+  docker:
+    enabled: false

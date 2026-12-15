@@ -8,3 +8,8 @@ services:
     # The cockpit preview forwards ONLY port 3000 → map the app's internal 8080 onto 3000.
     ports: [ "3000:8080" ]
     volumes: [ "./glance.yml:/app/config/glance.yml:ro" ]
+    # glance.yml's `auth:` block reads these: the dashboard needs a sign-in (user admin). Glance itself
+    # has no login unless that block is set, and refuses to start if a variable is missing.
+    environment:
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?ADMIN_PASSWORD is empty - refusing to start without a login}
+      GLANCE_SECRET_KEY: ${GLANCE_SECRET_KEY:?GLANCE_SECRET_KEY is empty}

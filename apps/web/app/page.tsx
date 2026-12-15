@@ -2,6 +2,8 @@ import type { Metadata } from "next";
 import { headers } from "next/headers";
 import AgentComputerLanding from "./landing-agent-computer";
 import AgentHomeLanding from "./landing-agent-home";
+import BusinessLanding from "./business/business-landing";
+import { metadata as businessMetadata } from "./business/page";
 import LandingExperimentExposure from "./landing-experiment-client";
 import OutcomesLanding from "./landing-outcomes";
 import SelfhostLanding from "./selfhost/selfhost-landing";
@@ -80,9 +82,17 @@ const acquisitionJsonLd = {
 // Title/description/OG follow the landing actually served on this request (the live split, or the
 // promote switch) — link previews and search snippets must describe what the visitor sees.
 export async function generateMetadata(): Promise<Metadata> {
-  return (await isSelfhostHomepageEnabled()) || (await assignedVariant()) === "selfhost"
-    ? selfhostLandingMetadata("https://podway.io/")
-    : acquisitionMetadata;
+  if (await isSelfhostHomepageEnabled()) return selfhostLandingMetadata("https://podway.io/");
+  const variant = await assignedVariant();
+  if (variant === "selfhost") return selfhostLandingMetadata("https://podway.io/");
+  if (variant === "business") {
+    return {
+      ...businessMetadata,
+      alternates: { canonical: "https://podway.io/" },
+      openGraph: { ...businessMetadata.openGraph, url: "https://podway.io/" },
+    };
+  }
+  return acquisitionMetadata;
 }
 
 async function assignedVariant(): Promise<LandingVariant> {
@@ -126,7 +136,9 @@ export default async function Home() {
   // rides on the exposure's `item`, so no variant/migration change; read it per item in SQL.
   const visitor = (await headers()).get(ACTIVE_LANDING_EXPERIMENT.requestHeaders.visitor) ?? "";
   const upkeepHero = variant === "selfhost" && /[13579bdf]$/i.test(visitor);
-  const landing = variant === "selfhost"
+  const landing = variant === "business"
+    ? <BusinessLanding user={user} />
+    : variant === "selfhost"
     ? <SelfhostLanding user={user} hero={upkeepHero ? "upkeep" : undefined} />
     : variant === "agent-home"
     ? <AgentHomeLanding user={user} />

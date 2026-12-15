@@ -1,0 +1,69 @@
+# LibreChat stack for an app-pod: the app (api, which also serves the web UI), MongoDB and Meilisearch.
+# Upstream's RAG services (rag_api + pgvector, for chatting with files) are left out to fit a Small pod.
+# Docker's data-root is on the persistent /home/dev volume, so the named volumes survive a pod restart AND
+# an image update. `restart: unless-stopped` brings the stack back on every boot.
+services:
+  api:
+    image: ${LIBRECHAT_IMAGE}
+    restart: unless-stopped
+    depends_on: [ mongodb, meilisearch ]
+    # The cockpit preview forwards ONLY port 3000 → map the app's internal 3080 onto 3000.
+    ports: [ "3000:3080" ]
+    volumes:
+      - ./librechat.yaml:/app/librechat.yaml:ro
+      - uploads:/app/uploads
+      - images:/app/client/public/images
+      - data:/app/data
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "3080"
+      MONGO_URI: "mongodb://mongodb:27017/LibreChat"
+      MEILI_HOST: "http://meilisearch:7700"
+      MEILI_MASTER_KEY: ${MEILI_MASTER_KEY:?MEILI_MASTER_KEY is empty}
+      SEARCH: "true"
+      DOMAIN_CLIENT: ${MAIN_URL:-http://localhost:3000}
+      DOMAIN_SERVER: ${MAIN_URL:-http://localhost:3000}
+      NO_INDEX: "true"
+      # Express "trust proxy" hop count, so req.ip is the visitor (the login limiter and IP bans key on
+      # it). The app's socket peer is podway-gateway, which REPLACES X-Forwarded-For with exactly the
+      # trusted visitor address (Fly-Client-IP from Fly's proxy; the socket peer on self-host), so one
+      # trusted hop is right. Before the gateway did that (2026-11-17) this had to be 3, and a client-sent
+      # X-Forwarded-For sat at the front of the chain. More than 1 now trusts nothing real.
+      TRUST_PROXY: "1"
+      # No public sign-up and no first-visitor admin: LibreChat makes the FIRST account ADMIN, so setup
+      # creates admin@example.com from ADMIN_PASSWORD right after the first deploy, and registration is
+      # closed from the very first start. New people get an account from the admin, never a sign-up form.
+      ALLOW_REGISTRATION: "false"
+      ALLOW_SOCIAL_REGISTRATION: "false"
+      ALLOW_SOCIAL_LOGIN: "false"
+      ALLOW_PASSWORD_RESET: "false"
+      ALLOW_EMAIL_LOGIN: "true"
+      # Generated once per pod by setup and kept in .env. LibreChat would otherwise make throwaway ones.
+      CREDS_KEY: ${CREDS_KEY:?CREDS_KEY is empty}
+      CREDS_IV: ${CREDS_IV:?CREDS_IV is empty}
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is empty}
+      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?JWT_REFRESH_SECRET is empty}
+      OPENROUTER_KEY: ${OPENROUTER_API_KEY:-user_provided}
+      # One api process per pod: lets LibreChat's scheduler start without Redis.
+      SCHEDULES_SINGLE_PROCESS: "true"
+  mongodb:
+    image: mongo:8.0.20
+    restart: unless-stopped
+    # Only reachable inside the compose network (no ports). A small WiredTiger cache for a Small pod.
+    command: mongod --noauth --wiredTigerCacheSizeGB 0.25
+    volumes: [ "mongo:/data/db" ]
+  meilisearch:
+    image: getmeili/meilisearch:v1.35.1
+    restart: unless-stopped
+    environment:
+      MEILI_ENV: "production"
+      MEILI_NO_ANALYTICS: "true"
+      MEILI_MASTER_KEY: ${MEILI_MASTER_KEY:?MEILI_MASTER_KEY is empty}
+      MEILI_MAX_INDEXING_MEMORY: "256Mb"
+    volumes: [ "meili:/meili_data" ]
+volumes:
+  uploads: {}
+  images: {}
+  data: {}
+  mongo: {}
+  meili: {}

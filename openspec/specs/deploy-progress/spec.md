@@ -25,8 +25,8 @@ parsing in the platform.
 
 #### Scenario: An env's milestones appear during onboarding
 
-- **WHEN** an app-pod's setup emits `podway-progress: Pulling n8n…` while the deploy runs
-- **THEN** the pod-agent's `/healthz` SHALL report `setupProgress: "Pulling n8n…"` and the onboarding's
+- **WHEN** an app-pod's setup emits `podway-progress: Pulling baserow…` while the deploy runs
+- **THEN** the pod-agent's `/healthz` SHALL report `setupProgress: "Pulling baserow…"` and the onboarding's
   "Starting your agent" step SHALL show that milestone instead of only the generic spinner text
 
 #### Scenario: An env that emits nothing is unaffected

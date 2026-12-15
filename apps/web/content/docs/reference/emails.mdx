@@ -1,0 +1,27 @@
+---
+title: Emails Podway sends you
+description: Every email Podway can send, why it comes, and how to turn it off.
+---
+
+{/* Sources (checked 2026-11-24): packages/gateway/src/main.ts (every sendEmail wiring);
+    packages/control-plane/src/night-update.ts, app-watch.ts, app-auto-update.ts, domain-cert-watch.ts
+    (notifyDomainLive + HTTPS problem), login-reminders.ts, dunning.ts + packages/auth/src/notify.ts
+    sendDunningEmail, agents-chat-work.ts (daily note); components/notifications-card.tsx
+    (Settings → Notifications → Login reminder emails); components/night-update-card.tsx. */}
+
+Podway emails you about your own pods and your bill. Each email goes to the address of the GitHub or
+Google account you signed up with.
+
+| Email | When it comes | How to stop it |
+| --- | --- | --- |
+| **Night updates** | After idle pods updated overnight, or when they were too busy to update. One email per night. | Turn off night updates in the dashboard's **Settings → Updates**. |
+| **App down / back up** | Watch app restarted a stopped app, the app is still down, or it is back up. | Turn off **Watch app** on the pod's **Settings** tab. |
+| **App needs attention** | The app pod's disk is getting full. At most once a day. | Turn off **Watch app**. |
+| **App updated** | A weekly automatic app update finished, or failed and was rolled back. | Turn off **Automatic app updates** on the pod's **Settings** tab. |
+| **Domain is live** | Your custom domain works, with HTTPS. Once. | — |
+| **Domain needs attention** | Your custom domain's HTTPS certificate (what makes the padlock work) has a problem. | — |
+| **Login reminder** | Claude's login on a pod expires in 3, 2 or 1 days, or has expired. | Turn off **Login reminder emails** in the dashboard's **Settings → Notifications**. |
+| **Payment reminder** | A payment failed (or there is no card) and your credit doesn't cover the bill. Daily for 7 days, then once if pods are suspended. | Add a card or credit ([details](/docs/billing/payment-failed)). |
+| **Agents chat daily note** | A channel in the Agents chat had activity that day. | Archive the channel. |
+
+Login reminders also show in the dashboard and in your AI's replies, even with the email off.

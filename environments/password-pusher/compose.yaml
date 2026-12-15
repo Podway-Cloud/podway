@@ -1,0 +1,32 @@
+# Password Pusher stack for an app-pod. Docker is provided by the pod image with its data-root on the
+# persistent /home/dev volume, so the named volume below (SQLite DB + uploaded files) survives a pod restart
+# AND an image update. `restart: unless-stopped` makes docker bring the service back on every boot.
+services:
+  password-pusher:
+    image: ${PWPUSH_IMAGE}
+    restart: unless-stopped
+    # The cockpit preview forwards ONLY port 3000 → map Thruster's 80 (in front of Rails on 5100) onto 3000.
+    ports: [ "3000:80" ]
+    volumes: [ "storage:/opt/PasswordPusher/storage" ]
+    environment:
+      # Set here (not only by the entrypoint) so `docker compose exec` (the setup's admin step) sees them.
+      RAILS_ENV: production
+      DATABASE_URL: sqlite3:storage/db/production.sqlite3
+      # NEVER change PWPUSH_MASTER_KEY: it encrypts every push (without it upstream uses a PUBLIC default
+      # key). SECRET_KEY_BASE signs sessions. Both are generated per pod into .env; no value, no start.
+      PWPUSH_MASTER_KEY: ${PWPUSH_MASTER_KEY:?PWPUSH_MASTER_KEY missing from .env}
+      SECRET_KEY_BASE: ${SECRET_KEY_BASE:?SECRET_KEY_BASE missing from .env}
+      # The pod's address can become public. Nobody can make an account (setup creates the owner's admin),
+      # and only a signed-in user can CREATE a push; opening a secret link needs no account (upstream
+      # always allows that). An anonymous creator would turn the owner's address into a free file and
+      # redirect host for anyone.
+      PWP__DISABLE_SIGNUPS: "true"
+      PWP__ALLOW_ANONYMOUS: "false"
+      # 2.17.3 bug (pglombardo/PasswordPusher#5091): ALLOW_ANONYMOUS=false does not cover URL and QR pushes
+      # in the web UI, so a stranger on a public pod could make redirect links on the owner's address. Off
+      # until upstream fixes it (owner, 2026-11-22). Text and file pushes are covered and stay on.
+      PWP__ENABLE_URL_PUSHES: "false"
+      PWP__ENABLE_QR_PUSHES: "false"
+      PWP__FILES__STORAGE: local
+volumes:
+  storage: {}

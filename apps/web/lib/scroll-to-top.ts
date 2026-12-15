@@ -1,6 +1,6 @@
 /**
  * Put the view back at the top when the content underneath is REPLACED — a cockpit takeover
- * (update / sign-in / pairing / T3 / renew) or a wizard step change.
+ * (update / sign-in / pairing) or a wizard step change.
  *
  * Why a helper and not `window.scrollTo(0, 0)`: the dashboard does not scroll the window. Its shell
  * renders `<main className="… overflow-y-auto …">` (dashboard-shell.tsx), so `main` is the scrolling

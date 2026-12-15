@@ -15,6 +15,17 @@ NEVER block, delay beyond the timeout, or fail the action.
 A resize of a SUSPENDED pod SHALL skip the handoff request — there is no live agent, and it already
 handed off when it was suspended.
 
+The request SHALL be made even when the agent looks idle at its prompt: an idle prompt can still have
+background work in flight (a resize on 2026-11-04 skipped an "idle" agent and its stop killed a running
+background task). The timeout SHALL be 75 seconds. The outcome SHALL be recorded and shown to the owner
+in plain words: "Handoff written", "Handoff skipped: <reason>" (no agent window was open, or the agent's
+window was not accepting input), or "Handoff timed out after 75 s".
+
+#### Scenario: An idle agent is still asked
+
+- **WHEN** the owner confirms an update or resize and the agent has been idle at its prompt for an hour
+- **THEN** the system SHALL still type the handoff request and wait for the note within the timeout
+
 #### Scenario: Agent responds in time
 
 - **GIVEN** a pod with a live, responsive agent
@@ -52,7 +63,8 @@ handed off when it was suspended.
 ### Requirement: A handoff is exchanged when control passes to or from an external harness
 
 Handing this pod's agents to an external harness (T3 Code) and reclaiming them are also continuity
-boundaries, so the system SHALL exchange a handoff across both — with the honest, asymmetric guarantee
+boundaries (dormant since the T3 UI was removed on 2026-11-26 — nothing in the web UI can start either
+direction now; the control-plane path stays), so the system SHALL exchange a handoff across both — with the honest, asymmetric guarantee
 the two directions actually permit.
 
 **Enabling (Podway → T3):** before the system yields remote control, it SHALL request a handoff from
@@ -82,13 +94,6 @@ Writing the note SHALL be best-effort and SHALL NEVER fail the disable.
 - **WHEN** the owner turns T3 Code control off
 - **THEN** the system SHALL write a one-time `to-podway` pointer note pointing the resumed agent at the
   working tree and T3's history — and SHALL NOT request a per-window handoff — before handing control back
-
-#### Scenario: The hand-off copy does not overpromise continuity
-
-- **WHEN** the cockpit confirms enabling or disabling T3 Code control
-- **THEN** the copy SHALL state that T3 starts its own fresh sessions and that continuity is carried by a
-  handoff note (not by moving a live session/transcript), and SHALL NOT claim an in-progress conversation
-  transfers verbatim in either direction
 
 ### Requirement: The handoff note is durable, human-readable, and per agent window
 

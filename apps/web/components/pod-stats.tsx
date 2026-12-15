@@ -8,6 +8,7 @@ import { apiGet } from "@/lib/api-fetch";
 import { qk } from "@/lib/query-keys";
 import { Skeleton } from "@/components/ui/skeleton";
 import { activityShare, type ActivityShare } from "@/lib/activity-share";
+import { netSeries, coreSeries, binMax, visibleCores } from "@/lib/stats-series";
 
 /**
  * The redesigned Stats tab (docs/plans/stats-redesign-plan.md): resource charts against
@@ -54,6 +55,7 @@ export function Area({
   gapMs,
   markPeak = false,
   formatValue,
+  extra = [],
 }: {
   values: number[];
   max: number;
@@ -65,6 +67,8 @@ export function Area({
   markPeak?: boolean;
   /** Format a value for the peak dot's hover tooltip (e.g. "56%", "2.1 GB"). */
   formatValue?: (v: number) => string;
+  /** More series on the same scale and gaps (network out over in), each drawn the same way. */
+  extra?: { values: number[]; stroke: string }[];
 }) {
   const W = 100;
   const H = 30;
@@ -92,21 +96,23 @@ export function Area({
   return (
     <div className="relative h-9 w-full">
     <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" className="h-9 w-full">
-      {segments.map((seg, si) => {
-        if (seg.length === 0) return null;
-        const line = seg
-          .map((i, k) => `${k === 0 ? "M" : "L"}${x(i).toFixed(1)},${y(values[i]).toFixed(1)}`)
-          .join(" ");
-        const x0 = x(seg[0]);
-        const x1 = x(seg[seg.length - 1]);
-        const fill = `${line} L${x1.toFixed(1)},${H} L${x0.toFixed(1)},${H} Z`;
-        return (
-          <g key={si}>
-            <path d={fill} fill={stroke} opacity={0.12} />
-            <path d={line} fill="none" stroke={stroke} strokeWidth={1.5} vectorEffect="non-scaling-stroke" />
-          </g>
-        );
-      })}
+      {[{ values, stroke }, ...extra].map((ser, li) =>
+        segments.map((seg, si) => {
+          if (seg.length === 0) return null;
+          const line = seg
+            .map((i, k) => `${k === 0 ? "M" : "L"}${x(i).toFixed(1)},${y(ser.values[i] ?? 0).toFixed(1)}`)
+            .join(" ");
+          const x0 = x(seg[0]);
+          const x1 = x(seg[seg.length - 1]);
+          const fill = `${line} L${x1.toFixed(1)},${H} L${x0.toFixed(1)},${H} Z`;
+          return (
+            <g key={`${li}-${si}`} data-series={li}>
+              <path d={fill} fill={ser.stroke} opacity={0.12} />
+              <path d={line} fill="none" stroke={ser.stroke} strokeWidth={1.5} vectorEffect="non-scaling-stroke" />
+            </g>
+          );
+        }),
+      )}
       {breaks.map((b, i) => {
         const gx = (x(b - 1) + x(b)) / 2;
         return (
@@ -213,13 +219,13 @@ function MetricCard({
   children,
 }: {
   label: string;
-  value: string;
+  value: React.ReactNode;
   sub?: string;
   children: React.ReactNode;
 }) {
   return (
     <div className="flex flex-col gap-1.5 rounded-xl border border-border/60 bg-surface-1 px-3.5 py-3">
-      <div className="flex items-baseline justify-between">
+      <div className="flex items-baseline justify-between gap-3">
         <span className="text-[12px] font-medium text-muted-foreground">{label}</span>
         <span className="text-[13.5px] font-semibold tabular-nums">{value}</span>
       </div>
@@ -244,6 +250,8 @@ function UsageBar({ used, total }: { used: number; total: number }) {
  * bigger payload — it is a coarser one. */
 const WINDOWS = [
   { label: "1h", ms: 60 * 60_000 },
+  { label: "3h", ms: 3 * 60 * 60_000 },
+  { label: "8h", ms: 8 * 60 * 60_000 },
   { label: "24h", ms: 24 * 60 * 60_000 },
   { label: "7d", ms: 7 * 24 * 60 * 60_000 },
   { label: "30d", ms: 30 * 24 * 60 * 60_000 },
@@ -269,7 +277,7 @@ export default function PodStats({
   cpus?: number | null;
   memoryMb?: number | null;
 }) {
-  const [windowMs, setWindowMs] = useState<number>(WINDOWS[1].ms);
+  const [windowMs, setWindowMs] = useState<number>(WINDOWS[3].ms);
 
   // Metrics via react-query, keyed by window (each window is a different rollup tier on the pod, not
   // a bigger payload). Cache + keepPreviousData means switching windows or re-opening Stats paints the
@@ -319,7 +327,8 @@ export default function PodStats({
   const last = s[s.length - 1];
   const cpu = s.map((x) => x.cpuPct);
   const mem = s.map((x) => x.memUsedMb);
-  const net = s.map((x) => x.netRxKbps + x.netTxKbps);
+  const net = netSeries(s);
+  const perCore = coreSeries(s);
   const times = s.map((x) => x.t);
   // A gap of >3 sample intervals between adjacent points = the pod was suspended
   // (samples only accrue while awake, on the persistent volume). Show it.
@@ -372,8 +381,13 @@ export default function PodStats({
               : `peak ${Math.max(...cpu)}% · of reserved vCPUs`
           }
         >
-          <Area values={cpu} max={100} stroke="var(--accent-light, #7aa2f7)" times={times} gapMs={gapMs} markPeak formatValue={(v) => `${v}%`} />
-          <TickAxis times={times} />
+          <Area values={cpu} max={100} stroke={CPU_COLOR} times={times} gapMs={gapMs} markPeak formatValue={(v) => `${v}%`} />
+          {/* Per-core: hidden for a pod whose agent predates it (or a cgroup-limited pod) — no error. */}
+          {perCore ? (
+            <PerCore cores={perCore.cores} last={perCore.last} axis={<TickAxis times={times} />} />
+          ) : (
+            <TickAxis times={times} />
+          )}
         </MetricCard>
         <MetricCard
           label="Memory"
@@ -391,8 +405,33 @@ export default function PodStats({
           <Area values={mem} max={last.memTotalMb} stroke="var(--success, #34d399)" times={times} gapMs={gapMs} markPeak formatValue={fmtGb} />
           <TickAxis times={times} />
         </MetricCard>
-        <MetricCard label="Network" value={fmtRate(last.netRxKbps + last.netTxKbps)} sub="in + out">
-          <Area values={net} max={Math.max(100, ...net)} stroke="var(--warning, #e0af68)" times={times} gapMs={gapMs} />
+        <MetricCard
+          label="Network"
+          value={
+            <span className="flex items-baseline gap-3" data-testid="net-legend">
+              {(
+                [
+                  ["in", "bg-net-in", net.lastRx],
+                  ["out", "bg-net-out", net.lastTx],
+                ] as const
+              ).map(([k, dot, v]) => (
+                <span key={k} className="flex items-center gap-1.5" data-testid={`net-${k}`}>
+                  <span className={`h-2 w-2 rounded-sm ${dot}`} />
+                  <span className="text-[11px] font-normal text-muted-foreground">{k}</span>
+                  {fmtRate(v)}
+                </span>
+              ))}
+            </span>
+          }
+        >
+          <Area
+            values={net.rx}
+            max={net.max}
+            stroke="var(--net-in)"
+            extra={[{ values: net.tx, stroke: "var(--net-out)" }]}
+            times={times}
+            gapMs={gapMs}
+          />
           <TickAxis times={times} />
         </MetricCard>
 
@@ -457,6 +496,110 @@ export default function PodStats({
       {footer && (
         <p className="border-t border-border/60 pt-3 text-[12px] text-muted-foreground">{footer}</p>
       )}
+    </div>
+  );
+}
+
+/** CPU series colour: the themeable link accent (podway value = the old --accent-light). */
+const CPU_COLOR = "var(--link-accent)";
+
+/**
+ * Per-core CPU: one labelled row per core with its current % (readable at a glance on a phone), then
+ * the same cores over the window as a heatmap with a row label each. Past 8 cores only the busiest 8
+ * are listed, with a "+N more" toggle. Rows stay in core-number order so they never reshuffle by load.
+ */
+function PerCore({ cores, last, axis }: { cores: number[][]; last: number[]; axis: React.ReactNode }) {
+  const [expanded, setExpanded] = useState(false);
+  const shown = visibleCores(last, 8, expanded);
+  const hidden = last.length - shown.length;
+  return (
+    <>
+      {/* Heatmap sits directly under the line chart, above the shared tick axis, at full chart width
+          so its columns line up with the line above. */}
+      <CoreHeatmap cores={shown.map((i) => cores[i])} labels={shown.map((i) => String(i + 1))} />
+      {axis}
+    <div className="flex flex-col gap-2.5 border-t border-border/60 pt-2.5" data-testid="cpu-per-core">
+      <span className="text-[11px] text-muted-foreground">Per core · now</span>
+      <div className="flex flex-col gap-1.5" data-testid="cpu-core-rows">
+        {shown.map((i) => (
+          <div key={i} className="flex items-center gap-2.5 text-[12px]">
+            <span className="w-12 shrink-0 text-muted-foreground">Core {i + 1}</span>
+            <div
+              role="meter"
+              aria-label={`Core ${i + 1}`}
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={last[i]}
+              className="h-2 flex-1 overflow-hidden rounded-full bg-surface-3"
+            >
+              <div className="h-full rounded-full" style={{ width: `${Math.max(1, last[i])}%`, background: CPU_COLOR }} />
+            </div>
+            <span className="w-9 shrink-0 text-right font-medium tabular-nums">{last[i]}%</span>
+          </div>
+        ))}
+      </div>
+      {(hidden > 0 || expanded) && last.length > 8 && (
+        <button
+          type="button"
+          onClick={() => setExpanded((v) => !v)}
+          className="self-start rounded-md px-1.5 py-0.5 text-[12px] text-muted-foreground hover:bg-surface-3 hover:text-foreground"
+        >
+          {expanded ? "Show busiest 8" : `+${hidden} more`}
+        </button>
+      )}
+    </div>
+    </>
+  );
+}
+
+/**
+ * Per-core over the window: one row per core, 0% very light → 100% the full CPU colour. A square-root
+ * scale lifts low load (10% reads clearly, not as a near-blank) while 100% stays the full colour.
+ * Columns are peak-binned to ≤120 and share the index axis of the charts above.
+ */
+function CoreHeatmap({ cores, labels }: { cores: number[][]; labels: string[] }) {
+  const cols = cores.map((c) => binMax(c, 120));
+  const n = cols[0]?.length ?? 0;
+  if (n === 0) return null;
+  const ROW = 14;
+  return (
+    <div className="relative w-full">
+        {/* Row labels overlay the left edge (on a card-coloured chip) rather than taking a gutter, so the
+            heatmap keeps the full chart width and its time columns align with the line chart above. */}
+        <div className="pointer-events-none absolute inset-y-0 left-0 flex flex-col" aria-hidden="true">
+          {labels.map((l) => (
+            <span
+              key={l}
+              className="flex items-center rounded-r-sm bg-card/85 px-1 text-[10px] font-medium tabular-nums text-muted-foreground"
+              style={{ height: ROW, lineHeight: `${ROW}px` }}
+            >
+              {l}
+            </span>
+          ))}
+        </div>
+        <svg
+          viewBox={`0 0 ${n} ${cores.length}`}
+          preserveAspectRatio="none"
+          className="block w-full rounded-sm"
+          style={{ height: ROW * cores.length }}
+          role="img"
+          aria-label={`CPU per core over time, ${cores.length} cores`}
+          data-testid="cpu-core-heatmap"
+        >
+          {cols.map((row, r) =>
+            row.map((v, c) => (
+              <rect
+                key={`${r}-${c}`}
+                x={c}
+                y={r}
+                width={1.02}
+                height={0.86}
+                fill={CPU_COLOR}
+                opacity={0.08 + Math.sqrt(Math.min(100, Math.max(0, v)) / 100) * 0.92}
+              />
+            )),
+          )}
+        </svg>
     </div>
   );
 }

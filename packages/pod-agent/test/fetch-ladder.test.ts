@@ -90,6 +90,22 @@ describe("climbing the ladder", () => {
     expect(r.attempts[0]!.verdict.reason).toMatch(/did not answer in time/);
   });
 
+  it("a relay that THROWS is the relay's own failure: say its error, never record relay:blocked", async () => {
+    // Live 2026-12-06 (producthunt.com, reddit.com): the owner's relay had no browser, every
+    // relay fetch came back as an error in ~150 ms, and the ladder said only "the rung could
+    // not be reached" (while `relay check` was green) and stored relay:blocked in fleet memory.
+    // The site's own answer, even a 403, arrives as a STATUS; a throw is the relay's fault.
+    const noBrowser = () => async () => {
+      throw new Error("Error: no browser found. Install one for the relay: npx playwright install chromium");
+    };
+    const r = await climb({ url: "https://x.com", fetchers: { direct: blocked(), relay: noBrowser() } });
+    const relay = r.attempts.find((a) => a.rung === "relay")!;
+    expect(relay.verdict.outcome).toBe("error");
+    expect(relay.verdict.reason).toMatch(/relay could not fetch it: .*no browser found/);
+    expect(r.reports).toContainEqual({ rung: "relay", outcome: "error" });
+    expect(r.advice).toMatch(/relay itself failed/);
+  });
+
   it("never returns unverified content", async () => {
     const r = await climb({ url: "https://x.com", fetchers: { direct: blocked(), reader: blocked() } });
     expect(r.ok).toBe(false);

@@ -1,13 +1,14 @@
 import { test, expect } from "@playwright/test";
+import { waitForHydrated } from "./helpers";
 
 /**
- * The homepage A/B (landing-computer-vs-selfhost-2026-10) SERVES each visitor their assigned arm: a
- * selfhost-arm visitor sees the self-hosted AI admin landing at `/`, an agent-computer visitor sees
- * the agent-computer one. Assignment itself is unit-tested; this proves the root renders the arm.
+ * The homepage A/B/C (landing-computer-default-2026-11) SERVES each visitor their assigned arm at `/`:
+ * agent-computer (the default, 100%), business, or selfhost. Assignment itself is unit-tested; this proves the root renders the arm.
  */
-const COOKIE = "pb_landing_computer_vs_selfhost_variant";
+const COOKIE = "pb_landing_computer_default_variant";
 
 for (const [variant, heading] of [
+  ["business", /Hire an AI that works while you sleep/],
   ["selfhost", /Self-host anything/],
   ["agent-computer", /a computer that never sleeps/],
 ] as const) {
@@ -73,10 +74,21 @@ test("a DIRECT visit to /agent-computer is counted for that landing (even at 0% 
   }
 });
 
+test("a new visitor gets the agent-computer landing at / by default, and /business counts for business", async ({ page, context }) => {
+  await page.goto("/");
+  await expect(page.getByRole("heading", { level: 1 })).toHaveText(/a computer that never sleeps/);
+  await page.goto("/business");
+  expect((await context.cookies()).find((c) => c.name === COOKIE)?.value).toBe("business");
+});
+
 // Signed out, the agent-computer CTA opens the public catalog (Workspaces), not the sign-in wall (2026-10-14).
 test("the /agent-computer main button opens the public catalog, signed out", async ({ page }) => {
   await page.goto("/agent-computer");
-  await page.getByRole("link", { name: "Start with Podway" }).first().click();
+  // A Link clicked before hydration is dropped under `next dev` (no request at all, then a 90 s timeout:
+  // CI 2026-11-17 twice, and reproduced locally) — click once React owns it.
+  const cta = page.getByRole("link", { name: "Create my free pod" }).first();
+  await waitForHydrated(cta);
+  await cta.click();
   await page.waitForURL(/\/start\?ref=agent-computer/);
   await expect(page.getByRole("tab", { name: "Workspaces" })).toHaveAttribute("data-state", "active");
 });

@@ -1,0 +1,44 @@
+# Baserow stack for an app-pod: the official all-in-one image (backend + frontend + Celery + Caddy +
+# its embedded Redis) with Postgres as a sidecar. Docker's data-root is on the persistent /home/dev
+# volume, so the named volumes survive a pod restart AND an image update. `restart: unless-stopped`
+# brings the stack back on every boot. BASEROW_PUBLIC_URL is the pod's preview URL, written into .env
+# at first-boot setup. Only Baserow's MIT core is used: no premium/enterprise license is installed.
+services:
+  db:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: baserow
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_DB: baserow
+    volumes: [ "pg:/var/lib/postgresql/data" ]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U baserow"]
+      interval: 5s
+      retries: 15
+  baserow:
+    image: ${BASEROW_IMAGE}
+    restart: unless-stopped
+    depends_on:
+      db: { condition: service_healthy }
+    # The cockpit preview forwards ONLY port 3000 → map the image's Caddy (:80) onto 3000.
+    ports: [ "3000:80" ]
+    volumes: [ "data:/baserow/data" ]
+    environment:
+      BASEROW_PUBLIC_URL: ${MAIN_URL}
+      # The preview proxy terminates TLS; without this an https PUBLIC_URL makes Caddy try ACME + redirect.
+      BASEROW_CADDY_ADDRESSES: ":80"
+      DATABASE_HOST: db
+      DATABASE_NAME: baserow
+      DATABASE_USER: baserow
+      DATABASE_PASSWORD: ${DB_PASSWORD}
+      SECRET_KEY: ${SECRET_KEY}
+      BASEROW_JWT_SIGNING_KEY: ${JWT_KEY}
+      # Small-pod mode: one Celery worker runs export tasks too (no separate export worker), and one
+      # web worker (default 3). Each extra worker is ~150-200 MB; raise these on a bigger pod.
+      BASEROW_AMOUNT_OF_WORKERS: "1"
+      BASEROW_AMOUNT_OF_GUNICORN_WORKERS: "1"
+      BASEROW_RUN_MINIMAL: "yes"
+volumes:
+  pg: {}
+  data: {}

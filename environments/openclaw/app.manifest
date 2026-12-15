@@ -1,0 +1,13 @@
+# OpenClaw per-app config for the shared app-admin engine (environments/_shared/app-admin).
+APP_PROJECT=openclaw
+APP_SERVICE=openclaw-gateway
+APP_IMAGE_VAR=OPENCLAW_IMAGE
+APP_HEALTH_URL=http://localhost:3000/healthz
+DB_TYPE=none
+# State is BIND-MOUNTED (./data), not a named volume: the gateway starts its sandbox containers through
+# the pod's Docker socket, and OpenClaw only maps bind-mounted state into them. OpenClaw keeps SQLite
+# databases in ./data, so the engine stops the gateway while it copies them (a live copy can be torn).
+APP_DATA_DIRS="data"
+APP_SNAPSHOT_STOP=1
+# Every gateway start runs OpenClaw's own doctor pass first: 60-120 s to healthy on a Small pod (2 vCPU).
+APP_HEALTH_RETRIES=80

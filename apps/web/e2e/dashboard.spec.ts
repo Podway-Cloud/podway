@@ -4,7 +4,7 @@ import { login, launchPod, pinLandingArm } from "./helpers";
 test.describe("dashboard shell + cards", () => {
   test("create-a-pod page shows the marketplace gallery", async ({ page }) => {
     await login(page, "approved");
-    await page.goto("/dashboard/create");
+    await page.goto("/dashboard/create?all=1"); // the full catalog (a 0-pod user sees the first-pod screen)
     await expect(page.locator('[data-testid=env-gallery]')).toBeVisible();
     // Workspaces is the default tab, so a workspace launch is visible up front.
     await expect(page.getByRole("tab", { name: "Workspaces" })).toHaveAttribute(
@@ -22,7 +22,7 @@ test.describe("dashboard shell + cards", () => {
 
   test("clicking an app's NAME launches it; only the arrow opens the app's site", async ({ page }) => {
     await login(page, "approved");
-    await page.goto("/dashboard/create");
+    await page.goto("/dashboard/create?all=1"); // the full catalog (a 0-pod user sees the first-pod screen)
     await page.getByRole("tab", { name: "Apps" }).click();
     const card = page.locator("div.group", { has: page.getByRole("link", { name: /website$/ }) }).first();
     await expect(card.getByRole("link", { name: /website$/ })).toHaveAttribute("target", "_blank");
@@ -157,8 +157,9 @@ test.describe("dashboard on mobile", () => {
 
     // Drawer opens and nav is reachable.
     await burger.click();
-    await expect(page.locator('[data-testid=sidebar][data-drawer=open]')).toBeVisible();
-    await expect(page.getByTestId('nav-link').filter({ hasText: 'Create a pod' })).toBeVisible();
+    const menu = page.getByRole("dialog", { name: "Menu" });
+    await expect(menu).toBeVisible();
+    await expect(menu.getByTestId('nav-link').filter({ hasText: 'Create a pod' })).toBeVisible();
   });
 
   test("tapping a pod card opens its cockpit on mobile", async ({ page }) => {

@@ -2,14 +2,15 @@
 
 import { useEffect, useState } from "react";
 import { PhaseHeader } from "@/components/phase-header";
-import { Play, Moon } from "lucide-react";
+import { Play, Moon, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 
 /**
  * Full-page state shown while a pod is SUSPENDED — it REPLACES the cockpit. A suspended pod
  * runs nothing, so there is nothing to operate: no terminal, stats, secrets or preview. Just
- * the state, when/how-long it's been paused, a couple of at-a-glance facts, and the one action
- * that matters — Resume. Reassurance that the workspace is preserved.
+ * the state, when/how-long it's been paused, a couple of at-a-glance facts, Resume, and Delete (a
+ * suspended pod still holds its slot, so it must be deletable without resuming it first). Reassurance
+ * that the workspace is preserved.
  */
 
 function fmtDur(ms: number): string {
@@ -54,6 +55,9 @@ export default function PodSuspended({
   lastActiveAt,
   onResume,
   resuming,
+  onDelete,
+  deleting,
+  error,
 }: {
   name: string | null;
   slug: string;
@@ -66,6 +70,9 @@ export default function PodSuspended({
   lastActiveAt: string;
   onResume: () => void;
   resuming: boolean;
+  onDelete: () => void;
+  deleting: boolean;
+  error: string | null;
 }) {
   // All time-relative text is client-only (computed after mount) so SSR and the client agree.
   const [t, setT] = useState<{ when: string; at: string; last: string } | null>(null);
@@ -103,10 +110,16 @@ export default function PodSuspended({
         </p>
       </div>
 
+      {error && (
+        <p role="alert" className="mt-5 rounded-xl border border-destructive/30 bg-destructive/10 px-3.5 py-2.5 text-sm text-destructive">
+          {error}
+        </p>
+      )}
+
       <Button
         size="lg"
         className="mt-5 w-full text-[15px]"
-        disabled={resuming}
+        disabled={resuming || deleting}
         onClick={onResume}
       >
         <Play className="size-4" />
@@ -135,6 +148,22 @@ export default function PodSuspended({
           no compute and frees its slot; Resume brings it back with a fresh agent session.
           {suspends > 1 && ` Suspended ${suspends} times since launch.`}
         </span>
+      </div>
+      <div className="mt-4 flex items-center justify-between gap-3 border-t border-border/60 pt-3.5">
+        <div className="text-[13px] text-muted-foreground">Delete this pod — machine, volume and login, for good.</div>
+        <Button
+          pending={deleting}
+          pendingLabel="Deleting…"
+          variant="outline"
+          size="sm"
+          className="border-destructive/40 text-destructive hover:bg-destructive/10 hover:text-destructive"
+          disabled={resuming || deleting}
+          onClick={onDelete}
+          data-testid="suspended-delete"
+        >
+          <Trash2 className="size-3.5" />
+          Delete
+        </Button>
       </div>
       <p className="mt-3 text-center text-[12px] text-muted-foreground/60">
         Terminal, stats, secrets and the preview are hidden while suspended — Resume to bring them back.

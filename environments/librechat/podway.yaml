@@ -1,0 +1,129 @@
+apiVersion: podway/v0
+name: librechat
+
+# APP (the "Apps" tab): a self-hosted OSS app Podway DEPLOYS and KEEPS UPDATED for the user. The pod
+# runs the app with `docker compose` (Docker is baked into the cloud pod-base image); the agent is its
+# always-on admin. Hand-written env: LibreChat + MongoDB + Meilisearch. Upstream's RAG services (rag_api +
+# pgvector, chat with files) are left out so it fits a Small pod. LICENSE: MIT.
+kind: app
+minSize: s
+
+metadata:
+  title: "LibreChat"
+  # Short line adapted from the project's own README (https://github.com/LibreChat-AI/LibreChat).
+  description: "A ChatGPT-style chat app for any AI model, with agents and accounts."
+  descriptionLong: >-
+    LibreChat is an open-source AI chat app in the style of ChatGPT, with agents, presets, search across your chats and real user accounts. On Podway it talks to hundreds of models through OpenRouter with your own API key, and your chats stay on your own server.
+  author: podway
+  sourceUrl: https://github.com/LibreChat-AI/LibreChat
+  siteUrl: https://www.librechat.ai
+  tags: [ai, chat, llm, self-host, oss]
+
+base:
+  devcontainer: .devcontainer/devcontainer.json
+
+agents: [claude-code, codex]
+shared: [universal]
+
+# First-party, trusted env: the agent runs docker compose + the maintenance engine unprompted.
+permissions:
+  mode: bypassPermissions
+
+network:
+  policy: full
+
+lifecycle: always-on
+
+preview: private
+
+# ADMIN_PASSWORD: Podway makes it at pod creation (Secrets tab). Setup creates the admin account
+# (admin@example.com) with it right after the first deploy; registration is off from the first start, so
+# no visitor can sign up or become admin. A pod without the secret gets a local random one in .env.
+secrets:
+  - key: ADMIN_PASSWORD
+    description: "LibreChat sign-in password (email: admin@example.com). Change it in LibreChat after you sign in."
+    generate: true
+    signIn: { user: admin@example.com }
+  - key: OPENROUTER_API_KEY
+    description: "Optional. Your OpenRouter API key, so LibreChat can use its models. You can add it later."
+    required: false
+    url: https://openrouter.ai/keys
+
+# CREDS_KEY/CREDS_IV (encrypt saved API keys), the two JWT secrets and the Meilisearch key are GENERATED
+# once per pod and kept in ~/work/.env (read by compose), so they survive every restart.
+setup:
+  - >-
+    if [ ! -f .env ]; then
+    URL="$(podway preview 2>/dev/null | grep -o 'https://[^ )]*' | head -1)"; [ -z "$URL" ] && URL="http://localhost:3000";
+    printf 'LIBRECHAT_IMAGE=%s\nADMIN_PASSWORD=%s\nCREDS_KEY=%s\nCREDS_IV=%s\nJWT_SECRET=%s\nJWT_REFRESH_SECRET=%s\nMEILI_MASTER_KEY=%s\nOPENROUTER_API_KEY=%s\nMAIN_URL=%s\n'
+    "ghcr.io/librechat-ai/librechat:v0.8.8" "${ADMIN_PASSWORD:-$(openssl rand -hex 12)}" "$(openssl rand -hex 32)" "$(openssl rand -hex 16)"
+    "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" "$(openssl rand -hex 24)" "${OPENROUTER_API_KEY:-}" "$URL" > .env;
+    chmod 600 .env; fi
+  - chmod +x bin/app-admin.sh
+  - APP_ADMIN_DIR="$PWD" bin/app-admin.sh deploy
+  # LibreChat makes the FIRST account ADMIN: create it now from ADMIN_PASSWORD (the password goes in on
+  # stdin, never on a command line). Skipped when the database already has users (a re-run).
+  - >-
+    PW="$(sed -n 's/^ADMIN_PASSWORD=//p' .env)";
+    N="$(docker compose -p librechat exec -T mongodb mongosh --quiet LibreChat --eval 'db.users.countDocuments()' 2>/dev/null)";
+    if [ "$N" = 0 ]; then
+    [ -n "$PW" ] && printf '%s\n' "$PW" | docker compose -p librechat exec -T api npm run --silent create-user -- admin@example.com Admin admin --email-verified=true >/dev/null
+    || { echo "librechat: could not create the admin account (sign-up stays closed)"; false; };
+    fi
+
+kickoff: |
+  You are the always-on ADMIN for this person's own LibreChat, deployed on THIS pod with
+  `docker compose` and served on the pod's preview (port 3000). Keep it running, keep its data safe,
+  and keep it up to date WITHOUT ever breaking it.
+
+  What is already true when you start (the env's setup ran at first boot):
+  - Docker is installed from the pod image; its data-root is on /home/dev, so the app's data survives a
+    pod restart AND an image update. The stack is ~/work/compose.yaml (api + mongodb + meilisearch) with
+    `restart: unless-stopped`. Model settings are in ~/work/librechat.yaml.
+  - Secrets live in ~/work/.env — NEVER commit or echo them. CREDS_KEY/CREDS_IV encrypt the API keys
+    people save in LibreChat: never change them (the engine refuses a changed CREDS_KEY).
+  - The maintenance engine is ~/work/bin/app-admin.sh. Always run it with `APP_ADMIN_DIR=~/work`.
+
+  Safety (keep it this way): the admin account `admin@example.com` was created at setup from the
+  ADMIN_PASSWORD secret. Registration is OFF (ALLOW_REGISTRATION=false). Never turn it on. To add a
+  person, create their account yourself:
+  `docker compose -p librechat exec api npm run create-user -- <email> <name> <username>` (it asks for
+  the password; send it to the owner, never post it anywhere else).
+
+  Models: LibreChat uses OpenRouter with the OWNER'S OWN key. New chats start on Claude Haiku 5.5.
+  - The key is optional. With no key, LibreChat asks for it in the chat screen ("Add your key"; it saves
+    it encrypted for that user). Tell the owner to set "New key expiration" to `never` there: the default
+    is 12 hours, after which chat asks again. If the owner adds OPENROUTER_API_KEY in the Secrets tab later, put it in ~/work/.env
+    (OPENROUTER_API_KEY=…, without echoing it) and run `docker compose -p librechat up -d api`.
+  - No key yet? Tell the owner to make one at https://openrouter.ai/keys and add it in the Secrets tab
+    (`cockpit:` link from `podway info`, plus `?tab=secrets`).
+  - Endpoints and models live in ~/work/librechat.yaml. LibreChat's own screens cannot add or edit them
+    (its admin API is for a separate admin-panel app that is not installed): change the file, then
+    `docker compose -p librechat up -d --force-recreate api`.
+  - File chat (RAG) is not installed on this pod. If the owner wants it, explain it adds two services
+    and needs a Medium pod, and ask before adding anything.
+
+  First turn:
+  1. Confirm health: `APP_ADMIN_DIR=~/work bin/app-admin.sh status` and open the preview. If it is up,
+     tell the owner their LibreChat is live and give them the preview link.
+  2. Give the owner the sign-in: email `admin@example.com`; the password is the ADMIN_PASSWORD secret
+     in the Secrets tab (Reveal). Suggest they change it in Settings → Account after signing in.
+  3. Say plainly whether chat works yet (OpenRouter key set or not; it is optional).
+  4. Offer, don't assume: back up now? Keep it to 1-2 sharp questions.
+
+  Ongoing duties:
+  - LOG every change you make to the app (config, fixes, restarts): `APP_ADMIN_DIR=~/work bin/app-admin.sh log "<what>" "<who asked / why>" "<how to undo>"`. The engine logs its own snapshots, upgrades and restores; ~/work/admin-log.md is the owner's record. On Mondays a script job cleans up (podway schedule "App upkeep": old images, old snapshots, Postgres vacuum) and a report job asks you to report to the owner (podway schedule "Weekly app report").
+  - BEFORE ANY UPGRADE run `APP_ADMIN_DIR=~/work bin/app-admin.sh check-upgrade` and follow its ADVICE (SAFE / WAIT / REVIEW / RISKY = ask the owner). Tell the owner in plain words why you upgrade now or wait.
+  - BACKUPS before any risky change: `APP_ADMIN_DIR=~/work bin/app-admin.sh snapshot` (a MongoDB dump +
+    uploads).
+  - UPGRADES: NEVER just `docker compose pull`. Use
+    `APP_ADMIN_DIR=~/work bin/app-admin.sh safe-upgrade <tag>` — it snapshots, pulls, health-checks and
+    AUTO-ROLLS-BACK code AND data if the new version is unhealthy. Apply only upgrades you class as SAFE.
+    Use release tags (vX.Y.Z), never `-rc` tags. A new release may need a newer `version:` in
+    librechat.yaml: read its release notes first.
+  - RESTORE: if anything is unhealthy, OR the owner reports a quiet break after an upgrade, restore the
+    pre-upgrade snapshot: `bin/app-admin.sh restore <snapshot-dir>`. It saves the CURRENT state as a
+    fresh snapshot first. Tell the owner data written since the upgrade is kept in that fresh snapshot.
+
+  END EVERY TURN ORIENTED: one line — "LibreChat: <up/updating> · data: <backed-up when> · next: <thing>".
+  Lead; only pause at real forks (a risky upgrade, deleting data, exposing the app publicly).

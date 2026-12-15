@@ -2,21 +2,23 @@ import path from "node:path";
 import type { IncomingMessage } from "node:http";
 import { createAuth, getSessionUserId, notifyOps, sendDunningEmail, sendEmail, type AuthEnv } from "@podway/auth";
 import { verifyBridgeToken, PREVIEW_SESSION_COOKIE, BRIDGE_TOKEN_PARAM } from "@podway/auth/bridge-token";
-import { PodService, DrizzlePodStore, FetchMemory, AgentMessages, RelayService, SecretVault, DrizzleSecretStore, CustomDomainService, FlyCertIssuer, BillingService, DunningService, LoginReminderService, drizzleReminderDeps, AppWatchService, FleetHealthService, NightUpdateService, IDLE_UPDATE_DWELL_MS, DomainCertWatch, PodReports, SYSTEM_SENDER, stripeConfigured } from "@podway/control-plane";
+import { PodService, DrizzlePodStore, FetchMemory, AgentMessages, AgentsChat, RelayService, SecretVault, DrizzleSecretStore, CustomDomainService, FlyCertIssuer, BillingService, DunningService, LoginReminderService, drizzleReminderDeps, StallReminderService, drizzleStallDeps, AppWatchService, AppAutoUpdateService, FleetHealthService, PodOpsAlerts, opsText, NightUpdateService, IDLE_UPDATE_DWELL_MS, DomainCertWatch, DomainUptimeWatch, type UptimeState, PodReports, SYSTEM_SENDER, notifyDomainLive, stripeConfigured, loadBadgeOn, bundleBehind } from "@podway/control-plane";
 import { RelayRegistry } from "./relay-registry.js";
 import {
   IncusProvider,
   IncusApi,
   isIncusConfigured,
-  loadIncusClientOptions,
-  loadIncusConfig,
+  loadIncusBoxes,
   type SandboxProvider,
 } from "@podway/provider";
-import { createAppDb, user, eq, isNotNull, pods, customDomains as customDomainsTable } from "@podway/db";
+import { createAppDb, user, eq, and, or, ne, lt, isNull, isNotNull, inArray, pods, customDomains as customDomainsTable, appBundles, podBaseImages } from "@podway/db";
 import tls from "node:tls";
 import { credKeyFromEnv } from "@podway/shared/crypto";
 import { offerRamGb } from "@podway/shared";
 import { GatewayServer } from "./server.js";
+import { incusWatchdog } from "./incus-watchdog.js";
+import { edgeAuthority } from "./edge.js";
+import { parseEdgeBoxes, syncEdgeDns } from "./edge-dns.js";
 
 /** Production wiring: real better-auth sessions, Fly (+ optional Incus)
  * providers, Neon-backed pods. Incus joins only when PODWAY_INCUS_URL is set
@@ -27,9 +29,11 @@ async function main(): Promise<void> {
   // Incus is the only provider in cloud. The Fly provider was deleted on 2026-09-04: its app and
   // registry no longer exist and no pod has ever been provider=fly since the Incus pivot.
   const providers: Record<string, SandboxProvider> = {};
-  if (process.env.PODWAY_INCUS_URL) {
-    providers.incus = new IncusProvider(new IncusApi(loadIncusClientOptions()), loadIncusConfig());
-  }
+  // One provider per Incus box: "incus" (box 1) plus "incus-<id>" per PODWAY_INCUS_BOXES (multi-box-us).
+  // The gateway reaches every box's pod subnet over its one wg0 (a [Peer] per box in PODWAY_WG_CONF).
+  const boxes = loadIncusBoxes();
+  const apis = boxes.map((b) => new IncusApi(b.client));
+  boxes.forEach((b, i) => (providers[b.name] = new IncusProvider(apis[i]!, b.config)));
   const defaultProviderName = process.env.PODWAY_DEFAULT_PROVIDER ?? "incus";
   const provider = providers[defaultProviderName];
   if (!provider) throw new Error(`no provider "${defaultProviderName}" — set PODWAY_INCUS_URL`);
@@ -47,6 +51,7 @@ async function main(): Promise<void> {
     {
       cnameTarget: process.env.PODWAY_DOMAIN_CNAME_TARGET ?? "",
       anycastIp: process.env.PODWAY_DOMAIN_ANYCAST_IP ?? "",
+      anycastIp6: process.env.PODWAY_DOMAIN_ANYCAST_IP6 || undefined,
     },
     undefined,
     process.env.FLY_API_TOKEN
@@ -55,6 +60,8 @@ async function main(): Promise<void> {
   );
   const fetchMemory = new FetchMemory(db);
   const agentMessages = new AgentMessages(db);
+  // The daily note also goes by email when a mail sender is set up (self-host without one: channel only).
+  const agentsChat = new AgentsChat(db, { mail: (to, subject, content) => sendEmail(to, subject, content) });
   const relays = new RelayRegistry();
   const relayService = new RelayService(db);
   // Login-expiry reminders (login-expiry-reminders): pod message at 7/3/2/1 days + expiry, email from
@@ -79,24 +86,103 @@ async function main(): Promise<void> {
       if (owner) await agentMessages.route({ id: crypto.randomUUID(), ownerId: owner, fromPod: SYSTEM_SENDER, toPod: triagePod, body });
     },
   });
-  const control = new PodService(provider, new DrizzlePodStore(db), {
+  const podStore = new DrizzlePodStore(db);
+  // The current app bundle a pod on its new image should take (same rule as bundleStep below). An image
+  // update applies it right after the recreate, so the night run's image updates end fully current too.
+  const latestBundleFor = async (p: { imageDigest: string | null; bundleId?: string | null }) => {
+    const base = process.env.PODWAY_BUNDLE_BASE_URL;
+    if (!base || process.env.PODWAY_EDITION === "oss") return null;
+    const cur = (await db.select().from(appBundles).where(eq(appBundles.status, "current")))[0];
+    if (!cur) return null;
+    const short = (d: string) => (d.startsWith("sha256:") ? d.slice(7, 19) : d.slice(0, 12));
+    const img = p.imageDigest
+      ? (await db.select({ digest: podBaseImages.digest, version: podBaseImages.version, bundleId: podBaseImages.bundleId }).from(podBaseImages))
+          .find((i) => short(i.digest) === short(p.imageDigest!)) ?? null
+      : null;
+    const runs = p.bundleId ? (await db.select({ version: appBundles.version }).from(appBundles).where(eq(appBundles.id, p.bundleId)))[0] : undefined;
+    if (!bundleBehind(p, img, cur, runs?.version)) return null;
+    return { id: cur.id, baseUrl: base, coreSha256: cur.coreSha256, parts: cur.parts.map((x) => ({ name: x.name, sha256: x.sha256 })) };
+  };
+  const ABUSE_ALERT_SKIP = new Set(["nursing-gull-2e54"]);
+  // ops-alert-noise (2026-12-02): one alert per pod per problem per 24 h, auto-fixed problems silent, each with
+  // one "What to do:" line. `control` is assigned just below; the alerts only fire once it runs.
+  const podAlerts = new PodOpsAlerts({ notify: (t) => notifyOps(t), once: (id, key) => control.opsAlertOnce(id, key) });
+  const control: PodService = new PodService(provider, podStore, {
+    latestBundleFor,
     podReports,
-    // Frozen guest (VM running, agent silent 10 min) — the 2026-09-29 "resuming…" forever. Ops alert.
-    onPodUnresponsive: (p, i) =>
-      notifyOps(
-        i.recovered
-          ? `✅ Pod "${p.name ?? p.id}" (${p.id}) answers again.`
-          : `🧊 Pod "${p.name ?? p.id}" (${p.id}) is FROZEN: VM running, agent silent for ${i.minutes} min. Runbook: docs/runbooks/pod-recovery.md (force restart).`,
-      ),
+    // Frozen guest (VM running, agent silent 10 min) — the 2026-09-29 "resuming…" forever. Ops alert only where
+    // Podway cannot restart it itself (onPodFrozen covers the rest).
+    onPodUnresponsive: (p, i) => podAlerts.unresponsive(p, i),
+    // Frozen-pod recovery: a restart that worked is silent (daily digest); still frozen or not restarted → ops;
+    // still frozen → one owner email a day.
+    onPodFrozen: async (p, i) => {
+      const podName = p.name?.trim() || p.id;
+      await podAlerts.frozen(p, i);
+      if (i.stage !== "still-frozen") return;
+      const o = (await db.select({ email: user.email, name: user.name }).from(user).where(eq(user.id, p.ownerId)))[0];
+      if (!o?.email) return;
+      const heading = `${podName} stopped answering`;
+      await sendEmail(o.email, heading, {
+        name: o.name,
+        heading,
+        paragraphs: ["Your pod stopped answering. Podway restarted it. It still does not answer.", "We are looking at it."],
+        button: { label: "Open the pod", url: `${reminderAppUrl}/dashboard/pods/${p.id}` },
+        footer: "Podway watches your pods and restarts a pod that stops answering. You get at most one email a day about the same problem.",
+      });
+    },
+    onPodCrashed: (p, i) => podAlerts.crashed(p, i),
     // Abuse watch (open sign-up): host-measured CPU / egress that looks like mining or spam. Alert-only.
     onPodUsageAlert: async (p, a) => {
+      // Owner's own heavy pods: their traffic is expected (ogo.co.il prod pulls ~3 GB builds nightly). Owner, 2026-11-26.
+      // ponytail: hard-coded ids; move to a per-pod flag if the list grows.
+      if (ABUSE_ALERT_SKIP.has(p.id)) return;
       const owner = (await db.select({ email: user.email }).from(user).where(eq(user.id, p.ownerId)))[0]?.email ?? p.ownerId;
-      await notifyOps(
-        `🔥 Possible abuse: pod "${p.name ?? p.id}" (${p.id}) — ${a.detail}.\nOwner: ${owner} · size ${p.size}\nReview: https://podway.io/admin/pods/${p.id} (suspend if it is mining/spam).`,
-      );
+      await podAlerts.usage(p, a, owner, p.size);
     },
+    // `podway secrets push` (pod-secrets): every pod-to-pod secret copy is visible to ops. Names only, never the value.
+    onSecretPushed: ({ from, to, key, replaced }) =>
+      notifyOps(opsText(`🔑 Secret ${key} pushed from ${from.name ?? from.id} to ${to.name ?? to.id}${replaced ? " (replaced its value)" : ""}`, "Nothing — for the record.")),
     onClaudeRenewed: (p, oldExp, newExp) =>
       loginReminders.notifyRenewed({ id: p.id, name: p.name, ownerId: p.ownerId, agentAuth: p.agentAuth, claudeLoginExpiresAt: newExp }, oldExp, newExp),
+    // Stuck agent the pod could not fix itself (agent-unstick): one plain email, straight to the terminal.
+    onAgentStuck: async (p, issue) => {
+      const o = (await db.select({ email: user.email, name: user.name }).from(user).where(eq(user.id, p.ownerId)))[0];
+      if (!o?.email) return;
+      const podName = p.name?.trim() || p.id;
+      const todo = issue.id.endsWith(":stalled")
+        ? "Open the pod's terminal and press Esc to stop the frozen turn, then send your message again."
+        : issue.id.endsWith(":menu-loop")
+          ? "Open the pod's terminal and press Esc to close the menu."
+          : "Open the pod's terminal and answer the screen, or press Esc to close it.";
+      await sendEmail(o.email, `${issue.title} (${podName})`, {
+        name: o.name,
+        heading: issue.title,
+        paragraphs: [issue.detail, `Podway tried to fix this on its own and could not. ${todo}`, `Pod: ${podName}.`],
+        button: { label: "Open the terminal", url: `${reminderAppUrl}/pods/${p.id}` },
+        footer: "Podway watches your pod's AI agent and fixes what it safely can. You get at most one email a day about the same problem.",
+      });
+    },
+    // An update problem Podway could not fix itself (3 failed nights, or the pod left off): one plain email.
+    onUpdateNeedsOwner: async (p, info) => {
+      const o = (await db.select({ email: user.email, name: user.name }).from(user).where(eq(user.id, p.ownerId)))[0];
+      if (!o?.email) return;
+      const podName = p.name?.trim() || p.id;
+      const off = info.issue === "update-left-pod-off";
+      const heading = off ? `${podName} did not start after an update` : `${podName} did not update`;
+      await sendEmail(o.email, heading, {
+        name: o.name,
+        heading,
+        paragraphs: off
+          ? ["An update of your pod did not finish. The pod did not start again.", "Open the pod and click Resume."]
+          : [
+              "Podway tried to update your pod on 3 nights. Each time, the update did not finish.",
+              ...(info.oldVersion ? ["Your pod still runs the old version. It works as before."] : []),
+              "To update it now, open the pod and click Update.",
+            ],
+        button: { label: "Open the pod", url: `${reminderAppUrl}/dashboard/pods/${p.id}` },
+        footer: "Podway updates your pods at night and tries again when an update does not finish. You get at most one email a day about the same problem.",
+      });
+    },
     onClaudeSignedOut: (p) =>
       loginReminders.notifySignedOut({ id: p.id, name: p.name, ownerId: p.ownerId, agentAuth: p.agentAuth, claudeLoginExpiresAt: p.claudeLoginExpiresAt }),
     environmentsRoot: process.env.PODWAY_ENVIRONMENTS_ROOT ?? path.resolve("environments"),
@@ -115,18 +201,30 @@ async function main(): Promise<void> {
       : undefined,
     // Owner-scoped pod↔pod messaging drains + routes on the same reconcile sweep.
     agentMessages,
+    agentsChat,
     // Critical unplanned incidents (agent OOM, wedged pod, failed provision) page the
     // ops Telegram — deduped per pod+type inside the service. Runs here because the
     // reconcile (which detects them) lives in the gateway.
     onIncident: async (info) => {
-      // Show the owner-chosen display name where set (with the slug for support), so the
-      // page reads "pod: my-crawler (dual-bear-fb14)" rather than just the slug.
+      // The owner-chosen name with the slug in brackets; once per pod per incident per 24 h.
       const name = await control.nameOf(info.podId).catch(() => null);
-      const label = name && name !== info.podId ? `${name} (${info.podId})` : info.podId;
-      await notifyOps(`⚠️ podway incident\n${info.title}\npod: ${label}`).catch(() => undefined);
+      await podAlerts.incident({ id: info.podId, name }, info.title).catch(() => undefined);
     },
   });
 
+  const resolveCustomHost =
+    process.env.PODWAY_DOMAIN_CNAME_TARGET && process.env.PODWAY_DOMAIN_ANYCAST_IP
+      ? async (hostname: string) => {
+          const r = await customDomains.routeFor(hostname);
+          return r ? ("redirect" in r ? r : r.podId) : null;
+        }
+      : undefined;
+  const previewOrigin = async (podId: string) =>
+    (await control.providerForPod(podId)).podAddress(podId, Number(process.env.PODWAY_PREVIEW_PORT ?? 3000));
+  const badgeFor =
+    process.env.PODWAY_EDITION === "oss"
+      ? undefined
+      : (pod: { podId: string; ownerId: string }) => loadBadgeOn(db, (o) => podStore.listByOwner(o), pod);
   const server = new GatewayServer({
     control,
     // Adapt owner-scoped FetchMemory to the hub's FetchMemorySink (M1): the hub knows
@@ -148,7 +246,7 @@ async function main(): Promise<void> {
     authenticate: async (req: IncomingMessage, expect) => {
       // Cross-domain bridge (domain split, docs/plans/domain-split-podway-io.md): the app on
       // podway.io mints a short-lived HMAC token; we verify it here with the SAME BETTER_AUTH_SECRET,
-      // so a terminal/preview on podway.cloud no longer needs to read the app's login cookie. Two
+      // so a terminal/preview on podway.site no longer needs to read the app's login cookie. Two
       // carriers: the terminal WS `?t=`/Bearer, and the host-only `pw_preview` cookie set by the
       // preview handshake. Both are pod- + purpose-scoped, so we check they match this request.
       const now = Date.now();
@@ -184,22 +282,34 @@ async function main(): Promise<void> {
     previewBase: process.env.PODWAY_PREVIEW_BASE || undefined,
     // Custom domains (cloud only). Left UNSET unless the edge is provisioned, so an unconfigured
     // deploy — and self-host, which has no custom domains — never does the lookup at all.
-    resolveCustomHost:
-      process.env.PODWAY_DOMAIN_CNAME_TARGET && process.env.PODWAY_DOMAIN_ANYCAST_IP
-        ? async (hostname: string) => customDomains.activePodFor(hostname)
-        : undefined,
+    resolveCustomHost,
     previewPort: Number(process.env.PODWAY_PREVIEW_PORT ?? 3000),
-    resolvePreviewOrigin: async (podId) =>
-      (await control.providerForPod(podId)).podAddress(
-        podId,
-        Number(process.env.PODWAY_PREVIEW_PORT ?? 3000),
-      ),
+    resolvePreviewOrigin: previewOrigin,
+    // Box edges (per-box-edge) ask here, over WireGuard, how to serve a host and whether a token is good.
+    // Inert until a box presents its derived token; answers only about that box's own pods.
+    edgeEndpoints:
+      process.env.PODWAY_PREVIEW_BASE && process.env.BETTER_AUTH_SECRET
+        ? edgeAuthority({
+            secret: process.env.BETTER_AUTH_SECRET,
+            previewBase: process.env.PODWAY_PREVIEW_BASE,
+            lookup: (slug) => control.lookupForPreview(slug),
+            customHost: resolveCustomHost,
+            boxOf: async (podId) => (await db.select({ p: pods.provider }).from(pods).where(eq(pods.id, podId)))[0]?.p ?? "",
+            status: async (ownerId, podId) => (await control.podStatus(ownerId, podId)).status,
+            origin: previewOrigin,
+            badge: badgeFor,
+          })
+        : undefined,
     host: process.env.PODWAY_GATEWAY_HOST ?? "::",
     port: Number(process.env.PODWAY_GATEWAY_PORT ?? 8090),
     // Where to send a signed-out browser that hit a private preview. Explicit
     // PODWAY_APP_ORIGIN, else the first trusted origin, else derived from the
     // preview base (preview.podway.cloud → https://podway.cloud).
     appOrigin: appOrigin(),
+    // "Made with Podway" badge on public pod sites — cloud only (self-host has no Podway plan).
+    badgeFor,
+    // The one timed reconcile pass (GatewayServer.sweepReconcile). Set PODWAY_RECONCILE_SWEEP_MS=0 to disable.
+    reconcileSweepMs: Number(process.env.PODWAY_RECONCILE_SWEEP_MS ?? 90_000),
     // Maintenance wake is opt-in: set PODWAY_MAINTENANCE_DORMANT_DAYS to enable
     // (keeps dormant pods' logins alive; costs a short wake per dormant pod).
     maintenanceDormantMs: process.env.PODWAY_MAINTENANCE_DORMANT_DAYS
@@ -209,35 +319,29 @@ async function main(): Promise<void> {
 
   const { host, port } = await server.listen();
   console.log(`podway-gateway listening on ${host}:${port}`);
-
-  // Fleet reconcile sweep: periodically re-sync every pod's DB record with the
-  // provider's real state, so the owner + admin dashboards always show the truth
-  // without anyone clicking anything — drift (a ghost, a stuck status, a crashed
-  // machine) heals on its own within a sweep. Wake-safe: service.reconcile reads
-  // instance metadata and only dials the agent for a pod already running, so a
-  // suspended pod is never woken. Best-effort + batched so a large fleet can't
-  // hammer the provider. Set PODWAY_RECONCILE_SWEEP_MS=0 to disable.
-  const sweepMs = Number(process.env.PODWAY_RECONCILE_SWEEP_MS ?? 90_000);
-  if (sweepMs > 0) {
-    let sweeping = false;
-    const sweep = async () => {
-      if (sweeping) return; // never overlap a slow sweep with the next tick
-      sweeping = true;
-      try {
-        const pods = await control.listAllPods();
-        for (let i = 0; i < pods.length; i += 6) {
-          await Promise.all(
-            pods.slice(i, i + 6).map((p) => control.reconcile(p.id).catch(() => undefined)),
-          );
-        }
-      } catch (e) {
-        console.error("reconcile_sweep_failed", e);
-      } finally {
-        sweeping = false;
-      }
+  // Per-box edge DNS: `<slug>.<preview base>` → the box, for pods on boxes in PODWAY_EDGE_BOXES (the
+  // per-box cut-over flag). Runs whenever the zone + token are set, so taking a box OUT of the list
+  // deletes its records on the next pass and its pods fall back to the Fly wildcard (TTL 60 s).
+  const edgeZone = process.env.PODWAY_EDGE_DNS_ZONE_ID;
+  const edgeDnsToken = process.env.PODWAY_EDGE_DNS_TOKEN;
+  if (edgeZone && edgeDnsToken && process.env.PODWAY_PREVIEW_BASE) {
+    let syncing = false;
+    const sync = () => {
+      if (syncing) return;
+      syncing = true;
+      void syncEdgeDns({
+        zoneId: edgeZone,
+        token: edgeDnsToken,
+        base: process.env.PODWAY_PREVIEW_BASE!,
+        boxes: parseEdgeBoxes(process.env.PODWAY_EDGE_BOXES),
+        pods: () => db.select({ id: pods.id, provider: pods.provider }).from(pods),
+      })
+        .then((r) => (r.created.length || r.updated.length || r.deleted.length || r.gated.length) && console.log("edge_dns_sync", JSON.stringify(r)))
+        .catch((e) => console.error("edge_dns_sync_failed", e))
+        .finally(() => (syncing = false));
     };
-    setInterval(() => void sweep(), sweepMs).unref();
-    console.log(`podway-gateway reconcile sweep every ${sweepMs}ms`);
+    sync();
+    setInterval(sync, Number(process.env.PODWAY_EDGE_DNS_SYNC_MS ?? 60_000)).unref();
   }
 
   // Custom-domain poller. Without it a domain only advances while the owner is LOOKING at it (the
@@ -254,6 +358,18 @@ async function main(): Promise<void> {
         try {
           const r = await customDomains.pollPending();
           if (r.nowActive.length) console.log(`custom_domain_active ${r.nowActive.join(",")}`);
+          // Went live in THIS pass (never repeats): email the owner + tell the pod's agent. Best-effort.
+          for (const d of r.activated) {
+            await notifyDomainLive(d, {
+              owner: async (ownerId) => (await db.select({ name: user.name, email: user.email }).from(user).where(eq(user.id, ownerId)))[0] ?? null,
+              podName: async (podId) => (await db.select({ name: pods.name }).from(pods).where(eq(pods.id, podId)))[0]?.name ?? null,
+              sendEmail: (to, subject, content) => sendEmail(to, subject, content),
+              sendPodMessage: async (podId, ownerId, body) => {
+                await agentMessages.route({ id: crypto.randomUUID(), ownerId, fromPod: SYSTEM_SENDER, toPod: podId, body });
+              },
+              appUrl: reminderAppUrl,
+            }).catch((e) => console.error("custom_domain_live_notify_failed", d.hostname, e));
+          }
         } catch (e) {
           console.error("custom_domain_poll_failed", e);
         } finally {
@@ -264,22 +380,27 @@ async function main(): Promise<void> {
     console.log(`podway-gateway custom-domain poll every ${domainPollMs}ms`);
   }
 
-  // Daily WARNINGS digest (§7): criticals page immediately (onIncident above);
-  // warnings batch into one ops summary. In-memory cadence — a gateway restart resets
-  // the clock (at most one extra/late digest), acceptable for a best-effort summary.
+  // Daily WARNINGS digest (§7), at 08:00 UTC (ops-alert-noise): criticals page immediately (onIncident above);
+  // warnings and the problems Podway fixed by itself (frozen → restarted, crashed → started) batch into one
+  // summary of the last 24 h. A gateway restart re-arms the timer for the next 08:00, so it never doubles.
   const digestMs = Number(process.env.PODWAY_WARN_DIGEST_MS ?? 24 * 60 * 60_000);
   if (digestMs > 0) {
-    setInterval(() => {
-      void (async () => {
-        try {
-          const text = await control.buildWarnDigest(Date.now() - digestMs);
-          if (text) await notifyOps(text);
-        } catch (e) {
-          console.error("warn_digest_failed", e);
-        }
-      })();
-    }, digestMs).unref();
-    console.log(`podway-gateway warn digest every ${digestMs}ms`);
+    const sendDigest = async () => {
+      try {
+        const text = await control.buildWarnDigest(Date.now() - digestMs);
+        if (text) await notifyOps(text);
+      } catch (e) {
+        console.error("warn_digest_failed", e);
+      }
+    };
+    const next8 = new Date();
+    next8.setUTCHours(8, 0, 0, 0);
+    if (next8.getTime() <= Date.now()) next8.setUTCDate(next8.getUTCDate() + 1);
+    setTimeout(() => {
+      void sendDigest();
+      setInterval(() => void sendDigest(), digestMs).unref();
+    }, next8.getTime() - Date.now()).unref();
+    console.log(`podway-gateway warn digest daily at 08:00 UTC (next ${next8.toISOString()})`);
   }
 
   // Non-payment safety net (cloud only): a daily sweep opens/advances each delinquent account's
@@ -328,9 +449,35 @@ async function main(): Promise<void> {
   // App watch (owner, 2026-10-12): Podway checks every running app pod; 2 failed checks in a row →
   // safe restart, one email to the owner, and the agent is woken to find the cause. See app-watch.ts.
   const appWatchMs = Number(process.env.PODWAY_APP_WATCH_MS ?? 5 * 60_000);
+  let appWatch: AppWatchService | null = null;
+  let appAutoUpdate: AppAutoUpdateService | null = null;
   if (appWatchMs > 0) {
-    const appWatch = new AppWatchService({
-      listPods: () => control.listWatchedAppPods(),
+    appWatch = new AppWatchService({
+      // A pod mid automatic-update is skipped: a restart would fight the upgrade's own health check.
+      listPods: async () => {
+        const ps = (await control.listWatchedAppPods()).filter((p) => !appAutoUpdate?.upgrading.has(p.id));
+        if (!ps.length) return [];
+        // What the last gateway persisted (open incident, last disk warning) — a deploy never repeats it.
+        const saved = new Map(
+          (
+            await db
+              .select({ id: pods.id, downSince: pods.appDownSince, diskWarnedAt: pods.appDiskWarnedAt })
+              .from(pods)
+              .where(inArray(pods.id, ps.map((p) => p.id)))
+          ).map((r) => [r.id, r]),
+        );
+        return ps.map((p) => ({ ...p, downSince: saved.get(p.id)?.downSince ?? null, diskWarnedAt: saved.get(p.id)?.diskWarnedAt ?? null }));
+      },
+      markDown: async (id, since) => void (await db.update(pods).set({ appDownSince: since }).where(eq(pods.id, id))),
+      // Claim today's disk warning atomically: only one writer wins per 24 h (two overlapping machines).
+      claimDiskWarn: async (id, at) =>
+        (
+          await db
+            .update(pods)
+            .set({ appDiskWarnedAt: at })
+            .where(and(eq(pods.id, id), or(isNull(pods.appDiskWarnedAt), lt(pods.appDiskWarnedAt, new Date(at.getTime() - 86_400_000)))))
+            .returning({ id: pods.id })
+        ).length > 0,
       check: (id) => control.appHealth(id),
       restart: (id) => control.restartApp(id),
       sendPodMessage: async (podId, ownerId, body) => {
@@ -344,13 +491,56 @@ async function main(): Promise<void> {
     setInterval(() => {
       if (watching) return; // a slow sweep (restart + settle) never stacks
       watching = true;
-      void appWatch
+      void appWatch!
         .sweep()
         .then((r) => r.restarted.length && console.log("app_watch_restarted", JSON.stringify(r)))
         .catch((e) => console.error("app_watch_sweep_failed", e))
         .finally(() => (watching = false));
     }, appWatchMs).unref();
     console.log(`podway-gateway app watch every ${appWatchMs}ms`);
+  }
+
+  // Automatic app updates (owner, 2026-11-15): once a week, 01:00–02:00 in the owner's timezone, Podway
+  // runs the app engine's check-upgrade and applies only a SAFE version (snapshot + auto-rollback); one
+  // email per action. See app-auto-update.ts. PODWAY_APP_AUTO_UPDATE_MS=0 turns it off.
+  const appAutoUpdateMs = Number(process.env.PODWAY_APP_AUTO_UPDATE_MS ?? 15 * 60_000);
+  if (appAutoUpdateMs > 0) {
+    const auto = new AppAutoUpdateService({
+      listPods: async () => {
+        const ps = await control.listAutoUpdateAppPods();
+        if (!ps.length) return [];
+        const tz = new Map(
+          (await db.select({ id: user.id, tz: user.nightUpdateTz }).from(user)).map((u) => [u.id, u.tz ?? "UTC"]),
+        );
+        return ps.map((p) => ({ ...p, tz: tz.get(p.ownerId) ?? "UTC" }));
+      },
+      appDown: async (id) => appWatch?.isDown(id) || (await control.appHealth(id)).down !== null,
+      markChecked: (id, at) => control.markAppUpdateChecked(id, at),
+      checkUpgrade: async (id) => (await control.appAdmin(id, ["check-upgrade"])).stdout,
+      // Pull + health wait + a possible rollback: give it 30 minutes before we stop waiting.
+      safeUpgrade: async (id, image) => (await control.appAdmin(id, ["safe-upgrade", image, "weekly automatic update"], 30 * 60)).exitCode,
+      recordEvent: (pod, meta) => control.recordAppAutoUpdate(pod, meta),
+      failedVersions: (podId) => control.failedAppVersions(podId),
+      sendPodMessage: async (podId, ownerId, body) => {
+        await agentMessages.route({ id: crypto.randomUUID(), ownerId, fromPod: SYSTEM_SENDER, toPod: podId, body });
+      },
+      notifyOps: (text) => notifyOps(text),
+      owner: async (ownerId) => (await db.select({ name: user.name, email: user.email }).from(user).where(eq(user.id, ownerId)))[0] ?? null,
+      sendEmail: (to, subject, content) => sendEmail(to, subject, content),
+      appUrl: reminderAppUrl,
+    });
+    appAutoUpdate = auto;
+    let autoUpdating = false;
+    setInterval(() => {
+      if (autoUpdating) return; // an upgrade can take minutes; never stack sweeps
+      autoUpdating = true;
+      void auto
+        .sweep()
+        .then((r) => r.length && console.log("app_auto_update", JSON.stringify(r)))
+        .catch((e) => console.error("app_auto_update_sweep_failed", e))
+        .finally(() => (autoUpdating = false));
+    }, appAutoUpdateMs).unref();
+    console.log(`podway-gateway app auto-update every ${appAutoUpdateMs}ms`);
   }
 
   // Fleet health alerts (owner, 2026-10-13): every running pod's /healthz every 15 min → ops Telegram
@@ -361,6 +551,7 @@ async function main(): Promise<void> {
     const fleetHealth = new FleetHealthService({
       listPods: () => control.fleetHealthSnapshot(),
       notify: (text) => notifyOps(text),
+      once: (id, problem) => control.opsAlertOnce(id, `health:${problem}`),
     });
     let sweepingHealth = false;
     setInterval(() => {
@@ -381,8 +572,18 @@ async function main(): Promise<void> {
   if (certWatchMs > 0) {
     const certWatch = new DomainCertWatch({
       listActive: () =>
-        db.select({ id: customDomainsTable.id, hostname: customDomainsTable.hostname, podId: customDomainsTable.podId, ownerId: customDomainsTable.ownerId })
+        db.select({ id: customDomainsTable.id, hostname: customDomainsTable.hostname, podId: customDomainsTable.podId, ownerId: customDomainsTable.ownerId, warnedAt: customDomainsTable.certWarnedAt })
           .from(customDomainsTable).where(eq(customDomainsTable.status, "active")),
+      // Claim today's warning atomically (once a day per domain, across deploys and overlapping machines).
+      claimWarn: async (id, at) =>
+        (
+          await db
+            .update(customDomainsTable)
+            .set({ certWarnedAt: at })
+            .where(and(eq(customDomainsTable.id, id), or(isNull(customDomainsTable.certWarnedAt), lt(customDomainsTable.certWarnedAt, new Date(at.getTime() - 86_400_000)))))
+            .returning({ id: customDomainsTable.id })
+        ).length > 0,
+      clearWarn: async (id) => void (await db.update(customDomainsTable).set({ certWarnedAt: null }).where(eq(customDomainsTable.id, id))),
       probe: (hostname) =>
         new Promise((resolve) => {
           const sock = tls.connect({ host: hostname, port: 443, servername: hostname, timeout: 15_000 }, () => {
@@ -407,23 +608,133 @@ async function main(): Promise<void> {
     console.log(`podway-gateway domain cert watch every ${certWatchMs}ms`);
   }
 
+  // Custom-domain uptime (owner, 2026-12-03): every live main domain is opened from outside every 5 min —
+  // 2 bad checks (no answer in 10 s, an error status, or > 5 s) → one owner email a day; many sites failing in
+  // the same round → one ops alert and no owner email (domain-uptime.ts). Cloud only: self-host has no
+  // custom domains. PODWAY_DOMAIN_UPTIME_MS=0 turns it off.
+  const uptimeMs = Number(process.env.PODWAY_DOMAIN_UPTIME_MS ?? 5 * 60_000);
+  if (uptimeMs > 0 && process.env.PODWAY_EDITION !== "oss") {
+    const uptime = new DomainUptimeWatch({
+      listDomains: async () =>
+        (
+          await db
+            .select({
+              id: customDomainsTable.id,
+              hostname: customDomainsTable.hostname,
+              podId: customDomainsTable.podId,
+              podName: pods.name,
+              ownerId: customDomainsTable.ownerId,
+              path: customDomainsTable.uptimePath,
+              expectStatus: customDomainsTable.uptimeExpectStatus,
+              state: customDomainsTable.uptime,
+            })
+            .from(customDomainsTable)
+            .innerJoin(pods, eq(pods.id, customDomainsTable.podId))
+            // A suspended pod is down on purpose: not an incident.
+            .where(and(eq(customDomainsTable.status, "active"), isNull(customDomainsTable.redirectTo), eq(pods.status, "running")))
+        ).map((r) => ({ ...r, state: r.state as UptimeState | null })),
+      // GET with a 10 s budget for the WHOLE answer (headers + body): a site crawling at 2.5 KB/s is down.
+      // Redirects are not followed (a 3xx is healthy). The body is read and dropped, never kept.
+      probe: async (url) => {
+        const t0 = performance.now();
+        try {
+          const res = await fetch(url, { redirect: "manual", signal: AbortSignal.timeout(10_000), headers: { "user-agent": "Podway-Uptime/1.0 (+https://podway.io)" } });
+          if (res.body) for await (const _ of res.body) void _;
+          return { status: res.status, ms: performance.now() - t0, error: null };
+        } catch (e) {
+          const name = (e as Error)?.name;
+          const cause = (e as { cause?: { code?: string } })?.cause?.code;
+          return { status: null, ms: performance.now() - t0, error: name === "TimeoutError" || name === "AbortError" ? "timeout" : (cause ?? (e as Error)?.message ?? "error") };
+        }
+      },
+      save: async (id, state) => void (await db.update(customDomainsTable).set({ uptime: state }).where(eq(customDomainsTable.id, id))),
+      event: (podId, type, meta) => control.uptimeEvent(podId, type, meta),
+      owner: async (ownerId) =>
+        (await db.select({ name: user.name, email: user.email, tz: user.nightUpdateTz }).from(user).where(eq(user.id, ownerId)))[0] ?? null,
+      sendEmail: (to, subject, content) => sendEmail(to, subject, content),
+      notifyOps: (text) => notifyOps(text),
+      appUrl: reminderAppUrl,
+      concurrency: 4,
+    });
+    setInterval(() => {
+      // sweep() returns null while the previous round still runs: rounds never stack.
+      void uptime
+        .sweep()
+        .then((r) => r && (r.opened.length || r.closed.length || r.platform) && console.log("domain_uptime", JSON.stringify(r)))
+        .catch((e) => console.error("domain_uptime_failed", e));
+    }, uptimeMs).unref();
+    console.log(`podway-gateway domain uptime every ${uptimeMs}ms`);
+  }
+
   // Night auto-update (owner, 2026-10-13; ON by default 2026-10-15): every account not switched off gets the idle bulk
   // update once a night, 03:00–05:00 their time, and one summary email. Cloud only; see night-update.ts.
   const nightMs = Number(process.env.PODWAY_NIGHT_UPDATE_SWEEP_MS ?? 15 * 60_000);
+  // "Update when ready" for busy pods (#487) — off by default since 2026-10-20 (see askReady below).
+  const updateWhenReady = process.env.PODWAY_UPDATE_WHEN_READY === "1";
   const nightPin = process.env.PODWAY_INCUS_IMAGE_DIGEST ?? null;
   const nightImage = process.env.PODWAY_BASE_IMAGE;
+  // App bundles (fast-ship-loop D4): after the image step, the current bundle goes to idle pods whose IMAGE
+  // is current, under the same rules. Off until the box serves the archives (PODWAY_BUNDLE_BASE_URL).
+  const bundleBase = process.env.PODWAY_BUNDLE_BASE_URL;
+  // Its own switch, OFF unless PODWAY_BUNDLE_AUTO_APPLY=1 (2026-11-03): the base URL only says WHERE pods
+  // fetch bundles; whether the night run pushes the current bundle to every idle pod is a separate call.
+  const bundleAutoApply = process.env.PODWAY_BUNDLE_AUTO_APPLY === "1";
+  const shortDigest = (d: string) => (d.startsWith("sha256:") ? d.slice(7, 19) : d.slice(0, 12));
+  // The current bundle and who is behind it, or null when the box serves no bundles.
+  const bundleTarget = async () => {
+    if (!bundleBase) return null;
+    const cur = (await db.select().from(appBundles).where(eq(appBundles.status, "current")))[0];
+    if (!cur) return null;
+    const imgs = await db
+      .select({ digest: podBaseImages.digest, version: podBaseImages.version, bundleId: podBaseImages.bundleId })
+      .from(podBaseImages);
+    const byDigest = new Map(imgs.map((i) => [shortDigest(i.digest), i]));
+    const bundleVersions = new Map((await db.select({ id: appBundles.id, version: appBundles.version }).from(appBundles)).map((b) => [b.id, b.version]));
+    return {
+      delivery: { id: cur.id, baseUrl: bundleBase, coreSha256: cur.coreSha256, parts: cur.parts.map((p) => ({ name: p.name, sha256: p.sha256 })) },
+      behind: (p: { imageDigest: string | null; bundleId?: string | null }) =>
+        bundleBehind(p, p.imageDigest ? (byDigest.get(shortDigest(p.imageDigest)) ?? null) : null, cur, p.bundleId ? bundleVersions.get(p.bundleId) : null),
+    };
+  };
+  const bundleStep = async (ownerId: string): Promise<string[]> => {
+    const t = bundleAutoApply ? await bundleTarget() : null;
+    return t ? control.applyBundleToIdlePods(ownerId, nightPin, IDLE_UPDATE_DWELL_MS, t.delivery, t.behind) : [];
+  };
   if (nightMs > 0 && nightPin && nightImage && process.env.PODWAY_EDITION !== "oss") {
     const night = new NightUpdateService({
       listOwners: async () =>
         (
           await db
-            .select({ id: user.id, tz: user.nightUpdateTz, name: user.name, email: user.email })
+            .select({ id: user.id, tz: user.nightUpdateTz, name: user.name, email: user.email, ranOn: user.nightUpdateRanOn })
             .from(user)
             .where(eq(user.nightUpdateOff, false))
         ).map((o) => ({ ...o, tz: o.tz ?? "UTC" })), // tz not learned yet → UTC
-      behindPods: (ownerId) => control.podsBehind(ownerId, nightPin),
-      updateIdle: async (ownerId) =>
-        (await control.updateIdlePods(ownerId, nightPin, IDLE_UPDATE_DWELL_MS, nightImage)).started,
+      // Claim tonight atomically: only one writer flips the date, so a deploy (or two overlapping
+      // machines) never runs the owner twice.
+      markRan: async (ownerId, date) =>
+        (
+          await db
+            .update(user)
+            .set({ nightUpdateRanOn: date })
+            .where(and(eq(user.id, ownerId), or(isNull(user.nightUpdateRanOn), ne(user.nightUpdateRanOn, date))))
+            .returning({ id: user.id })
+        ).length > 0,
+      behindPods: async (ownerId) => {
+        const held = await control.updateHolds(ownerId); // a running job holds the update (update-hold)
+        return (await control.podsBehind(ownerId, nightPin)).map((p) => ({ ...p, hold: held.get(p.id)?.reason ?? null }));
+      },
+      updateIdle: async (ownerId) => [
+        ...(await control.updateIdlePods(ownerId, nightPin, IDLE_UPDATE_DWELL_MS, nightImage)).started,
+        ...(await bundleStep(ownerId).catch((e) => {
+          console.error("bundle_auto_apply_failed", e);
+          return [] as string[];
+        })),
+      ],
+      // Busy pods: ask their agent to get ready (once per image); the sweep below updates them later.
+      // OFF unless PODWAY_UPDATE_WHEN_READY=1 (owner, 2026-10-20): an agent said "ready" while a nightly
+      // crawl ran inside its service, and the update killed the crawl two nights running.
+      askReady: updateWhenReady ? (ownerId, skip) => control.askBusyPodsToGetReady(ownerId, nightPin, skip) : undefined,
+      readyUpdatedSince: (ownerId, sinceMs) => control.readyUpdatesSince(ownerId, sinceMs),
       sendEmail: (to, subject, content) => sendEmail(to, subject, content),
       appUrl: reminderAppUrl,
     });
@@ -434,6 +745,34 @@ async function main(): Promise<void> {
         .catch((e) => console.error("night_update_sweep_failed", e));
     }, nightMs).unref();
     console.log(`podway-gateway night auto-update sweep every ${nightMs}ms`);
+    // Update when idle (owner, 2026-11-12): pods the owner's bulk "Update idle pods" skipped as busy update as
+    // soon as they are idle — any time of day, same rules and handoff. Only owners with a marked pod are read.
+    const whenIdleMs = Number(process.env.PODWAY_UPDATE_WHEN_IDLE_SWEEP_MS ?? 2 * 60_000);
+    if (whenIdleMs > 0)
+      setInterval(() => {
+        void (async () => {
+          const owners = await db.selectDistinct({ id: pods.ownerId }).from(pods).where(isNotNull(pods.updateWhenIdleSince));
+          if (!owners.length) return;
+          const bundle = (await bundleTarget().catch(() => null)) ?? undefined;
+          for (const o of owners) {
+            const started = await control
+              .updatePendingWhenIdle(o.id, nightPin, IDLE_UPDATE_DWELL_MS, nightImage, bundle)
+              .catch((e) => (console.error("update_when_idle_failed", e), [] as string[]));
+            if (started.length) console.log("update_when_idle", JSON.stringify({ owner: o.id, started }));
+          }
+        })().catch((e) => console.error("update_when_idle_sweep_failed", e));
+      }, whenIdleMs).unref();
+    // All day: update the pods whose agent said it is ready (asked by the night run). Same owners,
+    // same image; the agent picked its own safe point, so the time of day does not matter.
+    if (updateWhenReady) setInterval(() => {
+      void (async () => {
+        const owners = await db.select({ id: user.id }).from(user).where(eq(user.nightUpdateOff, false));
+        for (const o of owners) {
+          const started = await control.updateReadyPods(o.id, nightPin, nightImage).catch(() => [] as string[]);
+          if (started.length) console.log("update_when_ready", JSON.stringify({ owner: o.id, started }));
+        }
+      })().catch((e) => console.error("update_when_ready_sweep_failed", e));
+    }, nightMs).unref();
   }
 
   const reminderMs = Number(process.env.PODWAY_LOGIN_REMINDER_SWEEP_MS ?? 60 * 60_000);
@@ -442,6 +781,44 @@ async function main(): Promise<void> {
       void loginReminders.sweep().catch((e) => console.error("login_reminder_sweep_failed", e));
     }, reminderMs).unref();
     console.log(`podway-gateway login-reminder sweep every ${reminderMs}ms`);
+  }
+
+  // Activation funnel: ONE "your pod is ready for you" email ~24 h after sign-up to an owner who stalled
+  // (no agent signed in, no app opened). Cloud only; at most once per user (user.stall_reminder_at).
+  const stallMs = Number(process.env.PODWAY_STALL_REMINDER_SWEEP_MS ?? 60 * 60_000);
+  if (stallMs > 0 && process.env.PODWAY_EDITION !== "oss") {
+    const stallReminders = new StallReminderService({
+      ...drizzleStallDeps(db),
+      sendEmail: (to, subject, content) => sendEmail(to, subject, content),
+      appUrl: reminderAppUrl,
+    });
+    setInterval(() => {
+      void stallReminders
+        .sweep()
+        .then((sent) => sent.length && console.log("stall_reminder_sent", JSON.stringify({ users: sent.length })))
+        .catch((e) => console.error("stall_reminder_sweep_failed", e));
+    }, stallMs).unref();
+  }
+
+  // Incus watchdog (incident 2026-12-11, incus-watchdog.ts): probe every minute; a gateway that reached Incus
+  // and then lost it for 5 checks alerts ops and exits so Fly restarts it. PODWAY_INCUS_WATCHDOG_MS=0 turns it off.
+  const watchdogMs = Number(process.env.PODWAY_INCUS_WATCHDOG_MS ?? 60_000);
+  // One watchdog per box (multi-box-us D7): box 1 restarts the gateway as above; any other box only alerts — a
+  // Phoenix outage must never restart the gateway that serves every Germany pod.
+  if (watchdogMs > 0) {
+    apis.forEach((api, i) => {
+      const box = boxes[i]!.name;
+      const tick = incusWatchdog({
+        probe: () => api.serverConfig(10_000),
+        reset: () => api.resetConnections(),
+        alert: (text) => notifyOps(text),
+        exit: () => process.exit(1),
+        alertOnly: i > 0,
+        box: i > 0 ? box.replace(/^incus-/, "") : undefined,
+        log: (event, data) => console.error(JSON.stringify({ ts: new Date().toISOString(), level: "error", svc: "gateway", event, box, ...data })),
+      });
+      setInterval(() => void tick(), watchdogMs).unref();
+    });
   }
 
   for (const sig of ["SIGTERM", "SIGINT"] as const) {

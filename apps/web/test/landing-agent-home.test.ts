@@ -29,10 +29,12 @@ describe("agent-home landing preview", () => {
       "utf8",
     );
 
-    expect(LANDING_VARIANTS).toEqual(["outcomes", "agent-computer", "agent-home", "selfhost"]);
+    expect(LANDING_VARIANTS).toEqual(["outcomes", "agent-computer", "agent-home", "selfhost", "business"]);
     expect(isLandingVariant("agent-home")).toBe(true);
-    expect(source).toContain("TrackedLink");
-    expect(source.match(/landing_primary_cta/g)).toHaveLength(2);
+    // The two CTAs are the shared AccountCta; an `item` makes it a TrackedLink firing landing_primary_cta.
+    const ctaSource = readFileSync(new URL("../components/account-cta.tsx", import.meta.url), "utf8");
+    expect(source.match(/<AccountCta [^\n]*item="agent-home-/g)).toHaveLength(2);
+    expect(ctaSource).toContain('eventName="landing_primary_cta"');
     expect(trackingSource).toContain('/preview/landing/');
   });
 

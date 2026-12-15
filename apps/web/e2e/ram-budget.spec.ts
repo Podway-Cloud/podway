@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { login, launchPod } from "./helpers";
+import { login, launchPod, openMoreOptions } from "./helpers";
 
 /**
  * The RAM-budget launch gate in the browser (test-reliability 2.5). A no-card account has a 16 GB
@@ -17,36 +17,25 @@ test.describe("RAM-budget launch gate", () => {
     await launchPod(page, "nextjs-starter", { name: "ram-filler" }); // Medium = 4 GB used
 
     // Pick the size by clicking it, like a person: the wizard's session draft wins over `?size=`.
-    const reviewFor = async (size: "XL" | "Large") => {
+    const pick = async (size: "XL" | "Large") => {
       await page.goto("/dashboard/pods/new?env=nextjs-starter");
       await page.locator("#pod-name").fill(`ram-${size.toLowerCase()}`);
-      const pick = page.getByRole("button", { name: new RegExp(`\\b${size}\\b`) });
-      await pick.click();
-      await expect(pick).toHaveAttribute("aria-pressed", "true");
-      for (let guard = 0; guard < 6; guard++) {
-        if ((await page.getByRole("button", { name: /^create pod$/i }).count()) > 0) return;
-        await page.getByRole("button", { name: /^next$/i }).click();
-      }
-      throw new Error("never reached the Review step");
+      await openMoreOptions(page);
+      const btn = page.getByRole("button", { name: new RegExp(`\\b${size}\\b`) });
+      await btn.click();
+      await expect(btn).toHaveAttribute("aria-pressed", "true");
     };
 
-    // XL (16 GB) against 12 GB free → blocked, with the reason and the way out.
-    await reviewFor("XL");
-    await expect(page.getByRole("button", { name: /^create pod$/i })).toBeDisabled();
-    await expect(page.getByText(/This 16 GB pod won’t fit your 12 GB free/)).toBeVisible();
-
-    // The Basics step shows the same budget line in the destructive tone, with a support link.
-    await page.getByRole("button", { name: /^back$/i }).click();
-    for (let guard = 0; guard < 6 && (await page.locator("#pod-name").count()) === 0; guard++) {
-      await page.getByRole("button", { name: /^back$/i }).click();
-    }
-    const budget = page.getByText(/Uses 16 GB of your 12 GB free/);
+    // One screen (create-wizard-v1): the over-budget size blocks Create and says why, right there.
+    await pick("XL");
+    await expect(page.getByRole("button", { name: /^create my pod$/i })).toBeDisabled();
+    await expect(page.getByText(/This 16 GB pod needs more memory than you have left \(12 GB\)/)).toBeVisible();
+    const budget = page.getByText(/Uses 16 GB of the 12 GB memory you have left/);
     await expect(budget).toBeVisible();
     await expect(budget).toHaveClass(/text-destructive/);
     await expect(page.getByRole("button", { name: "contact support" })).toBeVisible();
 
-    // Large (8 GB) fits the same 12 GB → Create is enabled.
-    await reviewFor("Large");
-    await expect(page.getByRole("button", { name: /^create pod$/i })).toBeEnabled();
+    await pick("Large");
+    await expect(page.getByRole("button", { name: /^create my pod$/i })).toBeEnabled();
   });
 });

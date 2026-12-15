@@ -199,3 +199,21 @@ describe("relentless rule + skill follow the hold switch", () => {
     }
   });
 });
+
+describe("public-project: the pasted public repo is cloned like an env repo (no token, no new image)", () => {
+  it("maps githubRepo to spec.repo (https, no ref) and drops githubRepo; BYO keeps githubRepo", async () => {
+    const { resolved, envDir } = await makePod();
+    const specOf = async (r: typeof resolved, githubRepo?: string) => {
+      const files = await buildInitFiles({ id: "x", resolved: r, envDir, githubRepo });
+      return JSON.parse(Buffer.from(files.find((f) => f.guest_path === "/etc/podway/pod-spec.json")!.raw_value, "base64").toString()) as {
+        repo?: { url: string; ref: string | null } | null;
+        githubRepo?: string;
+      };
+    };
+    const pub = await specOf({ ...resolved, publicRepo: true }, "withastro/astro");
+    expect(pub.repo).toEqual({ url: "https://github.com/withastro/astro.git", ref: null });
+    expect(pub.githubRepo).toBeUndefined();
+    const byo = await specOf({ ...resolved, publicRepo: false }, "me/private-thing");
+    expect(byo.githubRepo).toBe("me/private-thing");
+  });
+});

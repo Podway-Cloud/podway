@@ -98,6 +98,10 @@ export const SecretDecl = z.object({
   /** Podway makes a random value at pod creation when the owner gives none (e.g. an app's first admin
    * password). It lands in the pod's Secrets tab, where the owner can reveal it — no agent needed. */
   generate: z.boolean().default(false),
+  /** This secret is the app's first SIGN-IN (a generated admin password or token): the pod page shows it
+   * under "Open <App>" with Reveal + Copy. `user` is the account to sign in as; omit it when the app asks
+   * for the password alone. YAML: `signIn: { user: admin }` or `signIn: {}`. */
+  signIn: z.object({ user: z.string().min(1).max(120).optional() }).optional(),
 });
 
 export const LifecyclePolicyEnum = z.enum(["auto", "awake-hours", "always-on", "scheduled"]);
@@ -165,6 +169,9 @@ export const EnvironmentSchema = z
      * (the "Bring a GitHub repo" picker). Only byo/oss-style engines set it — envs
      * with a prebuilt ~/work app leave it false so the field never shows. */
     byoRepo: z.boolean().default(false),
+    /** Whether this env opens ANY public GitHub project by link (no GitHub account): the launch form asks
+     * for a link, and the pod clones it read-only (no push access). public-project sets it. */
+    publicRepo: z.boolean().default(false),
     /** What the pod IMAGE must provide for this env's agent to do its job.
      *
      * ⚠ Today every env boots ONE shared `pod-base` image, so this does NOT change
@@ -222,6 +229,7 @@ export const KNOWN_TOP_LEVEL_KEYS = [
   // schema object above.
   "shared",
   "byoRepo",
+  "publicRepo",
   "capabilities",
   "base",
   "agents",

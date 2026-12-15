@@ -9,7 +9,9 @@ for the full set of controls; launching a new environment lives on a dedicated e
 ### Requirement: The dashboard uses a sidebar shell with a bottom user menu
 
 The dashboard SHALL present a persistent sidebar with a clickable logo (→ `/dashboard`), primary
-nav, and a user menu pinned to the bottom that holds Sign out. There is no account-level login
+nav, and a user menu pinned to the bottom that holds Sign out. The primary nav SHALL be Pods, Create a
+pod, Billing (when shown) and Settings; Agents chat is NOT in the menu (owner, 2026-12-07) though its page
+`/dashboard/chat` still works. There is no account-level login
 management here — agent logins live per pod on each pod's own volume.
 
 #### Scenario: User menu holds the sign-out action
@@ -17,6 +19,54 @@ management here — agent logins live per pod on each pod's own volume.
 - **WHEN** the user opens the bottom user menu
 - **THEN** it shows a Sign out action (not in the top-right or a page footer) and no account-level
   login management
+
+### Requirement: Account Settings is one page with tabs on top
+
+The menu SHALL list Settings as ONE item (no sub-items, desktop rail and phone sheet alike) linking to
+`/dashboard/settings`. The page SHALL show the title "Settings" and a tab strip on top — the pod cockpit's
+tab look — with one tab per category, in this order: **Notifications** (sign-in reminder emails),
+**Updates** (overnight updates of idle pods + timezone), **Connections** (the account GitHub connection,
+then the relay — titled "Home connection (relay)" — under an "Advanced · rarely needed" heading, visible,
+at the anchor `#relay`), **Sign-in** (passkeys) and **Appearance** (theme). Each tab SHALL open with a
+one-line intro, and every row SHALL say in plain words what it does and when you would want it.
+
+The tab SHALL live in the path: `/dashboard/settings` opens the first tab and `/dashboard/settings/<id>`
+opens that tab, so the former per-category links keep working with no redirect. Switching tabs SHALL be
+instant (no server round trip) and SHALL rewrite the path to the new tab, so a refresh or a shared link
+reopens it. On a phone the strip SHALL scroll sideways inside itself; the page SHALL NOT scroll sideways.
+The link for an owner whose relay is needed (`podway relay status` / `podway info` print it) SHALL be
+`<dashboard origin>/dashboard/settings/connections#relay`. The open phone sheet SHALL cover the cookie bar
+rather than make room for it, so the account item sits at the bottom of the sheet.
+
+Editions: a category whose every card is unavailable in the running edition SHALL be omitted from the tab
+strip and its URL SHALL be not found — on self-host that is **Updates** (night auto-update is cloud-only)
+and **Connections** (the relay and the account-level GitHub connection are cloud-only). **Sign-in** SHALL
+appear only where passkeys are enabled.
+
+#### Scenario: One Settings item, tabs on the page
+
+- **WHEN** the owner opens the menu (desktop rail or phone sheet)
+- **THEN** Settings SHALL be a single item with no sub-items, and a tap SHALL open `/dashboard/settings` on
+  the Notifications tab (closing the phone sheet)
+- **WHEN** the owner taps the Appearance tab
+- **THEN** the Appearance panel SHALL show, the path SHALL be `/dashboard/settings/appearance`, and a
+  refresh SHALL stay on Appearance
+
+#### Scenario: An old category link lands on its tab
+
+- **WHEN** the owner opens `/dashboard/settings/connections#relay`
+- **THEN** the Connections tab SHALL be selected and the relay row SHALL show
+
+#### Scenario: Cookie bar shown under the phone menu
+
+- **WHEN** the cookie bar is showing and the owner opens the phone menu
+- **THEN** the account item SHALL sit at the sheet's bottom (only its own padding below it) and be tappable
+
+#### Scenario: Self-host hides empty categories
+
+- **WHEN** the edition is self-host
+- **THEN** the tab strip SHALL NOT show Updates or Connections, and `/dashboard/settings/connections`
+  SHALL return not found
 
 ### Requirement: Pods render as a single-column list of row cards
 
@@ -92,7 +142,7 @@ building, and so on). It does not render a mini-terminal-preview slot or a separ
 The dashboard SHALL support three themes — **podway** (the default navy-dark look), **dark** (a
 neutral dark theme), and **light** — applied via `next-themes` (`attribute="data-theme"` on
 `<html>`, `storageKey="podway-theme"`). The owner's choice SHALL persist per-browser across visits.
-An **Appearance** switcher on the Settings page SHALL let the owner pick between the three.
+An **Appearance** switcher on the Settings → Appearance page SHALL let the owner pick between the three.
 
 The design-token contract lives in `globals.css`: subtle dashboard surfaces SHALL be drawn from
 `var()`-based alpha tokens (`--surface-1`/`--surface-2`/`--surface-3`, exposed as the

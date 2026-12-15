@@ -1,5 +1,5 @@
 import { readFileSync, writeFileSync, openSync, closeSync, rmSync } from "node:fs";
-import type { MetricSample, MetricsSnapshot, BoxStats, PodAgentState, PodIssue, RcState } from "@podway/shared";
+import type { MetricSample, MetricsSnapshot, BoxStats, BoxPod, PodAgentState, PodIssue, RcState, PodUsageNow, AgentAuthState } from "@podway/shared";
 import type {
   SandboxProvider,
   CodexPairing,
@@ -10,6 +10,8 @@ import type {
   FetchReport,
   GithubRepo,
   CloneResult,
+  BundleDelivery,
+  BundleApplyResult,
 } from "./provider.js";
 import {
   ProviderError,
@@ -94,7 +96,7 @@ export class FakeProvider implements SandboxProvider {
    * flow run hermetically in dev/e2e. */
   private agents = new Map<string, string[]>();
   constructor(
-    private readonly opts: { region?: string; agentEndpoint?: string; previewEndpoint?: string } = {},
+    private readonly opts: { region?: string; agentEndpoint?: string; previewEndpoint?: string; agentInputEndpoint?: string } = {},
   ) {}
 
   async createPod(input: CreatePodInput): Promise<PodInfo> {
@@ -159,6 +161,21 @@ export class FakeProvider implements SandboxProvider {
       }
       return { exitCode: 0, stdout: JSON.stringify({ ok: false }), stderr: "" };
     }
+    // Simulated `/agent/relogin` for Codex: the pod starts a fresh login and prints its link only NOW — what a
+    // real pod does. A test that scripted the "new" link up front raced the reconnect action, which then read
+    // that link as the OLD one and waited for a different one until it timed out (codex-signin-flow, 2026-11-12).
+    if (script.includes("agent/relogin") && script.includes('"agent":"codex"')) {
+      const scripted = this.scripted(id);
+      // A device-code relogin (phones lead with it) prints the code instead of the link.
+      if (script.includes('"codexLogin":"device"') && scripted.codexDeviceCodeOnRelogin) {
+        this.setScripted(id, { codexAuthUrl: scripted.codexDeviceCodeOnRelogin, codexAuthState: undefined });
+        return { exitCode: 0, stdout: JSON.stringify({ ok: true }), stderr: "" };
+      }
+      if (scripted.codexAuthUrlOnRelogin) {
+        this.setScripted(id, { codexAuthUrl: scripted.codexAuthUrlOnRelogin, codexAuthState: undefined });
+        return { exitCode: 0, stdout: JSON.stringify({ ok: true }), stderr: "" };
+      }
+    }
     const r = this.execHandler?.(script, cmd, id);
     if (typeof r === "string") return { exitCode: 0, stdout: r, stderr: "" };
     return r ?? { exitCode: 0, stdout: "", stderr: "" };
@@ -176,7 +193,10 @@ export class FakeProvider implements SandboxProvider {
     this.applyDelta(id, next);
     return next;
   }
-  async resize(id: string): Promise<PodInfo> {
+  async resize(id: string, _resources?: unknown, onStage?: (stage: string) => void): Promise<PodInfo> {
+    // The real provider's stage order (honest-pod-progress), so the cockpit's step list is testable.
+    onStage?.("stopping");
+    onStage?.("resizing");
     // The fake box has infinite headroom — sizing is a no-op, just prove the call
     // reaches the provider and the pod stays live.
     //
@@ -188,6 +208,8 @@ export class FakeProvider implements SandboxProvider {
     if (this.resizeDelayMs > 0) {
       await new Promise((r) => setTimeout(r, this.resizeDelayMs));
     }
+    onStage?.("starting");
+    onStage?.("waiting for agent");
     return this.require(id);
   }
 
@@ -197,6 +219,7 @@ export class FakeProvider implements SandboxProvider {
     return { snapshotId: "fake-snap" };
   }
   async destroy(id: string): Promise<void> {
+    if (this.scripted(id).destroyFails) throw new Error("scripted teardown failure");
     this.applyDelta(id, null);
     this.agents.delete(id);
   }
@@ -224,6 +247,14 @@ export class FakeProvider implements SandboxProvider {
     this.require(id);
     this.refreshConfigCalls.push({ id, files: opts.claudeFiles?.length ?? 0 });
     return { refreshed: true };
+  }
+  /** App bundle updates recorded for e2e/tests (fast-ship-loop D4). A bundle id starting "bad" rolls back. */
+  readonly applyBundleCalls: { id: string; bundleId: string }[] = [];
+  async applyBundle(id: string, b: BundleDelivery): Promise<BundleApplyResult> {
+    this.require(id);
+    this.applyBundleCalls.push({ id, bundleId: b.id });
+    if (b.id.startsWith("bad")) return { ok: false, reason: "rolled_back", detail: "fake: pod-agent did not come back" };
+    return { ok: true, bundleId: b.id, pushedParts: b.parts.map((p) => p.name) };
   }
   async endpoint(id: string): Promise<string> {
     const p = this.require(id);
@@ -266,6 +297,17 @@ export class FakeProvider implements SandboxProvider {
   sentAgentInput: { id: string; agent: string; text: string }[] = [];
   async sendAgentInput(id: string, agent: string, text: string): Promise<void> {
     this.sentAgentInput.push({ id, agent, text });
+    // e2e runs a REAL pod-agent: type into its window like IncusProvider does, so the cockpit's code
+    // submit (HTTP, not the terminal socket) reaches the shell the test watches.
+    const base = this.opts.agentInputEndpoint;
+    if (!base) return;
+    const res = await fetch(`${base.replace(/\/$/, "")}/agent/input`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ agent, text }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!res.ok) throw new Error(((await res.json().catch(() => null)) as { error?: string } | null)?.error || "couldn't send the code to the agent");
   }
 
   /**
@@ -288,6 +330,7 @@ export class FakeProvider implements SandboxProvider {
     agentStatus?: string;
     codexStatus?: string;
     agentWaitingFor?: string;
+    agentBackgroundTasks?: number;
     appListening?: boolean;
     expiresAt?: number | null;
     /** Script the claude-code agent's LIVE sign-in URL (what the gateway scrapes from `claude /login`).
@@ -302,6 +345,25 @@ export class FakeProvider implements SandboxProvider {
     /** What `rcState` becomes after a scripted `/agent/rc-restore` call succeeds (see exec()
      * above). Unset ⇒ the simulated restore reports `{ok:false}`, same as today's no-op default. */
     rcRestoreTo?: RcState;
+    /** CPU/disk on /healthz. null = a pod-agent that has not sampled (or predates usage) → "—". */
+    usage?: PodUsageNow | null;
+    /** Codex's sign-in, scripted like Claude's: signed in or not, its LIVE sign-in value (the ChatGPT link or
+     * a device code), and whether remote control is on — so e2e can drive Reconnect → Paste the link →
+     * connected → pairing on one pod (owner's real test, 2026-11-11). */
+    codexAuthed?: boolean;
+    codexAuthUrl?: string | null;
+    codexRcActive?: boolean;
+    /** The Codex sign-in link the fake pod prints once `/agent/relogin` reaches it (see exec()), so a test
+     * never races the reconnect action by scripting the "new" link before the action read the old state. */
+    codexAuthUrlOnRelogin?: string;
+    /** The device code the fake pod prints once a `"codexLogin":"device"` relogin reaches it. */
+    codexDeviceCodeOnRelogin?: string;
+    /** Codex's classified sign-in state, verbatim (e.g. a login that exited under the owner); a relogin clears it. */
+    codexAuthState?: AgentAuthState;
+    /** Claude's classified sign-in state, verbatim (signed in after a paste, a login that ended…). */
+    claudeAuthState?: AgentAuthState;
+    /** Teardown fails (every attempt) — e2e for the Delete error path. */
+    destroyFails?: boolean;
   } {
     const f = this.stateFile;
     if (!f) return {};
@@ -317,11 +379,21 @@ export class FakeProvider implements SandboxProvider {
           agentStatus?: string;
           codexStatus?: string;
           agentWaitingFor?: string;
+          agentBackgroundTasks?: number;
           appListening?: boolean;
           expiresAt?: number | null;
           claudeAuthUrl?: string | null;
           rcState?: RcState;
           rcRestoreTo?: RcState;
+          usage?: PodUsageNow | null;
+          codexAuthed?: boolean;
+          codexAuthUrl?: string | null;
+          codexRcActive?: boolean;
+          codexAuthUrlOnRelogin?: string;
+          codexDeviceCodeOnRelogin?: string;
+          codexAuthState?: AgentAuthState;
+          claudeAuthState?: AgentAuthState;
+          destroyFails?: boolean;
         }
       >;
       return all[id] ?? {};
@@ -335,7 +407,7 @@ export class FakeProvider implements SandboxProvider {
    * outside this class. Best-effort, matching scripted()'s own read: a test double must never
    * take the run down over a sidecar-file race. No-ops when there's no shared state file (e.g. a
    * unit test running the fake provider in-memory, not through e2e). */
-  private setScripted(id: string, patch: { rcState?: RcState }): void {
+  private setScripted(id: string, patch: { rcState?: RcState; codexAuthUrl?: string; codexAuthState?: undefined }): void {
     const f = this.stateFile;
     if (!f) return;
     try {
@@ -373,10 +445,10 @@ export class FakeProvider implements SandboxProvider {
         return {
           id: a,
           window: i,
-          authed,
+          authed: a === "codex" && scripted.codexAuthed !== undefined ? scripted.codexAuthed : authed,
           rcActive:
             a === "codex"
-              ? process.env.PODWAY_FAKE_CODEX_RC === "1"
+              ? (scripted.codexRcActive ?? process.env.PODWAY_FAKE_CODEX_RC === "1")
               : rcState !== undefined
                 ? rcState === "active"
                 : this.sessionUrl != null,
@@ -384,6 +456,9 @@ export class FakeProvider implements SandboxProvider {
           // Scriptable LIVE sign-in URL (claude-code only) — the paste-box seam for a reconnect on an
           // already-authed agent, whose row-based auth-url injection would no-op (recordAuthUrl/authedAt).
           ...(a === "claude-code" && scripted.claudeAuthUrl !== undefined ? { authUrl: scripted.claudeAuthUrl } : {}),
+          ...(a === "codex" && scripted.codexAuthUrl !== undefined ? { authUrl: scripted.codexAuthUrl } : {}),
+          ...(a === "codex" && scripted.codexAuthState !== undefined ? { authState: scripted.codexAuthState } : {}),
+          ...(a === "claude-code" && scripted.claudeAuthState !== undefined ? { authState: scripted.claudeAuthState } : {}),
           // Scriptable login hard-expiry (drives the cockpit's "expiring soon · Reconnect" affordance).
           expiresAt: a === "claude-code" ? (scripted.expiresAt ?? null) : null,
         };
@@ -391,12 +466,16 @@ export class FakeProvider implements SandboxProvider {
       issues: scripted.issues ?? this.fakeIssues,
       repairs: this.fakeRepairs,
       repairGaveUp: [],
+      firstOwnerTurnMs: this.fakeFirstOwnerTurnMs,
       // Live signals for the dashboard cards — scriptable per pod in e2e; default
       // to a plausible "waiting at the prompt" with the preview up.
       agentStatus: scripted.agentStatus ?? "waiting",
       codexStatus: scripted.codexStatus ?? null,
       agentWaitingFor: scripted.agentWaitingFor ?? null,
+      agentBackgroundTasks: scripted.agentBackgroundTasks ?? 0,
       appListening: scripted.appListening ?? true,
+      // Deterministic per pod (so screenshots + e2e are stable) unless a test scripts it.
+      usage: scripted.usage !== undefined ? scripted.usage : fakeUsage(id),
     };
   }
 
@@ -438,6 +517,8 @@ export class FakeProvider implements SandboxProvider {
 
   /** Scriptable in tests; a fake pod is healthy unless a test says otherwise. */
   fakeIssues: PodIssue[] = [];
+  /** Scriptable in tests: ms since the owner's first own turn to the agent; null = none yet. */
+  fakeFirstOwnerTurnMs: number | null = null;
   /** Scriptable in tests; a fake pod repairs nothing on its own. */
   fakeRepairs: { target: string; reason: string; at: string }[] = [];
   fakeCodexRcOff = false;
@@ -491,7 +572,7 @@ export class FakeProvider implements SandboxProvider {
       ["game-jam-5", "m", 0.5],
     ];
     const gbOf = (sz: "m" | "l" | "xl") => (sz === "xl" ? 16 : sz === "l" ? 8 : 4);
-    const pods = spec.map(([id, size, use], i) => ({
+    const pods: BoxPod[] = spec.map(([id, size, use], i) => ({
       id,
       name: null,
       size,
@@ -501,6 +582,12 @@ export class FakeProvider implements SandboxProvider {
       memoryGb: gbOf(size),
       startedAt: new Date(Date.now() - (i + 1) * 7 * 3_600_000).toISOString(),
     }));
+    // This stack's OWN running pods too, so the admin pods list shows a RAM bar for them (a stable
+    // fraction of 2 GB per id). Appended after the synthetic spread, which /admin/boxes asserts on.
+    for (const p of this.pods.values()) {
+      if (p.status !== "running") continue;
+      pods.push({ id: p.id, name: null, size: "s", slots: 1, status: "running", ramUsedMb: Math.round(2048 * (0.2 + (idHash(p.id) % 75) / 100)), memoryGb: 2, startedAt: new Date(Date.now() - 3_600_000).toISOString() });
+    }
     // Pods + 16 GB ZFS cache + 4 GB host, as the box publishes it (hostMeasured).
     const usedMb = pods.reduce((n, p) => n + (p.ramUsedMb ?? 0), 0) + 20 * 1024;
     return {
@@ -535,7 +622,10 @@ export class FakeProvider implements SandboxProvider {
         diskUsedMb: 4200 + i * 8, // slowly filling
         diskTotalMb: 10240,
         netRxKbps: Math.round(wave * 900),
-        netTxKbps: Math.round(wave * 180),
+        // Out runs on its own rhythm so the two network lines are visibly distinct.
+        netTxKbps: Math.round(((Math.cos(i / 4) + 1) / 2) * 420),
+        // 4 vCPUs, unevenly loaded (one hot core), like a real single-threaded build.
+        cpuCores: [0.95, 0.5, 0.25, 0.1].map((k, c) => Math.min(100, Math.round(4 + wave * 100 * k + ((i + c) % 5)))),
         agentStatus: states[i % 4],
       };
     });
@@ -552,7 +642,7 @@ export class FakeProvider implements SandboxProvider {
           { label: "Claude", mb: 480 },
         ],
       },
-      app: { port: 3000, listening: true },
+      app: { port: 3000, listening: this.scripted(id).appListening ?? true },
       sampleIntervalMs: 60_000,
     };
   }
@@ -602,8 +692,12 @@ export class FakeProvider implements SandboxProvider {
    * leaking into other specs. */
   secretRequestList: { key: string; description: string; at: string }[] = [];
   async secretRequests(id?: string): Promise<{ key: string; description: string; at: string }[]> {
-    return (id ? this.scripted(id).secretRequests : undefined) ?? this.secretRequestList;
+    const all = (id ? this.scripted(id).secretRequests : undefined) ?? this.secretRequestList;
+    // Like the real pod-agent (`openRequests`): a request whose secret has been delivered is no longer open.
+    const have = id ? this.injectedKeys.get(id) : undefined;
+    return have ? all.filter((r) => !have.has(r.key)) : all;
   }
+  private injectedKeys = new Map<string, Set<string>>();
 
   /** Owner "Dismiss" (symmetric to the agent's `podway secrets withdraw`): drop a request
    * from the in-memory list. Idempotent — dismissing an absent key is a no-op success. */
@@ -616,6 +710,7 @@ export class FakeProvider implements SandboxProvider {
   async injectSecrets(id: string, secrets: Record<string, string>): Promise<void> {
     this.require(id);
     this.lastSecrets = secrets;
+    this.injectedKeys.set(id, new Set(Object.keys(secrets).filter((k) => secrets[k])));
   }
 
   private require(id: string): PodInfo {
@@ -630,4 +725,15 @@ export class FakeProvider implements SandboxProvider {
     this.applyDelta(id, next); // mutating the returned object isn't enough when shared
     return next;
   }
+}
+
+function idHash(id: string): number {
+  let h = 0;
+  for (const c of id) h = (h * 31 + c.charCodeAt(0)) >>> 0;
+  return h;
+}
+/** A plausible, stable CPU/disk reading for a fake pod. */
+function fakeUsage(id: string): PodUsageNow {
+  const h = idHash(id);
+  return { cpuPct: 4 + (h % 70), homeUsedMb: 2048 + (h % 9000), homeTotalMb: 20 * 1024, rootUsedMb: 6 * 1024, rootTotalMb: 20 * 1024 };
 }

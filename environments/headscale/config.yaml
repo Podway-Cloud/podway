@@ -1,0 +1,72 @@
+# Headscale config for a Podway pod (from upstream's config-example.yaml, v0.29.8). Read-only in the
+# container. server_url comes from HEADSCALE_SERVER_URL in compose (the pod's public https address).
+#
+# A pod takes no inbound UDP: Podway's gateway forwards only HTTPS to port 3000. So there is no
+# embedded DERP/STUN server here; devices relay through Tailscale's public DERP map when they cannot
+# reach each other directly (upstream's default derp.urls).
+server_url: http://localhost:3000
+listen_addr: 0.0.0.0:8080
+metrics_listen_addr: 127.0.0.1:9090
+grpc_listen_addr: 127.0.0.1:50443
+grpc_allow_insecure: false
+
+noise:
+  private_key_path: /var/lib/headscale/noise_private.key
+
+prefixes:
+  v4: 100.64.0.0/10
+  v6: fd7a:115c:a1e0::/48
+  allocation: sequential
+
+derp:
+  server:
+    enabled: false
+  urls:
+    - https://controlplane.tailscale.com/derpmap/default
+  paths: []
+  auto_update_enabled: true
+  update_frequency: 3h
+
+disable_check_updates: true
+
+node:
+  expiry: 0
+  ephemeral:
+    inactivity_timeout: 30m
+
+database:
+  type: sqlite
+  sqlite:
+    path: /var/lib/headscale/db.sqlite
+    write_ahead_log: true
+
+log:
+  level: info
+  format: text
+
+# Read-only file policy: no exit nodes, no internet routes (see policy.hujson). Neither Headplane nor
+# the API can change it; only an edit of ~/work/policy.hujson + a restart can.
+policy:
+  mode: file
+  path: /etc/headscale/policy.hujson
+
+dns:
+  magic_dns: true
+  # Must not be part of server_url's domain.
+  base_domain: tailnet.internal
+  # Leave each device's own DNS alone (no forced resolver).
+  override_local_dns: false
+  nameservers:
+    global: []
+    split: {}
+  search_domains: []
+  extra_records: []
+
+unix_socket: /var/run/headscale/headscale.sock
+unix_socket_permission: "0770"
+
+logtail:
+  enabled: false
+
+taildrop:
+  enabled: true

@@ -1,58 +1,29 @@
 ---
 title: Services and databases
-description: Ask Claude to keep an app, worker, database, or other supporting process available.
+description: Keep an app, worker or database running on the pod, and bring it back after a crash or restart.
 ---
 
-Most useful projects need more than source files. They may need a web application, Postgres, a queue
-worker, a local API, or a process that turns incoming data into a report.
+A running program does not survive a pod restart on its own. Tell the AI which ones must always be
+up, and it registers them as **startup commands**: commands Podway runs every time the pod starts.
 
-Claude can set up those pieces inside the pod, connect them, verify them, and mark the important ones
-to return after a crash or restart.
+> Run the app with the queue worker. Check one job end to end, and keep both running after restarts.
 
-## Ask for the working system
+## What is already there
 
-Describe what should be true when the work is finished:
+- **Postgres.** Every pod runs a Postgres database (`app`) on the pod itself, with its data kept on
+  the pod's disk. The AI uses it instead of installing another.
+- **The dev server.** In a workspace pod, the dev server (the program that runs your app while
+  you build it) serves your [preview](/docs/connectivity/previews). Podway restarts it if it crashes.
+- **App pods** get **Watch app** (checks every 5 minutes and restarts a stopped app), **Automatic app
+  updates** and a **Restart app** button. See [Hosting an app](/docs/hosting-an-app).
 
-> Run the application with Postgres and the queue worker. Apply the migrations, verify one job from
-> end to end, and keep all three available after the pod restarts.
+## Where your data should live
 
-> Turn this script into a small private dashboard. Refresh its data each morning, keep the history in
-> Postgres, and send me the link.
+Postgres and files on the pod are fine for prototypes, internal tools and personal apps. Podway backs the pod up every night
+([Backups](/docs/core-concepts/backups)), but a copy you hold yourself is safer: ask the AI to commit code to GitHub and to export data you cannot afford to lose. For
+production traffic, compliance or independent backups, use a managed database or service.
 
-> Keep the development server running while we work. If it stops, recover it and preserve enough
-> logs to explain why.
-
-This gives Claude room to choose the right project commands while making the durability and
-verification requirements explicit.
-
-## What Podway can keep available
-
-- the project's main development server;
-- workers, queues, watchers, and local APIs;
-- Postgres or another project-local data service;
-- a bridge or helper required by an internal tool;
-- a private dashboard that exposes the result.
-
-Prepared environments may already define the main application service. Claude can add other
-long-running project services when needed. Podway relaunches declared services after a pod restart
-and watches for common failures while the pod is running.
-
-## Services are different from scheduled work
-
-A service stays available and waits for traffic or work. A schedule wakes Claude at a particular
-time to complete a task. Many projects use both: a dashboard stays running while Claude refreshes its
-data each morning.
-
-## Decide where important data belongs
-
-Project-local Postgres and persistent files work well for development, prototypes, internal tools,
-and small personal workflows. Ask Claude to keep their data in the persistent workspace and to
-document how it is backed up or exported.
-
-Move to an independently managed database or service when you need production availability,
-independent backups, compliance controls, or scaling beyond one pod.
-
-<Callout title="Verification matters">
-  “Keep the worker running” is incomplete without a way to know it works. Ask Claude to exercise a
-  real job or health check and to explain where failures will be visible.
+<Callout title="Check that it works">
+  "Keep the worker running" is only half a request. Ask the AI to run a real job or health check and
+  to tell you where failures will show up.
 </Callout>

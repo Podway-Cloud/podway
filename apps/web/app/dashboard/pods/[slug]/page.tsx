@@ -1,13 +1,18 @@
+import { APP_JOBS } from "@/lib/app-jobs";
 import { notFound } from "next/navigation";
+import { HOST_APPS } from "@/lib/host-pages";
+import { catalogCopy } from "@/lib/app-catalog";
 import { customDomainsProvisioned } from "@/lib/custom-domain-config";
 import { listCustomDomains } from "@/lib/custom-domain-actions";
-import { requireApprovedUser } from "@/lib/access";
 import { getPodService, localPreviewUrl, hostCapacity, latestPodImageDigest } from "@/lib/pod-service";
-import { imageState, sameDigest } from "@/lib/pod-image";
+import { appSignInFor } from "@/lib/app-sign-in";
+import { imageState, sameDigest, releaseVersion } from "@/lib/pod-image";
 import { fetchSelfHostRelease } from "@/lib/self-host-releases";
 import { getEnvironmentDetail } from "@/lib/environments";
 import { imageByDigest, listImages, currentImage } from "@/lib/image-manifest";
-import { ControlError } from "@podway/control-plane";
+import { pendingBundleUpdate, bundleRow } from "@/lib/bundle-update";
+import { ControlError, DrizzlePodStore, loadPodFree } from "@podway/control-plane";
+import { createAppDb } from "@podway/db";
 import PodCockpit from "@/components/pod-cockpit";
 import HideSupportChat from "@/components/hide-support-chat";
 import PodErrorActions from "@/components/pod-error-actions";
@@ -18,8 +23,7 @@ import DashboardPage from "@/components/dashboard-page";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { deriveSetupStep } from "@/lib/pod-onboarding";
 import { recordAttributedUserEvent } from "@/lib/landing-experiment-store";
-import { editionOss } from "@/lib/session";
-import { harnessEnabled } from "@/lib/agent-harness";
+import { editionOss, requireUser } from "@/lib/session";
 import { mintBridgeToken, BRIDGE_TOKEN_PARAM } from "@podway/auth/bridge-token";
 
 export const dynamic = "force-dynamic";
@@ -28,7 +32,7 @@ export const dynamic = "force-dynamic";
 export async function generateMetadata({ params }: { params: Promise<{ slug: string }> }) {
   const { slug } = await params;
   try {
-    const user = await requireApprovedUser();
+    const user = await requireUser();
     const pod = await getPodService().getPod(user.id, slug);
     return { title: pod.name?.trim() || slug };
   } catch {
@@ -69,7 +73,7 @@ function serializeImage(
  * live and exposes every control.
  */
 export default async function PodCockpitPage({ params }: { params: Promise<{ slug: string }> }) {
-  const user = await requireApprovedUser();
+  const user = await requireUser();
   const { slug } = await params;
   const svc = getPodService();
   let pod;
@@ -129,7 +133,7 @@ export default async function PodCockpitPage({ params }: { params: Promise<{ slu
   // container's published :3000 (http://127.0.0.1:<port>) so the running dev server is openable.
   const previewUrl = previewBase ? `https://${pod.id}.${previewBase}` : await localPreviewUrl(pod.id);
   // The cockpit frames the preview in an iframe on podway.io while the preview itself lives on
-  // *.podway.cloud — a different registrable domain, so the owner's session cookie is third-party in
+  // *.podway.site — a different registrable domain, so the owner's session cookie is third-party in
   // that frame and cannot ride along. An owner-only preview therefore 401'd and showed the Podway
   // sign-in page INSIDE the card instead of the app (owner report, 2026-09-08). We already hold the
   // session HERE, so mint a one-time preview bridge token and give the FRAME a `?__pw_t=` URL: the
@@ -154,9 +158,10 @@ export default async function PodCockpitPage({ params }: { params: Promise<{ slu
   // Once an owner's own domain is LIVE it is the pod's real address, so the preview card leads with
   // it and keeps the preview URL as the always-there fallback. Only an `active` domain counts: a
   // domain still verifying has no certificate, so pointing anyone at it yields a TLS error.
-  const liveDomain = customDomainsProvisioned()
-    ? (await listCustomDomains(slug).catch(() => [])).find((d) => d.status === "active") ?? null
-    : null;
+  const domains = customDomainsProvisioned() ? await listCustomDomains(slug).catch(() => []) : [];
+  const liveDomain = domains.find((d) => d.status === "active" && !d.redirectTo) ?? null;
+  // Any attached domain (live or not) locks the preview public — see setPodPreviewPublic.
+  const attachedDomain = domains.find((d) => !d.redirectTo)?.hostname ?? null;
   const customDomainUrl = liveDomain ? `https://${liveDomain.hostname}` : null;
   const [envDetail, usage, adminActions] = await Promise.all([
     getEnvironmentDetail(pod.environmentName),
@@ -179,9 +184,14 @@ export default async function PodCockpitPage({ params }: { params: Promise<{ slu
   // Self-host has no image manifest: an update is available when the pod's recorded digest differs
   // from the pod-base tag currently pulled on the host (the owner refreshes it with a compose pull).
   const ossLatestDigest = editionOss() ? await latestPodImageDigest() : null;
-  const updateAvailable = editionOss()
+  const imageUpdateAvailable = editionOss()
     ? Boolean(pod.imageDigest && ossLatestDigest && !sameDigest(pod.imageDigest, ossLatestDigest))
     : cloudUpdateAvailable;
+  // App bundles (fast-ship-loop D4): with the IMAGE current, an older app bundle is a "Quick" update. Same
+  // row, same Update button, one version number; the dialog names the kind.
+  const quick = !imageUpdateAvailable ? await pendingBundleUpdate(pod).catch(() => null) : null;
+  const runningBundle = await bundleRow(pod.bundleId).catch(() => null);
+  const updateAvailable = imageUpdateAvailable || quick !== null;
 
   // Self-host: what the pending update CONTAINS, from the public release manifest (release-versioning
   // §4). Never throws — offline/air-gapped falls back to the from→to digest line. Only when an update
@@ -205,7 +215,7 @@ export default async function PodCockpitPage({ params }: { params: Promise<{ slu
   // modal can show every image BETWEEN the pod's current build and the target — not
   // just the target's own notes. A multi-build-behind pod then sees the full ladder
   // of what it's catching up on, one changelog per intermediate build.
-  const allImages = updateAvailable
+  const allImages = imageUpdateAvailable
     ? await listImages().catch(() => [] as Awaited<ReturnType<typeof listImages>>)
     : [];
   // Match on the CANONICAL short form: the pin + some pod rows are 12-char fingerprints while the
@@ -228,16 +238,56 @@ export default async function PodCockpitPage({ params }: { params: Promise<{ slu
       : targetImage
         ? [targetImage]
         : [];
+  // What the pod runs now, by release number: its bundle only when that bundle is NEWER than its image
+  // (releaseVersion) — a pod on image 0.8.123 that took bundle 0.8.116 is still on 0.8.123.
+  const runningMeta = (img: SerializedImage | null): SerializedImage | null =>
+    runningBundle?.version && releaseVersion(img?.version, runningBundle.version) === runningBundle.version
+      ? { ...(img ?? { digest: null, alias: null, notes: null, summary: null, sizeBytes: null, builtAt: null, version: null }),
+          version: runningBundle.version, builtAt: (runningBundle.builtAt ?? runningBundle.recordedAt).toISOString() }
+      : img;
+  const bundleMeta = (b: NonNullable<typeof quick>["bundle"]): SerializedImage => ({
+    digest: null, alias: null, sizeBytes: null,
+    notes: b.notes, summary: b.summary, version: b.version,
+    builtAt: (b.builtAt ?? b.recordedAt).toISOString(),
+  });
+  const quickTarget: SerializedImage | null = quick ? bundleMeta(quick.bundle) : null;
+  // A full update now ends on the current bundle too (it goes on right after the new image), so the dialog
+  // names that final version and lists the bundles after the image above the image builds.
+  // Only a bundle NEWER than the target image counts — an older current bundle is not what the pod ends on.
+  const fullBundleRaw =
+    imageUpdateAvailable && pinned
+      ? await pendingBundleUpdate({ imageDigest: pinned, bundleId: null }, allImages).catch(() => null)
+      : null;
+  const fullBundle =
+    fullBundleRaw && releaseVersion(targetImage?.version, fullBundleRaw.bundle.version) === fullBundleRaw.bundle.version
+      ? fullBundleRaw
+      : null;
   const updateInfo =
-    updateAvailable && pinned
+    imageUpdateAvailable && pinned
       ? {
+          kind: "full" as const,
           targetDigest: pinned,
           currentDigest: pod.imageDigest,
-          target: serializeImage(targetImage),
-          current: serializeImage(currentImageRow),
-          images: rangeRows.map(serializeImage).filter((x): x is SerializedImage => x !== null),
+          target: fullBundle
+            ? { ...(serializeImage(targetImage) ?? bundleMeta(fullBundle.bundle)), version: fullBundle.bundle.version,
+                builtAt: (fullBundle.bundle.builtAt ?? fullBundle.bundle.recordedAt).toISOString() }
+            : serializeImage(targetImage),
+          current: runningMeta(serializeImage(currentImageRow)),
+          images: [
+            ...(fullBundle?.ladder.map(bundleMeta) ?? []),
+            ...rangeRows.map(serializeImage).filter((x): x is SerializedImage => x !== null),
+          ],
         }
-      : null;
+      : quick && quickTarget
+        ? {
+            kind: "quick" as const,
+            targetDigest: quick.bundle.id,
+            currentDigest: pod.bundleId ?? pod.imageDigest,
+            target: quickTarget,
+            current: runningMeta(serializeImage(quick.podImage)),
+            images: quick.ladder.map(bundleMeta),
+          }
+        : null;
 
   // The release version of the image this pod is RUNNING, for the cockpit's "Up to date" line.
   // When an update is pending, the pod's current row is already in the fetched manifest range; when
@@ -245,9 +295,12 @@ export default async function PodCockpitPage({ params }: { params: Promise<{ slu
   // tiny table). Null until a release is cut — then the digest shows alone, exactly as today.
   const currentVersion = editionOss()
     ? null
-    : updateAvailable
-      ? (currentImageRow?.version ?? null)
-      : ((await currentImage("pod-base").catch(() => null))?.version ?? null);
+    : releaseVersion(
+        imageUpdateAvailable
+          ? (currentImageRow?.version ?? null)
+          : ((await currentImage("pod-base").catch(() => null))?.version ?? null),
+        runningBundle?.version,
+      );
 
   // The active agent drives both onboarding copy AND the "ready" derivation —
   // Codex has no RC session URL, so its ready signal differs (see deriveSetupStep).
@@ -255,6 +308,15 @@ export default async function PodCockpitPage({ params }: { params: Promise<{ slu
   // Multi-agent (slice 3): everything the pod RUNS, and what the env would still
   // allow it to gain. The cockpit needs both — one to render connection state for
   // each, one to decide whether "Add agent" has anything to offer.
+  // App-first (owner, 2026-11-10): a cloud app pod opens on its running app; Claude is optional.
+  const appFirst = !editionOss() && envDetail?.kind === "app";
+  // Only when this pod really HAS the generated secret (keys only, never a value): an older pod made
+  // before its app generated it keeps "create your admin account" instead of a Reveal that errors.
+  const appSignIn =
+    appFirst && envDetail?.signIn
+      ? appSignInFor(envDetail.signIn, await svc.listSecrets(user.id, pod.id).catch(() => []))
+      : null;
+  const hostApp = appFirst ? HOST_APPS.find((a) => a.slug === pod.environmentName) : undefined;
   const podAgents: string[] = pod.agents?.length ? pod.agents : [agent];
   const addableAgents: string[] = (envDetail?.agentIds ?? []).filter((a) => !podAgents.includes(a));
 
@@ -271,6 +333,13 @@ export default async function PodCockpitPage({ params }: { params: Promise<{ slu
     ]);
   }
 
+  // "Made with Podway" badge — the EFFECTIVE state (the owner's choice, else the plan default). Cloud only.
+  // Free = billing never charges for this pod (badge.ts); it also words the Resume/Resize dialogs.
+  const freePod = editionOss()
+    ? false
+    : await loadPodFree(createAppDb(), (o) => new DrizzlePodStore(createAppDb()).listByOwner(o), { podId: pod.id, ownerId: user.id }).catch(() => undefined);
+  const badge = editionOss() || freePod === undefined ? undefined : (pod.badge ?? freePod);
+
   // Self-host: the Docker host's capacity for the resize chooser (null in cloud / docker down).
   const capacity = editionOss() ? await hostCapacity() : null;
 
@@ -279,16 +348,13 @@ export default async function PodCockpitPage({ params }: { params: Promise<{ slu
       {/* The fixed support launcher collides with the pod's sticky/compact UI on a phone (setup
           progress, tab actions). Hide it on small screens only; desktop keeps it. */}
       <HideSupportChat mobileOnly />
-      {incidentBanner && (
-        <div className="mb-4">
-          <IncidentBanner slug={pod.id} incident={incidentBanner} />
-        </div>
-      )}
+      {incidentBanner && <IncidentBanner slug={pod.id} incident={incidentBanner} />}
       <PodCockpit
         slug={pod.id}
         name={pod.name}
         environmentName={pod.environmentName}
         envTitle={envDetail?.title}
+        envLabel={envDetail ? catalogCopy(envDetail).title : undefined}
         skills={envDetail?.skills ?? []}
         rules={envDetail?.rules ?? []}
         usage={usage ? { runningMs: usage.runningMs, suspendedMs: usage.suspendedMs, suspends: usage.suspends, currentRunningMs: usage.currentRunningMs, currentSuspendedMs: usage.currentSuspendedMs, intervals: usage.intervals, since: usage.since } : null}
@@ -322,15 +388,12 @@ export default async function PodCockpitPage({ params }: { params: Promise<{ slu
         relentlessHold={pod.relentlessHold}
         relentlessWake={pod.relentlessWake}
         relentlessAutopick={pod.relentlessAutopick}
+        relentlessSettings={pod.relentlessSettings ?? null}
         updateQueuedSince={pod.updateQueuedSince}
         queueAhead={queueAhead}
         updateStageInitial={pod.updateStage}
+        operationInitial={pod.operation ?? null}
         maintenanceKindInitial={pod.maintenanceKind}
-        t3Control={pod.t3Control}
-        t3Connected={pod.t3Connected}
-        t3Since={pod.t3Since}
-        agentAuth={pod.agentAuth ?? null}
-        t3StageInitial={pod.t3Stage}
         status={pod.status}
         size={pod.size}
         diskGb={pod.diskGb}
@@ -339,9 +402,14 @@ export default async function PodCockpitPage({ params }: { params: Promise<{ slu
         previewUrl={previewUrl}
         previewFrameUrl={previewFrameUrl}
         customDomainUrl={customDomainUrl}
+        attachedDomain={attachedDomain}
         previewPublic={pod.previewPublic}
         autoUpdate={pod.autoUpdate}
         appWatch={envDetail?.kind === "app" ? pod.appWatch !== false : undefined}
+        appAutoUpdate={envDetail?.kind === "app" ? pod.appAutoUpdate !== false : undefined}
+        badge={badge}
+        freePod={freePod ?? false}
+        appPod={envDetail?.kind === "app"}
         sessionUrl={pod.sessionUrl}
         authUrl={pod.authUrl}
         authedAt={pod.authedAt}
@@ -351,7 +419,6 @@ export default async function PodCockpitPage({ params }: { params: Promise<{ slu
         activityEvents={activityEvents}
         oss={editionOss()}
         customDomainsAvailable={customDomainsProvisioned()}
-        t3Enabled={harnessEnabled("t3")}
         cpus={pod.cpus}
         memoryMb={pod.memoryMb}
         hostCapacity={capacity}
@@ -362,7 +429,10 @@ export default async function PodCockpitPage({ params }: { params: Promise<{ slu
           process.env.NEXT_PUBLIC_GATEWAY_URL ??
           (process.env.PODWAY_GATEWAY_SAMEORIGIN === "1" ? "auto" : "")
         }
-        initialStep={deriveSetupStep({ ...pod, agent })}
+        appFirst={appFirst}
+        appSignIn={appSignIn}
+        appGuide={appFirst ? { firstStep: hostApp?.firstStep ?? null, jobs: APP_JOBS[pod.environmentName] ?? null } : null}
+        initialStep={deriveSetupStep({ ...pod, agent, appFirst })}
       />
     </DashboardPage>
   );

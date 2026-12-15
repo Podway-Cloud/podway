@@ -51,11 +51,12 @@ export default function AdminGrantCredit({ ownerId, disabled }: { ownerId: strin
           aria-label="Credit amount in dollars"
         />
         <Button
+          pending={pending} pendingLabel="Granting…"
           variant="outline"
           disabled={disabled || pending || dollars.trim() === ""}
           onClick={submit}
         >
-          {pending ? "Granting…" : "Grant credit"}
+          Grant credit
         </Button>
       </div>
       {disabled && (

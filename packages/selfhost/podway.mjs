@@ -21,7 +21,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { PodService, DrizzlePodStore, DrizzleSecretStore, SecretVault } from "@podway/control-plane";
+import { PodService, DrizzlePodStore, DrizzleSecretStore, SecretVault, AgentMessages, AgentsChat } from "@podway/control-plane";
 import { LocalProvider } from "@podway/provider";
 import { GatewayServer } from "@podway/gateway";
 import { createPgliteDb, migratePgliteDb, createAppDb, schema } from "@podway/db";
@@ -149,6 +149,9 @@ async function serve() {
     defaultProviderName: process.env.PODWAY_DEFAULT_PROVIDER ?? "local",
     providers: { local: provider },
     secretVault: new SecretVault(new DrizzleSecretStore(db), vaultKey()),
+    // Pod-to-pod messages and Agents chat ride the reconcile loop here too (edition parity, agents-chat).
+    agentMessages: new AgentMessages(db),
+    agentsChat: new AgentsChat(db),
     ...(process.env.PODWAY_DEBUG ? {} : { logger: quiet }),
   });
 
@@ -198,6 +201,7 @@ async function serve() {
     host: process.env.PODWAY_GATEWAY_HOST ?? "127.0.0.1",
     port: Number(process.env.PODWAY_GATEWAY_PORT ?? 3001),
     provisionIntervalMs: 0,
+    reconcileSweepMs: 0, // the loop below reconciles every pod each 15s
   });
   const { host, port } = await gateway.listen();
   console.log(

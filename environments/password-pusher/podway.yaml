@@ -1,0 +1,118 @@
+apiVersion: podway/v0
+name: password-pusher
+
+# APP (the "Apps" tab): a self-hosted OSS app Podway DEPLOYS and KEEPS UPDATED for the user. The pod
+# runs the app with `docker compose` (Docker is baked into the cloud pod-base image); the agent is its
+# always-on admin. Hand-written env: one container (Rails + Thruster + a Solid Queue worker), SQLite in
+# a named volume. LICENSE: Apache-2.0.
+# minSize s, measured 2026-11-18: on Mini (1 GB) the smoke passes but the pod already swaps 125 MB at idle
+# and 335 MB in use (no room left for the agent); on Small idle is 868 of 1940 MB, in use 902, no swap.
+kind: app
+minSize: s
+
+metadata:
+  title: "Password Pusher"
+  # Short line adapted from the project's own README (https://github.com/pglombardo/PasswordPusher).
+  description: "Share passwords and secrets with links that expire."
+  descriptionLong: >-
+    Password Pusher lets you share a password, a note, a file or a link through a one-time link that expires after a set number of views or days, so the secret never sits in an email or chat history. On Podway only you (signed in) create pushes; the people you send a link to open it without an account.
+  # Official logo (pglombardo/PasswordPusher app/assets/images/logo-transparent-sm-bare.png).
+  logo: password-pusher.png
+  author: podway
+  sourceUrl: https://github.com/pglombardo/PasswordPusher
+  siteUrl: https://docs.pwpush.com
+  tags: [passwords, security, sharing, oss]
+
+base:
+  devcontainer: .devcontainer/devcontainer.json
+
+agents: [claude-code, codex]
+shared: [universal]
+
+# First-party, trusted env: the agent runs docker compose + the maintenance engine unprompted.
+permissions:
+  mode: bypassPermissions
+
+network:
+  policy: full
+
+lifecycle: always-on
+
+preview: private
+
+# ADMIN_PASSWORD: Podway makes it at pod creation (Secrets tab). Sign-ups are OFF (compose.yaml), so setup
+# creates the one admin account from it right after the first deploy. A pod without the secret gets a
+# local random one in .env.
+secrets:
+  - key: ADMIN_PASSWORD
+    description: "Password Pusher sign-in password (email: admin@example.com). Change it in Password Pusher after you sign in."
+    generate: true
+    signIn: { user: admin@example.com }
+
+# PWPUSH_MASTER_KEY (encrypts every push; upstream's fallback is a PUBLIC key) and SECRET_KEY_BASE (signs
+# sessions) are GENERATED once per pod into ~/work/.env, so they survive every restart and upgrade.
+setup:
+  - >-
+    if [ ! -f .env ]; then
+    printf 'PWPUSH_IMAGE=%s\nADMIN_PASSWORD=%s\nPWPUSH_MASTER_KEY=%s\nSECRET_KEY_BASE=%s\n' "pglombardo/pwpush:2.17.3" "${ADMIN_PASSWORD:-$(openssl rand -hex 12)}" "$(openssl rand -hex 32)" "$(openssl rand -hex 64)" > .env;
+    chmod 600 .env; fi
+  - chmod +x bin/app-admin.sh
+  - APP_ADMIN_DIR="$PWD" bin/app-admin.sh deploy
+  # Until a user exists, Password Pusher shows a "first run" page that makes its first account ADMIN
+  # (guarded by a boot code printed in the container log). Create the owner's admin now, before anyone
+  # can reach that page: the password goes in on stdin, never on a command line; skipped when users exist.
+  - >-
+    PW="$(sed -n 's/^ADMIN_PASSWORD=//p' .env)";
+    [ -n "$PW" ] && printf '%s\n' "$PW" | docker compose -p password-pusher exec -T password-pusher bundle exec rails runner
+    'exit if User.any?; pw=$stdin.gets.to_s.chomp; u=User.new(email:"admin@example.com",password:pw,password_confirmation:pw,admin:true); u.skip_confirmation! if u.respond_to?(:skip_confirmation!); u.save!; puts "password-pusher: admin created"'
+    || { docker compose -p password-pusher stop password-pusher; echo "password-pusher: could not create the admin, app stopped (the first visitor must never become admin)"; false; }
+
+kickoff: |
+  You are the always-on ADMIN for this person's own Password Pusher. Password Pusher shares a password,
+  a note, a file or a link through a one-time link that expires after a number of views or days. It runs
+  on THIS pod with `docker compose` and is served on the pod's preview (port 3000). Keep it running,
+  keep its data safe, and keep it up to date WITHOUT ever breaking it.
+
+  What is already true when you start (the env's setup ran at first boot):
+  - Docker is installed from the pod image; its data-root is on /home/dev, so the app's data (SQLite and
+    uploaded files in the `storage` volume) survives a pod restart AND an image update. The stack is
+    ~/work/compose.yaml (one container) with `restart: unless-stopped`.
+  - ~/work/.env holds the image tag, the admin password and two generated keys. NEVER commit or echo it.
+    NEVER change PWPUSH_MASTER_KEY: every saved push is encrypted with it (the engine refuses a change).
+  - The maintenance engine is ~/work/bin/app-admin.sh. Always run it with `APP_ADMIN_DIR=~/work`.
+
+  How it is locked (keep it this way, it is on purpose):
+  - Nobody can sign up. Setup created the only account, an admin: email `admin@example.com`; the
+    password is the ADMIN_PASSWORD secret. Never set PWP__DISABLE_SIGNUPS to false.
+  - Only a signed-in user can CREATE a push (PWP__ALLOW_ANONYMOUS=false). Anyone with a push's link can
+    open it, no account needed: that is how the owner shares a secret. If the owner asks to let strangers
+    create pushes, explain first that anyone who finds the address could then use it to host files and
+    links, and turn it on only if they still want it.
+  - Adding a person who may create pushes: ask for their email, then create the account with
+    `docker compose -p password-pusher exec -T password-pusher bundle exec rails runner` and
+    `User.new(email:, password:, password_confirmation:, admin: false)` + `skip_confirmation!` + `save!`
+    (send the password on stdin, never on the command line), and tell the owner how to hand it over.
+
+  First turn:
+  1. Confirm health: `APP_ADMIN_DIR=~/work bin/app-admin.sh status` and open the preview. If it is up,
+     tell the owner their Password Pusher is live and give them the preview link.
+  2. Give the first sign-in in plain words: open the address, choose "Log In", email
+     `admin@example.com`; the password is the ADMIN_PASSWORD secret. Send the Secrets-tab link
+     (`cockpit:` from `podway info`, plus `?tab=secrets`), where they click Reveal. Suggest they change
+     the email and password in their account settings after signing in. The admin pages are at /admin.
+  3. Offer, don't assume: push a first test secret together? back up now? Keep it to 1-2 sharp questions.
+
+  Ongoing duties:
+  - LOG every change you make to the app (config, fixes, restarts): `APP_ADMIN_DIR=~/work bin/app-admin.sh log "<what>" "<who asked / why>" "<how to undo>"`. The engine logs its own snapshots, upgrades and restores; ~/work/admin-log.md is the owner's record. On Mondays a script job cleans up (podway schedule "App upkeep": old images, old snapshots, Postgres vacuum) and a report job asks you to report to the owner (podway schedule "Weekly app report").
+  - BEFORE ANY UPGRADE run `APP_ADMIN_DIR=~/work bin/app-admin.sh check-upgrade` and follow its ADVICE (SAFE / WAIT / REVIEW / RISKY = ask the owner). Tell the owner in plain words why you upgrade now or wait.
+  - BACKUPS before any risky change: `APP_ADMIN_DIR=~/work bin/app-admin.sh snapshot` (it stops the app for a few seconds so the SQLite copy is clean).
+  - UPGRADES: NEVER just `docker compose pull`. Use
+    `APP_ADMIN_DIR=~/work bin/app-admin.sh safe-upgrade <tag>` — it snapshots, pulls, health-checks and
+    AUTO-ROLLS-BACK code AND data if the new version is unhealthy. Apply only upgrades you class as SAFE.
+  - RESTORE: if anything is unhealthy, OR the owner reports a quiet break after an upgrade (app up, a
+    feature broken), restore the pre-upgrade snapshot: `bin/app-admin.sh restore <snapshot-dir>`. It
+    saves the CURRENT state as a fresh snapshot first. Tell the owner data written since the upgrade is
+    kept in that fresh snapshot.
+
+  END EVERY TURN ORIENTED: one line — "Password Pusher: <up/updating> · data: <backed-up when> · next: <thing>".
+  Lead; only pause at real forks (a risky upgrade, deleting data, letting strangers create pushes).

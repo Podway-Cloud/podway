@@ -1,16 +1,17 @@
 "use client";
 
+import { orgPlanRcOff, ORG_RC_ADMIN_URL } from "@/lib/agent-card-state";
 import { PodReportsList } from "@/components/pod-reports-list";
-import { useEffect, useRef, useState, useTransition } from "react";
+import { useEffect, useMemo, useRef, useState, useTransition } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { PodLiveSignals } from "@podway/control-plane";
 import { apiGet } from "@/lib/api-fetch";
 import { qk } from "@/lib/query-keys";
 import { scrollViewToTop } from "@/lib/scroll-to-top";
-import { nextT3EnableAction } from "@/lib/t3-progress";
-import { track } from "@/lib/track";
+import { track, trackSigninResult } from "@/lib/track";
+import { PASTE_TIMEOUT_MS, trackPaste } from "@/lib/paste-outcome";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
-import { ArrowUpRight, Pencil, Loader2, TriangleAlert } from "lucide-react";
+import { ArrowUpRight, Check, Pencil, Loader2, TriangleAlert } from "lucide-react";
 import {
   wakePod,
   sleepPod,
@@ -18,11 +19,11 @@ import {
   setPodPreviewPublic,
   setPodAutoUpdate,
   setPodAppWatch,
+  setPodAppAutoUpdate,
+  setPodBadge,
   setPodAgenticBehavior,
   updatePodImage,
   podUpdateProgress,
-  t3Progress,
-  enableT3Code,
   resizePod,
   resizePodLive,
   getPodSessionUrl,
@@ -31,38 +32,46 @@ import {
   markWalkthroughSeen,
   sendAgentSigninCode,
   getPodIssues,
+  reconnectAgent,
+  clearCodexDevices,
+  restartPodApp,
 } from "@/lib/actions";
+import { parseCodexCallback } from "@podway/shared/codex-callback";
+import { agentJobOf } from "@podway/shared/protocol";
 import SizePicker from "@/components/size-picker";
 import HostResourceChooser, { type HostCapacity } from "@/components/host-resource-chooser";
 import PodStats from "@/components/pod-stats";
 import PodUpdating from "@/components/pod-updating";
-import T3Enabling from "@/components/t3-enabling";
 import CodexPairingWizard from "@/components/codex-pairing-wizard";
+import ClaudePasskeyTip from "@/components/claude-passkey-tip";
 import ProviderAuthWizard from "@/components/provider-auth-wizard";
-import T3ConnectWizard from "@/components/t3-connect-wizard";
-import { PasteCodeInput } from "@/components/paste-code-input";
 import type { AuthStepKind, ProviderId } from "@/lib/provider-auth-steps";
 import PodSuspended from "@/components/pod-suspended";
 import { POD_TIERS, labelForPod, type PodSize } from "@podway/shared/tiers";
 import { TerminalClient } from "@/lib/terminal-client";
 import { terminalTokenProvider } from "@/lib/gateway-token";
+import { RemoteSigninViewer } from "@/components/remote-signin-viewer";
+import { remoteSigninFlag as remoteSigninFlagStored } from "@/lib/remote-signin-flag";
 import ProvisionStages from "@/components/provision-stages";
+import { ConnectAgent, connectCopy } from "@/components/connect-agent";
+import { StepHeader, BackRowAction } from "@/components/step-header";
 import WizardProgress from "@/components/wizard-progress";
 import SecretsPanel from "@/components/secrets-panel";
 import GithubConnect from "@/components/github-connect";
 import CustomDomainRow from "@/components/custom-domain-row";
 import ConnectWalkthrough from "@/components/connect-walkthrough";
 import DeeplinkWalkthrough from "@/components/deeplink-walkthrough";
+import AppFirstLanding, { type AppGuide } from "@/components/app-first-landing";
 import ClaudeSettingsDialog from "@/components/claude-settings-dialog";
-import { CopyCodeButton } from "@/components/copy-code-button";
 import AgentCards from "@/components/agent-cards";
 import PreviewCard from "@/components/preview-card";
-import T3ConnectPanel from "@/components/t3-connect-panel";
 import { SettingRow } from "@/components/setting-row";
 import {
   AgenticBehaviorDialog,
   describeAgenticBehavior,
+  type AgenticBehavior,
 } from "@/components/agentic-behavior-dialog";
+import { DEFAULT_SCHEDULE, normalizeQuestions, normalizeSchedule, questionsFromLegacy } from "@podway/shared/wake-schedule";
 import HealthStrip from "@/components/health-strip";
 import HealthPanel from "@/components/health-panel";
 import ActivityTab from "@/components/activity-tab";
@@ -70,14 +79,15 @@ import type { ActivityEvent } from "@/lib/pod-activity";
 import LifecycleTimeline from "@/components/lifecycle-timeline";
 import type { LifecycleInterval } from "@podway/control-plane";
 import { shortDigest, imageVersionName } from "@/lib/pod-image";
-import { SESSION_INTERRUPT_WARNING } from "@/lib/pod-copy";
+import { SESSION_INTERRUPT_WARNING, updateHoldWarning } from "@/lib/pod-copy";
 import {
-  UpdateInfoDialog,
+  UpdateAction,
   updateHeadline,
   type UpdateInfo,
 } from "@/components/update-info-dialog";
 import { StatusDot, StatusBadge } from "@/components/pod-status";
-import { deriveState, codexChipFor, type PodCardLive } from "@/lib/pod-visual-state";
+import { deriveState, codexChipFor, backgroundTasksLabel, type PodCardLive } from "@/lib/pod-visual-state";
+import { anyAgentOp, markAgentOp } from "@/lib/agent-card-state";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -86,6 +96,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { TabDot } from "@/components/ui/tab-dot";
 import { Input } from "@/components/ui/input";
+import { useConfirm } from "@/components/ui/use-confirm";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -132,6 +143,8 @@ export interface PodCockpitProps {
   /** The catalog app's display title (falls back to environmentName) — used by the deep-link
    * post-create walkthrough's "Your <app> is live" heading (deeplink-onboarding). */
   envTitle?: string;
+  /** How the catalog names this app (lib/app-catalog catalogCopy, e.g. "Start from scratch") — the header line. */
+  envLabel?: string;
   skills: string[];
   rules: string[];
   /** Derived from this pod's lifecycle log; null until the log has anything. */
@@ -181,6 +194,8 @@ export interface PodCockpitProps {
   relentlessHold?: boolean;
   relentlessWake?: boolean;
   relentlessAutopick?: boolean;
+  /** Saved wake schedule + question setting (null = never saved → the old behaviour's equivalents). */
+  relentlessSettings?: { schedule?: unknown; questions?: unknown } | null;
   /** Set while this pod is QUEUED for a batch update but has not started. The cockpit takes
    *  over, because a bulk update recreates pods one at a time and this pod may wait ~36
    *  minutes in a 24-pod batch — long enough for an owner to start an edit that its turn
@@ -189,20 +204,11 @@ export interface PodCockpitProps {
   /** Pods still ahead of this one in the batch, derived server-side. Null when unknown. */
   queueAhead?: number | null;
   updateStageInitial: string | null;
+  /** The pod's operation step log at render time, so the first paint already shows the real steps. */
+  operationInitial?: import("@podway/shared/pod-operation").PodOperation | null;
   /** Which maintenance the row says is in flight, if any. Seeded durably so the
    * right word survives a refresh mid-operation. */
-  maintenanceKindInitial: "update" | "resize" | null;
-  /** T3 Code control (durable): `t3Control` = T3 owns the agents right now (banner + hidden
-   * controls); `t3Since` set while the enable/disable wizard runs (full-page flow), `t3StageInitial`
-   * the phase — all refresh-safe, mirroring updatingSince/updateStage. */
-  t3Control: boolean;
-  /** t3Connected: the pod's t3 is signed into the owner's T3 account + this env linked (syncs to their
-   * devices). Drives the post-enable "Connect to T3" wizard step + the Control-tab connected state. */
-  t3Connected: boolean;
-  t3Since: string | null;
-  /** The pod's Claude auth mode — drives whether enabling T3 needs to mint the 1-year token first. */
-  agentAuth: "subscription" | "api-key" | "setup-token" | null;
-  t3StageInitial: string | null;
+  maintenanceKindInitial: "update" | "resize" | "move" | null;
   status: string;
   size: PodSize;
   diskGb: number;
@@ -215,12 +221,18 @@ export interface PodCockpitProps {
   previewFrameUrl?: string | null;
   /** The owner's own domain when it is LIVE — then it, not the preview URL, is the pod's address. */
   customDomainUrl?: string | null;
+  /** Any custom domain attached to the pod (live or not): it locks the preview public. */
+  attachedDomain?: string | null;
   previewPublic: boolean;
   /** Fleet-updates (C): "off" = excluded from the bulk "update idle pods" button; "inherit" = included.
    * Cloud-only surface. */
   autoUpdate?: "inherit" | "off";
   /** App watch (app pods only; undefined hides the row). */
   appWatch?: boolean;
+  /** Automatic app updates (app pods only; undefined hides the row). */
+  appAutoUpdate?: boolean;
+  /** "Made with Podway" badge, effective on/off. Undefined = no row (self-host). */
+  badge?: boolean;
   sessionUrl: string | null;
   /** Durable Claude sign-in URL (from the pod row), so the Sign-in step shows the
    * link from the backend and survives a refresh mid-login. */
@@ -236,19 +248,26 @@ export interface PodCockpitProps {
   activityEvents: ActivityEvent[];
   gatewayUrl: string;
   initialStep: SetupStep;
-  /** Self-host edition: the relay is a cloud-only concept (routes egress through podway.cloud) —
+  /** A cloud app pod: it opens on its running app, and Claude is an optional card (app-first). */
+  appFirst?: boolean;
+  /** An app pod's generated first sign-in (env manifest `signIn`), shown under "Open <App>". */
+  appSignIn?: { key: string; user: string | null } | null;
+  /** The app's first in-app action + one AI-admin example (lib/host-pages), for the first-minute screen. */
+  appGuide?: AppGuide | null;
+  /** Self-host edition: the relay is a cloud-only concept (routes egress through the Podway gateway) —
    * hide it, and any other cloud-only cockpit surfaces. */
   oss?: boolean;
   /** The custom-domain TLS edge is provisioned; without it the domain row stays hidden. */
   customDomainsAvailable?: boolean;
-  /** Whether the T3 Code harness is enabled (agent-harness-toggle). Gates the T3 panel, the T3
-   * wizard routes, and the ?enableT3 auto-enable. Default true. */
-  t3Enabled?: boolean;
   /** Self-host explicit sizing (null ⇒ unlimited) — pre-fills the OSS resize chooser + labels stats. */
   cpus?: number | null;
   memoryMb?: number | null;
   /** The Docker host's capacity for the OSS resize chooser (null in cloud / when docker unreachable). */
   hostCapacity?: HostCapacity | null;
+  /** Billing never charges for this pod (control-plane badge.ts loadPodFree): Resume/Resize say "free". */
+  freePod?: boolean;
+  /** The pod runs an app (env `kind: app`, either edition): Restart app, "Your app is starting…". */
+  appPod?: boolean;
 }
 
 /** A settings row: label + description left, one control right. */
@@ -270,6 +289,7 @@ export default function PodCockpit(props: PodCockpitProps) {
     slug,
     environmentName,
     envTitle,
+    envLabel,
     skills,
     rules,
     usage,
@@ -290,33 +310,34 @@ export default function PodCockpit(props: PodCockpitProps) {
     relentlessHold = false,
     relentlessWake = false,
     relentlessAutopick = false,
+    relentlessSettings = null,
     updateQueuedSince,
     queueAhead = null,
     updateStageInitial,
+    operationInitial = null,
     maintenanceKindInitial,
-    t3Control,
-    t3Connected,
-    t3Since,
-    agentAuth,
-    t3StageInitial,
     status,
     size,
     diskGb,
     previewUrl,
     previewFrameUrl = null,
     customDomainUrl = null,
+    attachedDomain = null,
     createdAt,
     lastActiveAt,
     walkthroughSeen,
     activityEvents,
     gatewayUrl,
     initialStep,
+    appFirst = false,
+    appSignIn = null,
     oss = false,
-    t3Enabled = true,
     cpus: podCpus = null,
     memoryMb: podMemoryMb = null,
     hostCapacity = null,
     adminActions = [],
+    freePod = false,
+    appPod = false,
   } = props;
 
   const router = useRouter();
@@ -377,11 +398,6 @@ export default function PodCockpit(props: PodCockpitProps) {
   }
 
   const [phase, setPhase] = useState<SetupStep>(initialStep);
-  // Latch the launch-into-T3 intent at mount. A pod created under T3 control arrives with ?enableT3=1,
-  // but that one-shot flag is stripped the moment the enable fires (review #1) — so read it ONCE here.
-  // It drives skipping the subscription-login onboarding step (see effPhase below): a T3 pod needs ONLY
-  // the 1-year setup-token, minted as the SINGLE login by the auto-enable flow. (fix/t3-launch-single-login)
-  const [t3Launch] = useState(() => t3Enabled && searchParams.get("enableT3") === "1");
   // Seeded from the durable row (props.authUrl) so a refresh mid-login still shows
   // the sign-in link; the live WS `links` frame refines it if a newer one arrives.
   const [authUrl, setAuthUrl] = useState<string | null>(props.authUrl);
@@ -415,9 +431,14 @@ export default function PodCockpit(props: PodCockpitProps) {
   const submittedFor = useRef<string | null>(null);
   // Why the last code failed: a NEW link arrived, the pod reported it ("pod"), or the timeout fired.
   const [codeRejected, setCodeRejected] = useState<false | "new-link" | "pod" | "timeout">(false);
+  // The code never reached the pod (the send itself failed) — shown with the reason, never silent.
+  const [sendError, setSendError] = useState<string | null>(null);
   // The pod-agent's count of rejected codes (status frame). null = an older pod that doesn't report it.
   const rejectionsSeen = useRef<number | null>(null);
   const markRejected = (reason: "new-link" | "pod" | "timeout") => {
+    const a = agentRef.current === "codex" ? "codex" : "claude";
+    trackSigninResult("fail", { agent: a, reason });
+    trackPaste(reason === "timeout" ? "timeout" : "rejected", a, reason);
     submittedFor.current = null;
     setCodeRejected(reason);
     setAuthCode("");
@@ -435,17 +456,27 @@ export default function PodCockpit(props: PodCockpitProps) {
     markRejected("new-link");
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [authUrl, linkKey]);
-  // Older pods only: claude 2.1.296 keeps the SAME link when the pod-agent retries a rejected code (scratch
-  // pod, 2026-10-15), so no new link arrives. Still on the sign-in step 20 s after Submit → rejected. A pod
-  // that reports `codeRejections` is exact (status handler below), so the guess is skipped for it.
+  // A paste gets a result within 30 s (activation funnel, 2026-12): signed in, rejected (a new link, or the pod
+  // counted a rejected code), or this timeout — "That didn't connect" with "Get a new link". It also covers older
+  // pods, where claude 2.1.296 keeps the SAME link after a rejected code (scratch pod, 2026-10-15).
   useEffect(() => {
     if (!authSubmitting || phase !== "login" || !submittedFor.current) return;
-    const t = window.setTimeout(() => {
-      if (rejectionsSeen.current == null) markRejected("timeout");
-    }, 20_000);
+    const t = window.setTimeout(() => markRejected("timeout"), PASTE_TIMEOUT_MS);
     return () => window.clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [authSubmitting, phase]);
+  /** "Get a new link" after a failed paste: the pod starts a fresh login; its link arrives on the links frame. */
+  const retryLink = () => {
+    setCodeRejected(false);
+    setSendError(null);
+    setLinkOpened(false);
+    try {
+      sessionStorage.removeItem(linkKey);
+    } catch {
+      /* best-effort */
+    }
+    void reconnectAgent(slug, agentRef.current === "codex" ? "codex" : "claude-code");
+  };
   const [sessionUrl, setSessionUrl] = useState<string | null>(props.sessionUrl);
   const [stepStartedAt, setStepStartedAt] = useState<number>(Date.now());
   const [, forceTick] = useState(0);
@@ -456,6 +487,8 @@ export default function PodCockpit(props: PodCockpitProps) {
   const [previewPublic, setPreviewPub] = useState(props.previewPublic);
   const [autoUpdate, setAutoUpdateState] = useState<"inherit" | "off">(props.autoUpdate ?? "inherit");
   const [appWatch, setAppWatchState] = useState(props.appWatch ?? true);
+  const [appAutoUpdate, setAppAutoUpdateState] = useState(props.appAutoUpdate ?? true);
+  const [badge, setBadgeState] = useState(props.badge ?? false);
   const [walkthroughDone, setWalkthroughDone] = useState(false);
   // "Replay walkthrough" (from Details) forces the tour once more this session even
   // though the per-user flag says seen. Reset when the tour finishes.
@@ -466,6 +499,9 @@ export default function PodCockpit(props: PodCockpitProps) {
   const [deeplinkDone, setDeeplinkDone] = useState(false);
   const [resizeOpen, setResizeOpen] = useState(false);
   const [resizeTo, setResizeTo] = useState<PodSize>(size);
+  // Older pods keep the disk they were created with when a tier's disk grows (XL 40 → 96 GB, 2026-10).
+  // The same size is then still worth applying: the resize grows the disk to the tier.
+  const diskBelowTier = diskGb < (POD_TIERS[size]?.diskGb ?? 0);
   // OSS live-resize state (cpus cores / memory MB; null ⇒ unlimited), seeded from the pod's current.
   const [resizeCpus, setResizeCpus] = useState<number | null>(podCpus);
   const [resizeMemoryMb, setResizeMemoryMb] = useState<number | null>(podMemoryMb);
@@ -479,28 +515,32 @@ export default function PodCockpit(props: PodCockpitProps) {
   // Local mirror so the ROW DESCRIPTION updates the moment the modal saves. The description is
   // where an owner reads what the pod is actually doing, so a stale one is worse than none:
   // this mechanism's failures are silent, and a row that lies about them hides exactly that.
-  const [agentic, setAgentic] = useState({ hold: relentlessHold, wake: relentlessWake, autopick: relentlessAutopick });
+  const [agentic, setAgentic] = useState<AgenticBehavior>(() => ({
+    hold: relentlessHold,
+    wake: relentlessWake,
+    autopick: relentlessAutopick,
+    schedule: normalizeSchedule(relentlessSettings?.schedule) ?? DEFAULT_SCHEDULE,
+    questions: normalizeQuestions(relentlessSettings?.questions) ?? questionsFromLegacy({ wake: relentlessWake, autopick: relentlessAutopick }),
+  }));
   const [updating, setUpdating] = useState(Boolean(updatingSince));
-  // T3 Code enable/disable wizard state — seeded durably from the row (t3Since), kept live by the
-  // poll below (mirrors the update flow). `inControl` drives the banner + hiding conflicting controls.
-  const [t3Enabling, setT3Enabling] = useState(Boolean(t3Since));
-  // `connecting` bridges the enabling → connect handoff in ONE batched render so the cockpit never flashes
-  // between them (a URL change alone doesn't batch with the enabling flag). It gates T3Enabling off and the
-  // connect wizard on; the URL `?wiz=t3connect` set alongside keeps it refresh-safe.
-  const [connecting, setConnecting] = useState(false);
   // Agent Control-tab full-page wizards (agent-control-wizards): user-initiated takeovers, gated like
-  // update/T3 below. `pairingOpen` = Codex pairing; `signinWizard` = Claude sign-in/reconnect.
+  // update below. `pairingOpen` = Codex pairing; `signinWizard` = Claude sign-in/reconnect.
   // Agent wizards are backed by a `?wiz=` URL param, NOT ephemeral state — so a page refresh mid-sign-in
-  // or mid-pairing lands you back in the wizard instead of vanishing (like update/T3, which survive via
+  // or mid-pairing lands you back in the wizard instead of vanishing (like update, which survives via
   // durable state). `wiz` = "pair" | "signin:<agent>" | "reconnect:<agent>".
-  const wiz = searchParams.get("wiz");
+  // Optimistic: the wizard opens on the TAP, not when router.replace has re-rendered the page — that took
+  // seconds, so "Reconnect" and "Pair another device" looked dead on a phone (owner, 2026-11-11).
+  const [pendingWiz, setPendingWiz] = useState<string | null | undefined>(undefined);
+  const urlWiz = searchParams.get("wiz");
+  useEffect(() => {
+    if (pendingWiz !== undefined && pendingWiz === urlWiz) setPendingWiz(undefined);
+  }, [pendingWiz, urlWiz]);
+  const wiz = pendingWiz !== undefined ? pendingWiz : urlWiz;
   const setWiz = (v: string | null) => {
+    setPendingWiz(v);
     const params = new URLSearchParams(Array.from(searchParams.entries()));
     if (v) params.set("wiz", v);
     else params.delete("wiz");
-    // `enableT3` is a ONE-SHOT launch flag (3.2). Drop it on any wiz change so a later reload can't
-    // re-trigger the enable — a session-interrupting action — with no user intent (review #1).
-    params.delete("enableT3");
     const qs = params.toString();
     router.replace(qs ? `${pathname}?${qs}` : pathname, { scroll: false });
   };
@@ -510,39 +550,15 @@ export default function PodCockpit(props: PodCockpitProps) {
     : wiz?.startsWith("reconnect:")
       ? { agentId: wiz.slice("reconnect:".length), mode: "reconnect" as const }
       : null;
+  // After a Claude login was RENEWED (reconnect of a dead login, or the 1-year token), suggest a passkey on
+  // claude.ai once — never after a first-time sign-in (ClaudePasskeyTip remembers a dismissal).
+  const [passkeyTip, setPasskeyTip] = useState(false);
   const openPairing = () => {
     setWiz("pair");
   };
   const closePairing = () => {
     setWiz(null);
   };
-  const [t3Stage, setT3Stage] = useState<string | null>(t3StageInitial);
-  const [t3InControl, setT3InControl] = useState(t3Control);
-  const [t3StartedAt, setT3StartedAt] = useState<number | null>(t3Since ? Date.parse(t3Since) : null);
-  // Start the T3 enable + show its progress screen. Flip `t3Enabling` (which starts the t3Progress poll)
-  // only AFTER enableT3Code resolves — startT3Enable writes t3Since before returning, so this stops the
-  // poll from reading the row too early, seeing active:false, and bouncing out of the screen (review #2).
-  // A synchronous failure is surfaced instead of swallowed (review #3).
-  const runT3EnableAndShow = () => {
-    setT3Stage("preparing");
-    setT3StartedAt(Date.now());
-    // Show the progress screen IMMEDIATELY (no cockpit flash while enableT3Code is in flight). The poll's
-    // grace window (below) keeps it from bouncing before t3Since is written. On a sync failure, clear it.
-    setT3Enabling(true);
-    void enableT3Code(slug).then((r) => {
-      if (r && "error" in r) {
-        setT3Enabling(false);
-        setActionError(`Couldn't enable T3 Code: ${r.error}`);
-      }
-    });
-  };
-  // The enable decision (2.2), shared by the cockpit button (onEnable) and the launch-into-T3 auto-start
-  // (3.2): already on the 1-year token → enable directly; otherwise mint it first via the OAuth wizard.
-  const beginT3Enable = () => {
-    if (agentAuth === "setup-token") runT3EnableAndShow();
-    else setWiz("renew-then-t3");
-  };
-  const autoEnabledT3 = useRef(false);
   // Live agent signals for THIS pod — the SAME feed (and cache: qk.liveSignals) the dashboard cards
   // use, so the page shows the SAME activity state (Working / Idle / Waiting) and matching colours
   // instead of a bare "Running". react-query: cached (navigating pod→cockpit paints instantly),
@@ -562,12 +578,14 @@ export default function PodCockpit(props: PodCockpitProps) {
             agentStatus: r.agentStatus,
             codexStatus: r.codexStatus,
             agentWaitingFor: r.agentWaitingFor,
+            agentBackgroundTasks: r.agentBackgroundTasks,
             setupProgress: r.setupProgress,
             agentIdleMs: r.agentIdleMs,
             agents: r.agents,
             appListening: r.appListening,
             criticalIssue: r.criticalIssue,
             unreachable: r.unreachable,
+            updateHolds: r.updateHolds,
           }
         : null;
     },
@@ -583,7 +601,7 @@ export default function PodCockpit(props: PodCockpitProps) {
     setLifecycleBusy(null);
   }, [status]);
   const [updateStage, setUpdateStage] = useState<string | null>(updateStageInitial);
-  const [maintenanceKind, setMaintenanceKind] = useState<"update" | "resize" | null>(
+  const [maintenanceKind, setMaintenanceKind] = useState<"update" | "resize" | "move" | null>(
     maintenanceKindInitial,
   );
   // One transient concept, two kinds, read from the row rather than parsed out of a
@@ -595,10 +613,6 @@ export default function PodCockpit(props: PodCockpitProps) {
   );
   const savingName = useRef(false);
   const [actionError, setActionError] = useState<string | null>(null);
-  // Secret requests drive the Secrets tab's dot. Fetched here rather than inside the secrets panel
-  // because the DOT must be visible while you are on another tab — that is the whole point of it.
-  // Same endpoint the panel uses, and it already filters out requests the owner has since satisfied,
-  // so the dot disappears on its own.
   // The pod's own reported issues (/healthz), NOT `podway doctor`. Doctor is an on-demand action that
   // can also --fix; running it on a timer to light a dot would be both expensive and invasive. healthz
   // is the passive signal, and it already carries the agent-login findings — so ONE fetch feeds both
@@ -623,26 +637,18 @@ export default function PodCockpit(props: PodCockpitProps) {
   // An agent-scoped finding means the AGENT needs the owner (its sign-in expired, it is stuck at a
   // gate) — that is a Control-tab concern. Everything else is pod machinery, which lives in Admin.
   const agentNeedsOwner = podIssues.some((i) => i.agent && i.severity !== "info");
-  const podNeedsOwner = podIssues.some((i) => !i.agent && i.severity !== "info");
+  // An agent's own background job is never the owner's (alerts option B): no dot for it.
+  const podNeedsOwner = podIssues.some((i) => !i.agent && i.severity !== "info" && !agentJobOf(i.id));
 
-  const [pendingSecretCount, setPendingSecretCount] = useState(0);
-  useEffect(() => {
-    let alive = true;
-    const load = () => {
-      fetch(`/api/pods/${slug}/secrets`)
-        .then((r) => (r.ok ? r.json() : null))
-        .then((d) => {
-          if (alive && d && Array.isArray(d.requests)) setPendingSecretCount(d.requests.length);
-        })
-        .catch(() => undefined); // a dot is not worth surfacing a fetch error for
-    };
-    load();
-    const t = setInterval(load, 60_000);
-    return () => {
-      alive = false;
-      clearInterval(t);
-    };
-  }, [slug]);
+  // Secret requests light the Secrets tab's dot — open agent requests ONLY (never unset declared secrets).
+  // The SAME react-query entry the Secrets panel reads, so the panel's save/dismiss invalidation clears the
+  // dot at once. It used to be a private 60s poll the panel couldn't refresh: the dot outlived the save.
+  const { data: secretsData } = useQuery({
+    queryKey: qk.secrets(slug),
+    queryFn: () => apiGet<{ requests: unknown[] }>(`/api/pods/${slug}/secrets`),
+    refetchInterval: 60_000,
+  });
+  const pendingSecretCount = secretsData?.requests?.length ?? 0;
 
   const [confirm, setConfirm] = useState<{
     title: string;
@@ -652,6 +658,9 @@ export default function PodCockpit(props: PodCockpitProps) {
      * <p>, and a <div> inside it is invalid HTML. */
     warning?: React.ReactNode;
     confirmLabel: string;
+    /** Label for the safe button. Defaults to "Cancel"; set it when the action itself is a "cancel",
+     * so the two buttons never read alike (a translated "Cancel" vs "Cancel setup" deleted a pod, 2026-10-27). */
+    cancelLabel?: string;
     danger?: boolean;
     run: () => void;
   } | null>(null);
@@ -661,65 +670,52 @@ export default function PodCockpit(props: PodCockpitProps) {
   // (open a link, enter a one-time code on OpenAI's site — nothing pasted back),
   // shown live in the terminal.
   const isCodex = agent === "codex";
+  const agentRef = useRef(agent);
+  agentRef.current = agent;
+  // For Codex the field carries the device CODE; a Claude link left over from before a switch is not one.
+  const shownAuthUrl = isCodex && authUrl && isAuthUrl(authUrl) ? null : authUrl;
+  const { confirm: confirmDelete, dialog: deleteDialog } = useConfirm();
+  const { confirm: confirmRestart, dialog: restartDialog } = useConfirm();
+  const [restartingApp, setRestartingApp] = useState(false);
+  const [appRestarted, setAppRestarted] = useState(false);
+  // An app's first open can sit on a blank page for 15-30 s (Uptime Kuma, podway ops 2026-11-23): say so
+  // for its first 10 minutes. Read once at mount — a hint, not a live clock.
+  const [appFirstStart] = useState(() => appPod && Date.now() - Date.parse(createdAt) < 10 * 60_000);
   // Multi-agent (slice 3): the cockpit renders CONNECTION state, not agent count.
-  const agentsOnPod = podAgents.length ? podAgents : [agent];
+  const agentsKey = (podAgents.length ? podAgents : [agent]).join(",");
+  // Stable across renders (keyed by content) — effects and the connect tour depend on it.
+  const agentsOnPod = useMemo(() => agentsKey.split(","), [agentsKey]);
   const [addingAgent, setAddingAgent] = useState<string | null>(null);
   const agentName = isCodex ? "Codex" : "Claude";
   const subscription = isCodex ? "OpenAI" : "Claude";
 
-  // A T3 pod must NOT sit on the subscription /login onboarding step — that is the wrong login (a T3 pod
-  // is driven on the 1-year setup-token). Treat "login" as "ready" so the setup-token wizard / enabling
-  // screen takes over instead. Key this on the DURABLE T3 signals — the URL-backed wizard (?wiz), the
-  // enabling state (t3Since), in-control (t3_control) — plus the legacy launch latch, so it SURVIVES A
-  // REFRESH (the old transient-flag version fell back to "Sign in to Claude" on reload). Codex keeps its
-  // own device login (setup-token is Claude-only). (fix/t3-launch-single-login, hardened in fix/t3-wizard-polish)
-  const inT3Flow =
-    t3Launch ||
-    wiz === "renew-then-t3" ||
-    wiz === "renew-token" ||
-    t3Enabling ||
-    t3InControl ||
-    // Once the 1-year token is minted, this IS a T3 pod until it's in control — so even if the enable
-    // step is between states or failed (t3Since cleared), never fall back to the subscription /login.
-    (agentAuth === "setup-token" && !t3InControl);
-  const effPhase: SetupStep = inT3Flow && !isCodex && phase === "login" ? "ready" : phase;
+  const effPhase: SetupStep =
+    appFirst && (phase === "login" || phase === "agent") ? "ready" : phase;
   const onboarding = effPhase !== "ready";
-  // Launch-into-T3 (3.2): a pod created under T3 control arrives here with ?enableT3=1; once it reaches
-  // READY, auto-start the same OAuth-then-enable flow the cockpit button uses. Ref-guarded to fire once.
+  // A ?tab= link means "show me that tab": on a phone the strip sat ~1050px down a 664px screen under the
+  // preview, so ?tab=admin opened with Admin out of sight (podway ops, iPhone 13, 2026-11-23). Once, when
+  // the strip is first on the page and below the fold, scroll it to the top. Desktop: already in view.
+  const tabDeepLink = useRef(searchParams.get("tab") !== null);
   useEffect(() => {
-    if (autoEnabledT3.current || searchParams.get("enableT3") !== "1") return;
-    if (onboarding || t3InControl || t3Enabling) return;
-    autoEnabledT3.current = true;
-    // Strip the one-shot flag now (review #1) — the setup-token direct-enable branch never hits setWiz,
-    // so it wouldn't be cleared otherwise; the subscription branch's setWiz clears it too (idempotent).
-    const params = new URLSearchParams(Array.from(searchParams.entries()));
-    params.delete("enableT3");
-    const qs = params.toString();
-    router.replace(qs ? `${pathname}?${qs}` : pathname, { scroll: false });
-    beginT3Enable();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [onboarding, t3InControl, t3Enabling]);
-  // Robust auto-enable after the 1-year token is minted. The sign-in wizard's onDone hand-off can
-  // silently drop (observed on t3test: agentAuth got patched to setup-token, but enableT3Code never
-  // reached the server — the wizard's onComplete→onDone→runT3EnableAndShow chain didn't fire). Once
-  // agentAuth === "setup-token" this pod IS bound for T3 (that token is inference-only, useless under
-  // Podway control), so start the enable HERE — the one reliable trigger for launch, the cockpit
-  // button, AND a pod left stranded. THAT double-enabled: completeSetupToken (server) already fires the
-  // enable, so the client must only SHOW it, not re-trigger. When the durable t3Since says an enable is in
-  // progress and we're not in control yet, show the progress screen — which also makes the wizard →
-  // enabling transition flash-free.
-  useEffect(() => {
-    if (t3Since && !t3InControl && !t3Enabling && !onboarding) {
-      setT3StartedAt((s) => s ?? Date.parse(t3Since));
-      setT3Enabling(true);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [t3Since, t3InControl, t3Enabling, onboarding]);
+    const el = tabsRef.current;
+    if (!tabDeepLink.current || onboarding || !el) return;
+    tabDeepLink.current = false;
+    if (el.getBoundingClientRect().top > window.innerHeight - 160) el.scrollIntoView({ block: "start" });
+  }, [onboarding, status]);
   // Deep-link post-create walkthrough (deeplink-onboarding): at ready, once, for a pod created
   // from `/start`. Takes the place of the default coach-mark tour for this pod's first arrival —
   // showing both would bury the two-card "here's your live app" moment the deep link promised
   // under a second, unrelated tour.
   const fromDeeplink = searchParams.get("from") === "deeplink";
+  // App-first: Claude is offered as an optional card while it was NEVER signed in. A login that was
+  // there and is gone keeps the normal reconnect path (its agent card says so).
+  const claudeLive = live?.agents?.find((a) => a.id === "claude-code");
+  const claudeLost =
+    !!claudeLive &&
+    !!(claudeLive.loginExpired || claudeLive.needsReauth ||
+      (claudeLive.authState?.state === "needs-login" && claudeLive.authState.reason !== "never"));
+  const claudeOffer =
+    appFirst && !isCodex && !props.authedAt && !sessionUrl && !claudeLive?.authed && !claudeLost && !!previewUrl;
   // Falls back to the normal coach-mark tour (rather than showing nothing) if this pod somehow
   // has no preview URL yet — Card A needs one to be honest.
   const showDeeplinkWalkthrough = fromDeeplink && !onboarding && !deeplinkDone && !!previewUrl;
@@ -727,7 +723,7 @@ export default function PodCockpit(props: PodCockpitProps) {
   // or on explicit replay. Once seen on any pod it never re-pops on a new one. Suppressed while
   // the deep-link walkthrough is showing (see above).
   const showWalkthrough =
-    !onboarding && !walkthroughDone && (walkthroughReplay || !walkthroughSeen) && !showDeeplinkWalkthrough;
+    !onboarding && !walkthroughDone && (walkthroughReplay || !walkthroughSeen) && !showDeeplinkWalkthrough && !claudeOffer;
   // Mark it seen the INSTANT it appears (not only on Done) so a refresh before the
   // owner clicks through doesn't re-pop it. Fire-and-forget; idempotent server-side.
   // Skip while replaying — replay shouldn't re-stamp (it's already stamped).
@@ -740,6 +736,9 @@ export default function PodCockpit(props: PodCockpitProps) {
   // would be more onboarding than the deep link promised.
   const dismissDeeplinkWalkthrough = () => {
     setDeeplinkDone(true);
+    // Locally too: `walkthroughSeen` only flips after the server action + a re-render, and in that
+    // gap the coach-mark tour popped up right after Done (seen on Next 16's dev timing, 2026-11-06).
+    setWalkthroughDone(true);
     void markWalkthroughSeen();
     const params = new URLSearchParams(Array.from(searchParams.entries()));
     params.delete("from");
@@ -751,14 +750,37 @@ export default function PodCockpit(props: PodCockpitProps) {
   // boolean (not raw `status`) stops a status flap (resume transitions, the
   // reconcile sweep) from tearing down + rebuilding the terminal every time.
   const connectable = !!gatewayUrl && status !== "suspended";
+  // "Sign in through your pod" (agent-credentials: remote sign-in) — for networks that block
+  // claude.ai. Only with ?remote_signin=1 — on this URL, or carried from the create link
+  // (lib/remote-signin-flag; read after mount, sessionStorage isn't there on the server).
+  const [remoteSigninFlag, setRemoteSigninFlag] = useState(searchParams.get("remote_signin") === "1");
+  useEffect(() => {
+    if (remoteSigninFlagStored()) setRemoteSigninFlag(true);
+  }, []);
+  const [remoteSigninOpen, setRemoteSigninOpen] = useState(false);
+  const remoteSigninAutoOpened = useRef(false);
+  // With the flag, the pod's browser IS the Claude sign-in: open it as soon as the step is reached,
+  // once (Close keeps it closed; the step's "Open sign-in" reopens it).
+  const remoteSigninReady = remoteSigninFlag && !isCodex && phase === "login" && connectable;
+  useEffect(() => {
+    if (!remoteSigninReady || remoteSigninAutoOpened.current) return;
+    remoteSigninAutoOpened.current = true;
+    setRemoteSigninOpen(true);
+  }, [remoteSigninReady]);
   const display = name?.trim() || slug;
   // Shared visual state (same module the dashboard card uses) so page and card agree.
   const cockpitAgents = podAgents.length ? podAgents : [agent];
   const hasClaudeAgent = cockpitAgents.includes("claude-code") || cockpitAgents.length === 0;
-  // Pass T3 state so the cockpit header matches the dashboard card — while T3 owns the pod its Claude
-  // agent reads as not-signed-in (RC yielded), which would otherwise show "Needs you" in the header
-  // even though T3 is driving it fine (t3ttt, 2026-08-25).
-  const podState = deriveState(status, updating, live, hasClaudeAgent, { control: t3InControl, enabling: t3Enabling });
+  // Read after mount (sessionStorage) so the server and first client render agree; re-read on every poll.
+  const [agentOpActive, setAgentOpActive] = useState(false);
+  // Also re-read when the wizard closes (`wiz`): its onDone writes the op, and react-query hands back the SAME
+  // `live` object while the polls are unchanged — so a login that landed before onDone left the header on
+  // "Waiting for you" while the row showed its steps (agent-progress e2e, CI 2026-11-17).
+  useEffect(() => setAgentOpActive(anyAgentOp(slug, agentsOnPod)), [slug, live, agentsOnPod, wiz]);
+  const podState = deriveState(status, updating, live, hasClaudeAgent, {
+    // A sign-in/reconnect/restart in progress (the agent row shows its steps): the header reads "Starting".
+    starting: agentOpActive,
+  });
   const cockpitCodexChip = codexChipFor({
     reachable: status === "running" && !onboarding,
     onboarding,
@@ -766,7 +788,10 @@ export default function PodCockpit(props: PodCockpitProps) {
     agents: cockpitAgents,
     codexStatus: live?.codexStatus ?? null,
   });
-  const activityChip = podState.chip
+  // App-first with no agent: no "Setup" agent chip (there is no agent to report on).
+  const activityChip = claudeOffer
+    ? null
+    : podState.chip
     ? { label: podState.chip.label, className: podState.chip.className, dot: podState.chip.dot, pulse: podState.chip.pulse }
     : cockpitCodexChip
       ? {
@@ -790,11 +815,22 @@ export default function PodCockpit(props: PodCockpitProps) {
     return () => clearInterval(t);
   }, [onboarding]);
 
+  // One poll refresh in flight at a time. A refresh that takes longer than the interval (a loaded
+  // server: CI measured 3-7 s per cockpit render) was superseded by the next before it committed, every
+  // time, so the server's new step never reached the page and the cockpit sat on Connect after sign-in.
+  // isRefreshing stays true until the refreshed tree commits; the 20 s cap re-arms a refresh that hangs.
+  const [isRefreshing, startRefresh] = useTransition();
+  const refreshStartedAt = useRef(0);
+  const refreshBusy = useRef(false);
+  refreshBusy.current = isRefreshing;
   useEffect(() => {
     const transitional = status === "provisioning" || status === "waking";
     if ((!onboarding && !transitional) || editing) return;
     const t = setInterval(() => {
-      if (!document.hidden) router.refresh();
+      if (document.hidden) return;
+      if (refreshBusy.current && Date.now() - refreshStartedAt.current < 20_000) return;
+      refreshStartedAt.current = Date.now();
+      startRefresh(() => router.refresh());
     }, 3500);
     return () => clearInterval(t);
   }, [onboarding, status, router, editing]);
@@ -822,7 +858,8 @@ export default function PodCockpit(props: PodCockpitProps) {
       }
       const cred = s.cred;
       if (!cred) return;
-      if (!cred.authed && phaseRef.current === "creating") setPhase("login");
+      // An app pod has no Connect step: it leaves "creating" when the server says it runs (app-first).
+      if (!cred.authed && phaseRef.current === "creating" && !appFirst) setPhase("login");
       if (cred.authed && (phaseRef.current === "creating" || phaseRef.current === "login")) {
         setPhase("agent");
       }
@@ -830,7 +867,8 @@ export default function PodCockpit(props: PodCockpitProps) {
     client.on("links", (urls) => {
       for (const u of urls) {
         if (isSessionUrl(u)) setSessionUrl(u);
-        else if (isAuthUrl(u)) setAuthUrl(u);
+        // A Claude link is never a Codex pod's code (a set-up switch leaves the unsigned Claude running).
+        else if (isAuthUrl(u) && agentRef.current !== "codex") setAuthUrl(u);
       }
     });
     client.connect();
@@ -846,6 +884,21 @@ export default function PodCockpit(props: PodCockpitProps) {
   useEffect(() => {
     if (sessionUrl && phase !== "ready") setPhase("ready");
   }, [sessionUrl, phase]);
+
+  // Sign-in funnel: the moment the user watched sign-in succeed (Connect → past it), from either
+  // path (the live credential frame or the server's step on refresh). Once per page.
+  const signinPhase = useRef(phase);
+  useEffect(() => {
+    if (signinPhase.current === "login" && (phase === "agent" || phase === "ready")) {
+      track("agent_signed_in", { agent: isCodex ? "codex" : "claude" });
+      if (submittedFor.current !== null) trackPaste("ok", isCodex ? "codex" : "claude");
+      trackSigninResult("success", {
+        agent: isCodex ? "codex" : "claude",
+        plan: live?.agents?.find((a) => a.id === (isCodex ? "codex" : "claude-code"))?.plan ?? null,
+      });
+    }
+    signinPhase.current = phase;
+  }, [phase, isCodex]);
 
   // Adopt the SERVER's step when it has moved ahead of ours. `phase` is seeded from
   // `initialStep` with useState, which ignores later prop values — so without this the
@@ -901,50 +954,6 @@ export default function PodCockpit(props: PodCockpitProps) {
     return () => clearInterval(secs);
   }, [updating]);
 
-  // T3 Code enable/disable progress — same shape as the update poll. The enable/disable actions
-  // return immediately; the durable t3Since/t3Stage drive the full-page wizard, and when it clears
-  // we flip back to the cockpit (router.refresh picks up the new t3Control).
-  const t3Elapsed = t3StartedAt ? Math.round((Date.now() - t3StartedAt) / 1000) : 0;
-  const { data: t3Prog } = useQuery({
-    queryKey: qk.t3Progress(slug),
-    enabled: t3Enabling,
-    refetchInterval: 3000,
-    queryFn: () => t3Progress(slug),
-  });
-  useEffect(() => {
-    if (!t3Enabling || !t3Prog) return;
-    setT3Stage(t3Prog.stage);
-    setT3InControl(t3Prog.inControl);
-    if (t3Prog.startedAt) setT3StartedAt(Date.parse(t3Prog.startedAt));
-    // The completion decision lives in a pure, exhaustively-tested function (lib/t3-progress) — the
-    // inline version here conflated "finished" with "not started yet" (both have startedAt=null) and
-    // froze the wizard on "Preparing" when an enable actually completed (t3ttt, 2026-08-25).
-    switch (nextT3EnableAction(t3Prog, { t3Connected, connecting })) {
-      case "wait":
-        return;
-      case "error":
-        setT3Enabling(false);
-        setActionError("T3 Code setup failed — please try again.");
-        return;
-      case "connect":
-        // Enable done → guide the owner straight into connecting their T3 account (the wizard, not the
-        // control page). Keep t3Enabling set; `connecting` gates T3Enabling off + the connect wizard on
-        // in ONE render (no cockpit flash), and ?wiz keeps it refresh-safe.
-        setConnecting(true);
-        setWiz("t3connect");
-        return;
-      case "done":
-        setT3Enabling(false);
-        router.refresh();
-        return;
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [t3Prog, t3Enabling, router, t3Connected, connecting, t3StartedAt]);
-  useEffect(() => {
-    if (!t3Enabling) return;
-    const secs = setInterval(() => forceTick((n) => n + 1), 1000);
-    return () => clearInterval(secs);
-  }, [t3Enabling]);
 
   // The RC hand-off link: this CLI version never streams a "links" frame to the
   // client, so the WS handler above never fires. The server DOES capture the URL
@@ -979,7 +988,7 @@ export default function PodCockpit(props: PodCockpitProps) {
   useEffect(() => {
     // Also polls while a submitted code is pending: a rejected code makes the pod-agent restart the login,
     // and the NEW link must reach the card (2026-10-15 dead end).
-    if ((authUrl && !authSubmitting) || phase !== "login" || status !== "running") return;
+    if ((shownAuthUrl && !authSubmitting) || phase !== "login" || status !== "running") return;
     let tries = 0;
     let stop = false;
     const poll = async () => {
@@ -995,7 +1004,7 @@ export default function PodCockpit(props: PodCockpitProps) {
       stop = true;
       clearInterval(t);
     };
-  }, [authUrl, authSubmitting, phase, status, slug]);
+  }, [shownAuthUrl, authSubmitting, phase, status, slug]);
 
   useEffect(() => {
     if (phase !== "agent") return;
@@ -1014,26 +1023,32 @@ export default function PodCockpit(props: PodCockpitProps) {
   }, [phase, stepStartedAt, agent]);
 
   const elapsed = Math.floor((Date.now() - stepStartedAt) / 1000);
+  // Signed in with a Claude Team/Enterprise login whose Remote Control is off (needs an org Owner).
+  const orgPlan = orgPlanRcOff(live?.agents?.find((a) => a.id === "claude-code"));
 
-  function submitCode() {
-    const code = authCode.trim();
+  function submitCode(pasted?: string) {
+    const code = (pasted ?? authCode).trim();
     if (!code) return;
-    if (clientRef.current) {
-      // Live terminal WS: type the code straight into the PTY.
-      clientRef.current.sendInput(code);
-      window.setTimeout(() => clientRef.current?.sendInput("\r"), 500);
-    } else {
-      // No terminal WS (self-host without the gateway's browser↔pod terminal proxy): send the code
-      // via the pod-agent input action, which types it into the agent's window over HTTP.
-      void sendAgentSigninCode(slug, agent, code);
-    }
+    // Always over HTTP, never the terminal WebSocket. On a phone the user leaves for the Claude page to get
+    // the code; the browser suspends this tab and closes its socket, and TerminalClient.send DROPS input
+    // on a closed socket — so the code silently never arrived (Android sign-up, 2026-10-15). The HTTP
+    // action also types into the window that is asking (the signin window) and returns its error.
+    void sendAgentSigninCode(slug, agent, code).then((r) => {
+      if (!r?.error) return;
+      submittedFor.current = null;
+      setAuthSubmitting(false);
+      setCodeSent(false);
+      setSendError(r.error);
+      trackSigninResult("fail", { agent: isCodex ? "codex" : "claude", reason: "send", error: r.error });
+      trackPaste(/expired/.test(r.error) ? "expired" : "rejected", isCodex ? "codex" : "claude", "send");
+    });
     submittedFor.current = authUrl;
+    setSendError(null);
     setCodeRejected(false);
     setCodeSent(true);
     setAuthSubmitting(true);
     window.setTimeout(() => setCodeSent(false), 2000); // "Sent ✓" flashes, then → "Authenticating…"
-    // Fall back to a re-enabled button if the code didn't take (wrong/expired), so the user can retry.
-    window.setTimeout(() => setAuthSubmitting(false), 45000);
+    // No silent fallback: the 30 s paste timeout above says what happened.
   }
 
   const act = (fn: () => Promise<{ error?: string } | void>, label: string) => {
@@ -1042,6 +1057,31 @@ export default function PodCockpit(props: PodCockpitProps) {
       const r = await fn();
       if (r && "error" in r && r.error) setActionError(`Couldn't ${label}: ${r.error}`);
       router.refresh();
+    });
+  };
+
+  /** Delete, from any state (running, waking, suspended, stuck removing): confirm, then "Deleting…" on the
+   * button until the server answers; an error shows in the banner, which the suspended view renders too
+   * (QA 2026-11-23: a failed Delete on a pod that flipped to suspended showed nothing at all). */
+  const askDelete = async () => {
+    const ok = await confirmDelete({
+      title: "Delete this pod?",
+      message: "The machine, its volume, and its Claude login are removed for good. This can’t be undone.",
+      confirmLabel: "Delete pod",
+      destructive: true,
+    });
+    if (!ok) return;
+    setRemoving(true);
+    setActionError(null);
+    track("pod_deleted", { pod_id: slug, environment: environmentName });
+    start(async () => {
+      const r = await destroyPod(slug);
+      if (r?.error) {
+        setRemoving(false);
+        setActionError(`Couldn't delete pod: ${r.error}`);
+      } else {
+        router.push("/dashboard");
+      }
     });
   };
 
@@ -1079,6 +1119,10 @@ export default function PodCockpit(props: PodCockpitProps) {
           .finally(() => setAddingAgent(null));
       },
     });
+
+  // A running job holds updates (update-hold): a manual Update still works, but its confirm names the job.
+  const updateHold = live?.updateHolds?.find((h) => Date.parse(h.until) > Date.now());
+  const updateWarning = updateHold ? updateHoldWarning(updateHold) : SESSION_INTERRUPT_WARNING;
 
   const runUpdate = () => {
     setUpdating(true);
@@ -1148,17 +1192,11 @@ export default function PodCockpit(props: PodCockpitProps) {
     ? null
     : updating
       ? "updating"
-      : t3Enabling && !connecting
-        ? "t3-enabling"
-        : pairingOpen
+      : pairingOpen
           ? "pairing"
           : signinWizard
             ? `signin:${signinWizard.agentId}:${signinWizard.mode}`
-            : wiz === "t3connect" || connecting
-              ? "t3-connect"
-              : wiz === "renew-token" || wiz === "renew-then-t3"
-                ? "renew"
-                : null;
+            : null;
   useEffect(() => {
     // scrollViewToTop, NOT window.scrollTo: the dashboard shell scrolls its <main>, so the window's
     // own scrollY is always 0 here and scrolling the window would be a silent no-op.
@@ -1179,6 +1217,8 @@ export default function PodCockpit(props: PodCockpitProps) {
         kind={transientKind === "resizing" ? "resize" : "update"}
         stage={updateStage}
         elapsedSec={updateElapsed}
+        operation={updateProg?.operation ?? operationInitial}
+        oomLast24h={updateProg?.oomLast24h ?? 0}
       />
     );
   }
@@ -1208,20 +1248,6 @@ export default function PodCockpit(props: PodCockpitProps) {
       />
     );
   }
-  // Enabling/turning off T3 Code replaces the cockpit with its own full-page flow, same as an update.
-  // `!connecting` hands straight to the connect wizard below without a cockpit frame in between.
-  if (t3Enabling && !connecting && !onboarding) {
-    return (
-      <T3Enabling
-        name={name}
-        slug={slug}
-        environmentName={environmentName}
-        agentsLabel={agentsLabel}
-        stage={t3Stage}
-        elapsedSec={t3Elapsed}
-      />
-    );
-  }
   // Codex pairing / Claude sign-in take over the cockpit the same way (user-initiated from the Control
   // tab). They return to the cockpit on close, or — for sign-in — automatically once the agent auths.
   if (pairingOpen && !onboarding) {
@@ -1247,59 +1273,20 @@ export default function PodCockpit(props: PodCockpitProps) {
         steps={[{ provider: signinWizard.agentId as ProviderId, kind }]}
         stepIndex={0}
         onStepIndex={() => {}}
-        // A first Codex sign-in leads straight into pairing — the step that makes it reachable from the
-        // ChatGPT app (codex-first-class 3.1). A reconnect just returns to the cockpit.
-        onDone={() => setWiz(signinWizard.agentId === "codex" && signinWizard.mode === "signin" ? "pair" : null)}
-        onCancel={() => setWiz(null)}
-        reconnect={signinWizard.mode === "reconnect"}
-      />
-    );
-  }
-  if (((wiz === "t3connect" && t3Enabled) || connecting) && !onboarding) {
-    // Post-enable (via `connecting`, no flash) or a re-entry from the Control tab (via ?wiz): sign into the
-    // T3 account + link the env so it syncs to the owner's devices. Full-page — not the control page.
-    const leaveConnect = () => {
-      setConnecting(false);
-      setT3Enabling(false);
-      setWiz(null);
-    };
-    return (
-      <T3ConnectWizard
-        slug={slug}
-        name={name}
-        environmentName={environmentName}
-        onClose={leaveConnect}
-        onComplete={() => {
-          leaveConnect();
-          router.refresh();
-        }}
-      />
-    );
-  }
-  if ((wiz === "renew-token" || (wiz === "renew-then-t3" && t3Enabled)) && !onboarding) {
-    // "renew-then-t3" (2.2): the owner asked to enable T3 on a pod that isn't yet on the 1-year token —
-    // mint it here, THEN kick off the T3 enable (which now launches t3 serve on the token, task 2.1).
-    return (
-      <ProviderAuthWizard
-        slug={slug}
-        name={name}
-        environmentName={environmentName}
-        steps={[{ provider: "claude-code", kind: "claude-setup-token" }]}
-        enableT3AfterToken={wiz === "renew-then-t3"}
-        stepIndex={0}
-        onStepIndex={() => {}}
+        // Back to the pod with a clear "✓ connected" (owner, 2026-11-11: a finished Codex sign-in jumped into
+        // pairing he had not asked for). Pairing the ChatGPT app stays an optional action on the Codex row.
         onDone={() => {
-          // renew-then-t3 = launch/enable: completeSetupToken (server) already auto-started the enable, so
-          // show its progress screen NOW (no cockpit flash between the wizard and enabling). renew-token =
-          // a plain expired-token renewal on an in-control pod — just close.
-          if (wiz === "renew-then-t3") {
-            setT3Stage("preparing");
-            setT3StartedAt(Date.now());
-            setT3Enabling(true);
-          }
+          const codex = signinWizard.agentId === "codex";
+          // The agent row's stepper takes over (Sign in ✓ · Start · Connect) — no separate "connected" pill
+          // that disagreed with the row (owner, 2026-11-12).
+          markAgentOp(slug, signinWizard.agentId, 1);
+          if (!codex && signinWizard.mode === "reconnect") setPasskeyTip(true);
+          if (codex)
+            void clearCodexDevices(slug).then(() => queryClient.invalidateQueries({ queryKey: qk.codexDevices(slug) }));
           setWiz(null);
         }}
         onCancel={() => setWiz(null)}
+        reconnect={signinWizard.mode === "reconnect"}
       />
     );
   }
@@ -1323,7 +1310,7 @@ export default function PodCockpit(props: PodCockpitProps) {
           )}
         </AlertDialogHeader>
         <AlertDialogFooter>
-          <AlertDialogCancel>Cancel</AlertDialogCancel>
+          <AlertDialogCancel>{confirm?.cancelLabel ?? "Cancel"}</AlertDialogCancel>
           <AlertDialogAction
             variant={confirm?.danger ? "destructive" : "default"}
             onClick={() => {
@@ -1337,6 +1324,25 @@ export default function PodCockpit(props: PodCockpitProps) {
       </AlertDialogContent>
     </AlertDialog>
   );
+
+  // Resuming (status "waking"): the machine is starting but its agent hasn't answered yet. Without this the
+  // set-up wizard flashed (Name it / Build / Ready + Delete pod) — deriveSetupStep reads a not-yet-running
+  // app pod as "creating" (podway ops lifecycle test, 2026-11-23). The 3.5 s refresh above brings the
+  // cockpit back the moment it runs.
+  if (status === "waking" && !updating) {
+    return (
+      <PodUpdating
+        key="resume"
+        name={name}
+        slug={slug}
+        environmentName={environmentName}
+        agentsLabel={agentsLabel}
+        kind="resume"
+        stage={null}
+        elapsedSec={0}
+      />
+    );
+  }
 
   if (status === "suspended") {
     return (
@@ -1354,7 +1360,11 @@ export default function PodCockpit(props: PodCockpitProps) {
         onResume={() => {
           setConfirm({
             title: `Resume ${name?.trim() || slug}?`,
-            message: "It starts running again and resumes billing at its monthly price.",
+            message: oss
+              ? "It starts running again."
+              : freePod
+                ? "It starts running again. It’s your free pod, so there’s nothing to pay."
+                : "It starts running again and resumes billing at its monthly price.",
             confirmLabel: "Resume",
             run: () => {
               track("pod_resumed", { pod_id: slug, environment: environmentName });
@@ -1362,9 +1372,13 @@ export default function PodCockpit(props: PodCockpitProps) {
             },
           });
         }}
-        resuming={pending}
+        resuming={pending && !removing}
+        onDelete={askDelete}
+        deleting={removing}
+        error={actionError}
       />
       {confirmDialog}
+      {deleteDialog}
       </>
     );
   }
@@ -1431,7 +1445,9 @@ export default function PodCockpit(props: PodCockpitProps) {
           )}
         </div>
         <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1 pl-[19px] text-[13px] text-muted-foreground">
-          {activityChip ? (
+          {/* During setup the step bar says where the pod is; a "Needs you" chip and "active just now"
+              only confused (owner, 2026-10-18). */}
+          {onboarding || claudeOffer ? null : activityChip ? (
             <span
               data-testid="pod-status"
               className={cn(
@@ -1455,236 +1471,191 @@ export default function PodCockpit(props: PodCockpitProps) {
           ) : (
             <StatusBadge status={updating ? transientKind : status} />
           )}
-          <span className="ml-1">{environmentName}</span>
+          <span className={onboarding ? "" : "ml-1"}>{envLabel ?? environmentName}</span>
           {/* The AGENT's real activity (session mtime) — counts remote-control + autonomous work;
               lastActiveAt only sees terminal traffic and goes stale. Falls back until the first poll. */}
-          <span>
+          {!onboarding && <span>
             · active{" "}
             {live?.agentIdleMs != null
               ? ago(new Date(Date.now() - live.agentIdleMs).toISOString())
               : ago(lastActiveAt)}
-          </span>
+          </span>}
         </div>
       </header>
 
+      {/* Errors sit under the header, not at the bottom of a long tab where nobody sees them. */}
+      {actionError && (
+        <p role="alert" className="rounded-xl border border-destructive/30 bg-destructive/10 px-3.5 py-2.5 text-sm text-destructive">
+          {actionError}
+        </p>
+      )}
+
+      {passkeyTip && <ClaudePasskeyTip onClose={() => setPasskeyTip(false)} />}
+
+      {/* "Delete pod" sits on the "← Dashboard" row, on the right (owner, 2026-10-18). Its confirm no longer
+          offers "Use Codex instead": Codex left set-up (owner, 2026-11-10); it is added from Agents later. */}
+      {onboarding && (
+        <BackRowAction>
+        <button
+          type="button"
+          data-testid="onboarding-cancel"
+          disabled={removing}
+          onClick={async () => {
+            const ok = await confirmDelete({
+              title: "Delete this pod?",
+              message:
+                "It removes the pod and everything on it.",
+              confirmLabel: "Delete",
+              destructive: true,
+            });
+            if (!ok) return;
+            setRemoving(true);
+            setActionError(null);
+            start(async () => {
+              const r = await destroyPod(slug);
+              if (r?.error) {
+                setRemoving(false);
+                setActionError(`Couldn't delete the pod: ${r.error}`);
+              } else {
+                router.push("/dashboard");
+              }
+            });
+          }}
+          className="inline-flex shrink-0 items-center text-[13px] text-muted-foreground hover:text-destructive disabled:opacity-60"
+        >
+          {removing ? "Deleting…" : "Delete pod"}
+        </button>
+        </BackRowAction>
+      )}
+
       {/* Onboarding hero — the only prominent CTA until ready */}
       {onboarding && (
-        <div className="flex flex-col gap-1.5">
-          <WizardProgress current={phase} />
-
-          {/* Wizard-level cancel. The pod is already a real machine (past the green "Create" step), so
-              there's no clean "back to Configure" — the honest version is to DELETE it and return to
-              configure a new one (owner ask 2026-08-24). To just step away and let it keep setting up,
-              the page's own "← Dashboard" nav does that non-destructively. */}
-          <button
-            type="button"
-            data-testid="onboarding-cancel"
-            disabled={removing}
-            onClick={() =>
-              setConfirm({
-                title: "Cancel setup?",
-                message: (
-                  <>
-                    This deletes this pod and its machine, and returns you to your pods. It can&rsquo;t be
-                    undone. To step away and let it keep setting up instead, use <strong>← Dashboard</strong>.
-                  </>
-                ),
-                confirmLabel: "Cancel setup",
-                danger: true,
-                run: () => {
-                  setRemoving(true);
-                  setActionError(null);
-                  start(async () => {
-                    const r = await destroyPod(slug);
-                    if (r?.error) {
-                      setRemoving(false);
-                      setActionError(`Couldn't cancel setup: ${r.error}`);
-                    } else {
-                      router.push("/dashboard");
-                    }
-                  });
-                },
-              })
-            }
-            className="mb-1 inline-flex w-fit items-center text-[12.5px] text-muted-foreground/70 hover:text-destructive disabled:opacity-60"
-          >
-            {removing ? "Cancelling…" : "Cancel setup"}
-          </button>
+        // The set-up screens (create-wizard-v1, owner 2026-10-18): the wizard's step bar on top, then ONLY
+        // the current step — its title, a one-line hint with the time, and its content.
+        <div className="flex flex-col gap-4" data-testid="setup-page">
+          <WizardProgress current={phase} appFirst={appFirst} />
+          {/* Claude's Connect renders its own title (it changes in place from step 1 to step 2). */}
+          {!(phase === "login" && !isCodex) && <StepHeader
+            {...(phase === "login"
+              ? connectCopy("codex")
+              : phase === "creating"
+                ? { title: "Build your pod", hint: "About a minute. You can stay on this page." }
+                : {
+                    title: isCodex ? "Start Codex" : "Open it in the Claude app",
+                    hint: "About a minute. The page updates by itself.",
+                  })}
+          />}
 
           {phase === "creating" && (
-            <Card>
-              <CardHeader>
-                <CardTitle>Building your machine</CardTitle>
-              </CardHeader>
-              <CardContent className="flex flex-col gap-3.5">
-                <ProvisionStages
-                  startedAt={Date.parse(createdAt)}
-                  agent={agent}
-                  // While the env's own deploy is reporting progress (an app pod pulling its image),
-                  // the last stage is "Deploying <app>", not "Starting <agent>".
-                  appName={live?.setupProgress ? (envTitle ?? environmentName) : undefined}
-                />
-                {live?.setupProgress ? (
-                  // The env's OWN first-boot deploy milestone (add-deploy-progress) — e.g. "Pulling
-                  // n8n…" — runs DURING this creating phase (the env `setup:` block), so surface it
-                  // here, not only in the later agent phase where the deploy is already done.
-                  <p className="flex items-start gap-2 text-[13px] text-muted-foreground">
-                    <Loader2 className="mt-0.5 size-3.5 shrink-0 animate-spin" />
-                    <span>{live.setupProgress}</span>
-                  </p>
-                ) : (
-                  <p className="text-[13px] text-muted-foreground">
-                    A real machine with persistent storage, booting from scratch. Next you’ll sign in
-                    to {agentName} — once, for this pod’s lifetime.
-                  </p>
-                )}
-              </CardContent>
-            </Card>
+            <>
+            <ProvisionStages
+              startedAt={Date.parse(createdAt)}
+              agent={agent}
+              // While the env's own deploy is reporting progress (an app pod pulling its image),
+              // the last stage is "Deploying <app>", not "Starting <agent>".
+              appName={live?.setupProgress ? (envTitle ?? environmentName) : undefined}
+            />
+            {live?.setupProgress && (
+              // The env's OWN first-boot deploy milestone (add-deploy-progress), e.g. "Pulling baserow…".
+              <p className="flex items-start gap-2 text-[13px] text-muted-foreground">
+                <Loader2 className="mt-0.5 size-3.5 shrink-0 animate-spin" />
+                <span>{live.setupProgress}</span>
+              </p>
+            )}
+            </>
           )}
-
-          {phase === "login" && isCodex && (
-            <Card>
-              <CardHeader>
-                <CardTitle>Sign in to Codex</CardTitle>
-              </CardHeader>
-              <CardContent className="flex flex-col gap-4">
-                <p className="text-sm leading-relaxed text-muted-foreground">
-                  This pod runs Codex on <strong className="text-foreground">your</strong> OpenAI
-                  subscription. Sign in once — the login stays with this pod for its whole life.
-                </p>
-                {/* For a Codex pod, `authUrl` carries the DEVICE CODE (the URL is
-                    static). Show it once captured; a spinner until then. */}
-                {authUrl ? (
-                  <div className="flex flex-col gap-3 rounded-xl border border-primary bg-primary/10 px-[18px] py-4">
-                    {/* Two sequential actions, each paired with its own control — one line with two
-                        numbers above a shared button row read as cramped, worse on a narrow phone. */}
-                    <div className="flex flex-col gap-1.5">
-                      <span className="text-sm text-muted-foreground">1. Copy this code</span>
-                      <CopyCodeButton
-                        code={authUrl}
-                        className="self-start px-3 py-2 text-lg tracking-[0.15em]"
-                      />
-                    </div>
-                    <div className="flex flex-col gap-1.5">
-                      <span className="text-sm text-muted-foreground">
-                        2. Open OpenAI and enter it to authorize
-                      </span>
-                      <Button asChild variant="outline" className="self-start">
-                        <a
-                          href="https://auth.openai.com/codex/device"
-                          target="_blank"
-                          rel="noopener noreferrer"
-                        >
-                          Open OpenAI sign-in ↗
-                        </a>
-                      </Button>
-                    </div>
-                    <div className="text-[13px] text-muted-foreground">
-                      Sign in with your OpenAI/ChatGPT account — this page continues automatically.
-                    </div>
-                  </div>
-                ) : (
-                  <p className="flex items-center gap-2 text-base leading-normal">
-                    <Loader2 className="size-4 shrink-0 animate-spin text-muted-foreground" />
-                    <span>
-                      Getting your sign-in code… <span className="text-muted-foreground">{elapsed}s</span>
-                    </span>
-                  </p>
-                )}
-              </CardContent>
-            </Card>
+          {phase === "login" && (
+            <>
+            {isCodex && shownAuthUrl?.startsWith("https://") ? (
+              // Codex "Paste the link" (browser sign-in): `authUrl` is the ChatGPT link; the same two steps as Claude.
+              <ConnectAgent
+                agent="codex"
+                deviceCode={null}
+                browser={{
+                  authUrl: shownAuthUrl,
+                  waitingSeconds: elapsed,
+                  linkOpened,
+                  onOpenLink: openedLink,
+                  code: authCode,
+                  onCode: setAuthCode,
+                  onSubmit: (c) => {
+                    if (!parseCodexCallback((c ?? authCode).trim())) return setSendError("invalid");
+                    submitCode(c);
+                  },
+                  submitting: authSubmitting,
+                  submitted: codeSent,
+                  sendError,
+                  rejected: codeRejected,
+                  onRetryLink: retryLink,
+                  onUseCode: () => void reconnectAgent(slug, "codex", "device"),
+                }}
+              />
+            ) : isCodex ? (
+              // For a Codex pod on the device-code fallback, `authUrl` carries the DEVICE CODE (the URL is static).
+              <ConnectAgent agent="codex" deviceCode={shownAuthUrl} waitingSeconds={elapsed} onUseLink={() => void reconnectAgent(slug, "codex", "browser")} />
+            ) : (
+              <ConnectAgent
+                agent="claude"
+                authUrl={authUrl}
+                waitingSeconds={elapsed}
+                linkOpened={linkOpened}
+                onOpenLink={openedLink}
+                code={authCode}
+                onCode={setAuthCode}
+                onSubmit={(c) => linkOpened && submitCode(c)}
+                submitting={authSubmitting}
+                submitted={codeSent}
+                rejected={codeRejected}
+                onRetryLink={retryLink}
+                sendError={sendError}
+                onRemoteSignin={remoteSigninReady ? () => setRemoteSigninOpen(true) : undefined}
+              />
+            )}
+            </>
           )}
-
-          {phase === "login" && !isCodex && (
-            <Card>
-              <CardHeader>
-                <CardTitle>Sign in to Claude</CardTitle>
-              </CardHeader>
-              <CardContent className="flex flex-col gap-4">
-                <p className="text-sm leading-relaxed text-muted-foreground">
-                  This pod runs Claude on <strong className="text-foreground">your</strong>{" "}
-                  subscription. Sign in once — the login stays with this pod for its whole life.
-                </p>
-                {authUrl ? (
-                  <a
-                    className="flex flex-col gap-0.5 rounded-xl border border-primary bg-primary/10 px-[18px] py-4 transition-shadow hover:shadow-[0_0_0_3px_rgba(47,107,255,0.18)]"
-                    href={authUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    onClick={openedLink}
-                  >
-                    <span className="text-lg font-semibold">Open the Claude sign-in page</span>
-                    <span className="text-sm text-[var(--link-accent)]">then copy the code it gives you ↗</span>
-                  </a>
-                ) : (
-                  <div className="flex items-start gap-3 text-base leading-normal">
-                    <Loader2 className="mt-1 size-4 shrink-0 animate-spin text-muted-foreground" />
-                    <span>
-                      Getting your sign-in link… <span className="text-muted-foreground">{elapsed}s</span>
-                      <br />
-                      <span className="text-[13px] text-muted-foreground">
-                        {elapsed < 6
-                          ? "Starting Claude in the pod…"
-                          : elapsed < 20
-                            ? "Requesting a sign-in link from Claude…"
-                            : "Still working — this can take up to a minute on first boot."}
-                      </span>
-                    </span>
-                  </div>
-                )}
-                <div className="flex flex-col gap-1.5">
-                  {codeRejected && (
-                    <p role="alert" data-reason={codeRejected} className="text-sm text-destructive">
-                      That code didn&rsquo;t work. Open the sign-in link again and copy the full code.
-                    </p>
-                  )}
-                  <p className="text-sm text-muted-foreground">
-                    {linkOpened ? "Paste the code Claude gives you" : "Open the sign-in link first — then paste the code it gives you"}
-                  </p>
-                  <PasteCodeInput
-                    value={authCode}
-                    onChange={setAuthCode}
-                    onSubmit={() => linkOpened && submitCode()}
-                    disabled={!linkOpened}
-                    submitting={authSubmitting}
-                    submitted={codeSent}
-                  />
-                </div>
-              </CardContent>
-            </Card>
+          {remoteSigninFlag && !isCodex && (
+            <RemoteSigninViewer
+              open={remoteSigninOpen}
+              onOpenChange={setRemoteSigninOpen}
+              gatewayUrl={gatewayUrl}
+              podId={slug}
+              connected={phase !== "login"}
+            />
           )}
-
           {phase === "agent" && (
-            <Card>
-              <CardHeader>
-                <CardTitle>Starting your agent</CardTitle>
-              </CardHeader>
-              <CardContent className="flex flex-col gap-3.5">
-                <p className="flex items-start gap-2 text-sm text-muted-foreground">
-                  <Loader2 className="mt-0.5 size-4 shrink-0 animate-spin" />
-                  <span>
-                    {live?.setupProgress ? (
-                      // The env's OWN deploy milestone (add-deploy-progress) — e.g. "Pulling
-                      // n8n…" — replaces the generic copy below so the owner sees real progress
-                      // during a slow first-boot deploy instead of a blank spinner. No app-specific
-                      // parsing here: this is whatever the env chose to say, verbatim + sanitized.
-                      <>{live.setupProgress}</>
-                    ) : isCodex ? (
-                      <>
-                        Signed in ✓ — finishing setup and starting Codex. This happens
-                        automatically; the page updates the moment it&rsquo;s ready.
-                      </>
-                    ) : (
-                      <>
-                        Signed in ✓ — now enabling remote control so you can steer this pod from the
-                        Claude app. This connects automatically; the page updates the moment
-                        it&rsquo;s ready.
-                      </>
-                    )}
-                  </span>
-                </p>
-              </CardContent>
-            </Card>
+            <>
+            {!isCodex && (
+              <p data-testid="claude-connected" className="inline-flex w-fit items-center gap-2 rounded-lg border border-success/40 bg-success/10 px-3 py-2 text-sm font-medium text-success">
+                <Check className="size-4" /> Claude connected
+              </p>
+            )}
+            <p className="flex items-start gap-2 text-[13px] text-muted-foreground">
+              <Loader2 className="mt-0.5 size-3.5 shrink-0 animate-spin" />
+              <span>
+                {live?.setupProgress ? (
+                  // The env's OWN deploy milestone (add-deploy-progress), verbatim + sanitized.
+                  <>{live.setupProgress}</>
+                ) : isCodex ? (
+                  <>Signed in ✓ — starting Codex. The page updates the moment it&rsquo;s ready.</>
+                ) : (
+                  <>
+                    Signed in ✓ — turning on Remote Control so you can use this pod from the Claude app. The
+                    page updates the moment it&rsquo;s ready.
+                  </>
+                )}
+              </span>
+            </p>
+            {orgPlan && (
+              <p role="note" className="text-sm text-warning">
+                You signed in with a Claude {orgPlan} account. Remote Control stays off until an Owner of your
+                Claude organization turns it on in{" "}
+                <a href={ORG_RC_ADMIN_URL} target="_blank" rel="noopener noreferrer" className="underline">
+                  Claude Code admin settings
+                </a>
+                .
+              </p>
+            )}
+            </>
           )}
         </div>
       )}
@@ -1698,8 +1669,31 @@ export default function PodCockpit(props: PodCockpitProps) {
         <div className="flex flex-col gap-2.5">
           {/* Above everything in the ready state: if the pod itself is unwell, that
               outranks its preview and its agents. Renders nothing when healthy. */}
-          <HealthStrip slug={slug} running={status === "running"} />
-          {previewUrl && (
+          <HealthStrip slug={slug} running={status === "running"} sessionUrl={sessionUrl} onResize={() => selectTab("settings")} onUpdate={() => selectTab("settings")} />
+          {claudeOffer && previewUrl && status === "running" && (
+            <AppFirstLanding
+              deploying={live?.setupProgress ?? null}
+              slug={slug}
+              appTitle={envTitle ?? environmentName}
+              env={environmentName}
+              url={customDomainUrl ?? previewUrl}
+              signIn={appSignIn}
+              firstStart={appFirstStart}
+              onConnect={() => setWiz("signin:claude-code")}
+              guide={props.appGuide ?? null}
+              agentSignedIn={!!live?.agents?.some((a) => a.authed)}
+              watched={appWatch}
+              autoUpdates={appAutoUpdate}
+              onConnectChatGpt={
+                agentsOnPod.includes("codex")
+                  ? () => setWiz("signin:codex")
+                  : addableAgents.includes("codex")
+                    ? () => enableAgent("codex")
+                    : undefined
+              }
+            />
+          )}
+          {previewUrl && !(claudeOffer && status === "running") && (
             <div data-tour="preview">
               <PreviewCard
                 slug={slug}
@@ -1710,6 +1704,8 @@ export default function PodCockpit(props: PodCockpitProps) {
                 frameUrl={customDomainUrl ? null : previewFrameUrl}
                 isPublic={previewPublic}
                 running={status === "running"}
+                app={appPod}
+                firstStart={appFirstStart}
               />
             </div>
           )}
@@ -1724,7 +1720,7 @@ export default function PodCockpit(props: PodCockpitProps) {
           whole story — the tabs would just be noise (and half of them can't act on a
           pod that isn't up yet). */}
       {!onboarding && (
-      <div ref={tabsRef} className="scroll-mt-4">
+      <div ref={tabsRef} className="scroll-mt-[64px] md:scroll-mt-4">
       <div ref={tabsSentinelRef} aria-hidden className="h-px" />
       <Tabs value={activeTab} onValueChange={selectTab}>
         {/* FULL-WIDTH sticky bar. Everything that must span the row — the solid background, the
@@ -1777,11 +1773,11 @@ export default function PodCockpit(props: PodCockpitProps) {
         </TabsList>
         </div>
 
-        {/* Control — the agents (Claude/Codex) + T3 Code control, the primary thing you
+        {/* Control — the agents (Claude/Codex), the primary thing you
             do with a pod, so it's the first tab and the default. */}
         <TabsContent value="control" className="min-h-[20rem]">
           {/* ONE card of rows (like Settings): Claude + Codex always shown (an Enable row when not on
-              the pod), then T3 Code control. Divider rows come from each row's `border-t first:border-t-0`. */}
+              the pod). Divider rows come from each row's `border-t first:border-t-0`. */}
           <Card className="gap-1 border-0 bg-transparent py-0 shadow-none">
             <CardContent className="px-0">
               <AgentCards
@@ -1797,36 +1793,11 @@ export default function PodCockpit(props: PodCockpitProps) {
                 authedAt={props.authedAt}
                 updateAvailable={updateAvailable}
                 onConfirm={setConfirm}
-                externalControl={t3InControl}
                 onPairCodex={openPairing}
                 onSignin={(agentId, mode) => setWiz(`${mode}:${agentId}`)}
-                agentAuth={agentAuth}
-                onRenewToken={() => setWiz("renew-token")}
+                optionalSignin={claudeOffer}
+                backgroundTasks={backgroundTasksLabel(live)}
               />
-              {/* Hidden when the T3 harness is disabled (agent-harness-toggle §2.2) — UNLESS the pod is
-                  already in T3 control, so its Turn-off row stays reachable (the "keep the off-switch"
-                  rule; disableT3Code is not gated). The panel shows Enable only when !inControl, so a
-                  disabled+in-control pod naturally shows just Turn-off. */}
-              {(t3Enabled || t3InControl) && (
-              <T3ConnectPanel
-                slug={slug}
-                podName={name}
-                inControl={t3InControl}
-                connected={t3Connected}
-                onConnect={() => setWiz("t3connect")}
-                onEnable={beginT3Enable}
-                onEnableStarted={() => {
-                  setT3Stage("preparing");
-                  setT3StartedAt(Date.now());
-                  setT3Enabling(true);
-                }}
-                onDisableStarted={() => {
-                  setT3Stage("stopping");
-                  setT3StartedAt(Date.now());
-                  setT3Enabling(true);
-                }}
-              />
-              )}
             </CardContent>
           </Card>
 
@@ -1877,11 +1848,15 @@ export default function PodCockpit(props: PodCockpitProps) {
                       ? `${(podMemoryMb / 1024).toFixed(podMemoryMb % 1024 ? 1 : 0)} GB RAM`
                       : "RAM: no limit"
                   }`
-                : `${POD_TIERS[size].label}: ${POD_TIERS[size].cpus} vCPU · ${POD_TIERS[size].memoryGb} GB RAM · ${Math.max(diskGb, POD_TIERS[size].diskGb)} GB disk`
+                : <>
+                    {`${POD_TIERS[size].label}: ${POD_TIERS[size].cpus} vCPU · ${POD_TIERS[size].memoryGb} GB RAM · ${diskGb} GB disk${diskBelowTier ? ` (resize for ${POD_TIERS[size].diskGb} GB)` : ""}`}
+                    <span className="block">Bigger pods run heavier apps and build faster. Changing the size restarts the pod.</span>
+                  </>
             }
           >
             <div className="flex flex-wrap items-center justify-end gap-x-2 gap-y-1">
               <Button
+                pending={transientKind === "resizing" && updating} pendingLabel="Resizing…"
                 variant="outline"
                 size="sm"
                 disabled={
@@ -1894,7 +1869,7 @@ export default function PodCockpit(props: PodCockpitProps) {
                   setResizeOpen(true);
                 }}
               >
-                {transientKind === "resizing" && updating ? "Resizing…" : "Change"}
+                Change
               </Button>
               {/* Progress belongs HERE, not under Software: a resize showed nothing
                   at all, so the pod read "Running" for the minutes it was down. */}
@@ -1907,11 +1882,23 @@ export default function PodCockpit(props: PodCockpitProps) {
           </SettingRow>
 
           {previewUrl && (
-            <SettingRow label="Preview access" desc={previewPublic ? "Anyone with the URL" : "Only you"}>
+            <SettingRow
+              label="Preview access"
+              desc={
+                <>
+                  {previewPublic
+                    ? "Who can open your app's web address: anyone who has it."
+                    : "Who can open your app's web address: only you. Make it public to share it."}
+                  {attachedDomain && previewPublic && (
+                    <span className="block" data-testid="preview-locked">Locked while {attachedDomain} is attached.</span>
+                  )}
+                </>
+              }
+            >
               <Button
                 variant="outline"
                 size="sm"
-                disabled={pending || updating}
+                disabled={pending || updating || (!!attachedDomain && previewPublic)}
                 onClick={() => {
                   setPreviewPub((v) => !v);
                   act(() => setPodPreviewPublic(slug, !previewPublic), "update preview");
@@ -1933,8 +1920,8 @@ export default function PodCockpit(props: PodCockpitProps) {
               label="Watch app"
               desc={
                 appWatch
-                  ? "On — Podway checks the app every 5 minutes; if it is down, Podway restarts it, emails you and wakes your AI admin"
-                  : "Off — nobody checks the app; you find out when you open it"
+                  ? "Podway checks your app every 5 minutes. If it is down, Podway restarts it, emails you and wakes your AI admin."
+                  : "Off. Nobody checks your app. You find out it is down when you open it."
               }
             >
               <Switch
@@ -1949,27 +1936,39 @@ export default function PodCockpit(props: PodCockpitProps) {
             </SettingRow>
           )}
 
-          {/* Fleet-updates (C): exclude a pod from the bulk "update idle pods" button. Cloud-only —
-              self-host updates are a host-level compose pull, not a per-pod action. A pod running a
-              service (always-on) is the shape you'd exclude, so it restarts only when YOU choose. */}
-          {!oss && (
-
+          {/* Automatic app updates (app pods only): once a week at night Podway applies a SAFE app
+              version with snapshot + auto-rollback (control-plane/src/app-auto-update.ts). */}
+          {props.appAutoUpdate !== undefined && (
             <SettingRow
-              label="Auto-update"
-              desc={
-                autoUpdate === "off"
-                  ? "Off — skipped by “Update idle pods”; update it here when you choose"
-                  : "On — included in the “Update idle pods” bulk action when idle"
-              }
+              label="Automatic app updates"
+              desc="Once a week, at night, Podway installs a new version of your app if it is marked safe. It takes a snapshot first and goes back if the app does not start."
             >
               <Switch
-                checked={autoUpdate !== "off"}
-                disabled={pending || updating}
-                aria-label="Auto-update"
+                checked={appAutoUpdate}
+                disabled={pending}
+                aria-label="Automatic app updates"
                 onCheckedChange={(on) => {
-                  const next = on ? "inherit" : "off";
-                  setAutoUpdateState(next);
-                  act(() => setPodAutoUpdate(slug, on), "update auto-update");
+                  setAppAutoUpdateState(on);
+                  act(() => setPodAppAutoUpdate(slug, on), "update automatic app updates");
+                }}
+              />
+            </SettingRow>
+          )}
+
+          {/* "Made with Podway" badge on the public site (gateway injection). Default by plan — on for a
+              free pod, off for a paid one; the gateway caches it a minute. Cloud only. */}
+          {props.badge !== undefined && (
+            <SettingRow
+              label="Made with Podway badge"
+              desc="Shows a small badge on your public site. Visitors can hide it. Changes apply within a minute."
+            >
+              <Switch
+                checked={badge}
+                disabled={pending}
+                aria-label="Made with Podway badge"
+                onCheckedChange={(on) => {
+                  setBadgeState(on);
+                  act(() => setPodBadge(slug, on), "update the badge");
                 }}
               />
             </SettingRow>
@@ -1980,17 +1979,6 @@ export default function PodCockpit(props: PodCockpitProps) {
               no button and no restart (control-plane reconcileConfigDrift). So there is no manual
               "Sync config" control here anymore. */}
 
-          {/* Claude Code's own settings (attribution, unattended timeouts, auto-compact) — only
-              when Claude runs here and the pod is up (the editor reads/writes ~/.claude in the pod). */}
-          {hasClaudeAgent && status === "running" && (
-            <SettingRow
-              label="Claude settings"
-              desc="Attribution, unattended timeouts, auto-compact"
-            >
-              <ClaudeSettingsDialog slug={slug} />
-            </SettingRow>
-          )}
-
           {/* The relay row lived here and has been REMOVED (owner call, 2026-09-07). The relay is
               ONE account-level capability shared by every pod — the settings page says so in its own
               comment — so a per-pod row implied per-pod relays, and the usage figures it showed were
@@ -1998,6 +1986,51 @@ export default function PodCockpit(props: PodCockpitProps) {
               components/relay-status.tsx is still used there. */}
 
           <GithubConnect slug={slug} />
+
+          {/* Rarely needed (pod Settings copy pass, 2026-11-26): the same "Advanced · rarely needed"
+              heading the account Settings uses, so an owner can skip these. Own wrapper so the first
+              row's first:border-t-0 still applies. Renders only when one of its rows does (OSS without
+              Claude has none). */}
+          {(!oss || (hasClaudeAgent && status === "running")) && (
+            <div className="pt-4">
+              <div className="mb-1 text-[11px] font-medium uppercase tracking-[0.05em] text-muted-foreground">
+                Advanced · rarely needed
+              </div>
+              <div>
+          {/* Fleet-updates (C): exclude a pod from the bulk "update idle pods" button. Cloud-only —
+              self-host updates are a host-level compose pull, not a per-pod action. A pod running a
+              service (always-on) is the shape you'd exclude, so it restarts only when YOU choose. */}
+          {!oss && (
+            <SettingRow
+              label="Include in pod updates"
+              desc="When on, this pod gets Podway updates with your other pods, only while it is idle. Turn it off for a pod that must never restart unless you say so."
+            >
+              <Switch
+                checked={autoUpdate !== "off"}
+                disabled={pending || updating}
+                aria-label="Include in pod updates"
+                onCheckedChange={(on) => {
+                  const next = on ? "inherit" : "off";
+                  setAutoUpdateState(next);
+                  act(() => setPodAutoUpdate(slug, on), "update auto-update");
+                }}
+              />
+            </SettingRow>
+          )}
+
+          {/* Claude Code's own settings (attribution, question/permission timeouts, notifications) — only
+              when Claude runs here and the pod is up (the editor reads/writes ~/.claude in the pod). */}
+          {hasClaudeAgent && status === "running" && (
+            <SettingRow
+              label="Claude settings"
+              desc="How Claude signs its work and what it does while you are away."
+            >
+              <ClaudeSettingsDialog slug={slug} />
+            </SettingRow>
+          )}
+              </div>
+            </div>
+          )}
             </CardContent>
           </Card>
         </TabsContent>
@@ -2151,24 +2184,16 @@ export default function PodCockpit(props: PodCockpitProps) {
                     one line, and the Update modal carries the changelog + the session-interrupt
                     warning + confirm. */}
                 {updateInfo ? (
-                  <UpdateInfoDialog
+                  <UpdateAction
                     info={updateInfo}
                     busy={pending || updating}
+                    updating={updating}
                     onConfirm={runUpdate}
-                    warning={SESSION_INTERRUPT_WARNING}
-                    trigger={
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        className="border-warning/40 text-warning hover:bg-warning/10 hover:text-warning"
-                        disabled={pending || updating}
-                      >
-                        {updating ? "Updating…" : "Update"}
-                      </Button>
-                    }
+                    holdWarning={updateHold ? updateHoldWarning(updateHold) : null}
                   />
                 ) : (
                   <Button
+                    pending={updating} pendingLabel="Updating…"
                     variant="outline"
                     size="sm"
                     className="border-warning/40 text-warning hover:bg-warning/10 hover:text-warning"
@@ -2192,13 +2217,13 @@ export default function PodCockpit(props: PodCockpitProps) {
                             current chat ends and your agent resumes. Usually 2–3 minutes.
                           </>
                         ),
-                        warning: SESSION_INTERRUPT_WARNING,
+                        warning: updateWarning,
                         confirmLabel: "Update and restart",
                         run: runUpdate,
                       })
                     }
                   >
-                    {updating ? "Updating…" : "Update"}
+                    Update
                   </Button>
                 )}
                 {updating && (
@@ -2220,8 +2245,52 @@ export default function PodCockpit(props: PodCockpitProps) {
                   (owner, 2026-09-06). */}
               <div className="border-t border-border/60 py-3.5">
                 <div className="mb-2 text-sm font-medium">Pod health</div>
-                <HealthPanel slug={slug} running={status === "running"} onConfirm={setConfirm} />
+                <HealthPanel
+                  slug={slug}
+                  running={status === "running"}
+                  onConfirm={setConfirm}
+                  agentLabel={isCodex ? "Codex" : "Claude"}
+                  agentConnected={!!sessionUrl || !!live?.agents?.some((a) => a.authed)}
+                />
               </div>
+              {appPod && (
+                <SettingRow
+                  label="Restart app"
+                  desc={
+                    appRestarted
+                      ? "App restarted. Give it a minute to come back."
+                      : "For a hung app: restarts it inside the pod. The pod keeps running and your data is kept."
+                  }
+                >
+                  <Button
+                    pending={restartingApp}
+                    pendingLabel="Restarting…"
+                    variant="outline"
+                    size="sm"
+                    disabled={pending || updating || restartingApp || status !== "running"}
+                    onClick={async () => {
+                      const ok = await confirmRestart({
+                        title: "Restart the app?",
+                        message: "The app stops and starts again. Your data is kept.",
+                        warning: "Anyone using the app right now is cut off until it is back.",
+                        confirmLabel: "Restart app",
+                      });
+                      if (!ok) return;
+                      setRestartingApp(true);
+                      setAppRestarted(false);
+                      setActionError(null);
+                      track("app_restarted", { pod_id: slug, environment: environmentName });
+                      const r = await restartPodApp(slug);
+                      setRestartingApp(false);
+                      if (r?.error) setActionError(`Couldn't restart the app: ${r.error}`);
+                      else setAppRestarted(true);
+                    }}
+                  >
+                    Restart app
+                  </Button>
+                  {restartDialog}
+                </SettingRow>
+              )}
               <SettingRow label="Terminal" desc="Raw web terminal — the backup / power surface">
                 <Button asChild variant="outline" size="sm">
                   <a href={`/pods/${slug}`} target="_blank" rel="noopener">
@@ -2239,6 +2308,7 @@ export default function PodCockpit(props: PodCockpitProps) {
               >
                 {status === "suspended" ? (
                   <Button
+                    pending={lifecycleBusy === "resume"} pendingLabel="Resuming…"
                     variant="outline"
                     size="sm"
                     className="border-success/40 text-success hover:bg-success/10 hover:text-success"
@@ -2257,10 +2327,11 @@ export default function PodCockpit(props: PodCockpitProps) {
                       });
                     }}
                   >
-                    {lifecycleBusy === "resume" ? "Resuming…" : "Resume"}
+                    Resume
                   </Button>
                 ) : (
                   <Button
+                    pending={lifecycleBusy === "suspend"} pendingLabel="Suspending…"
                     variant="outline"
                     size="sm"
                     /* Plain outline, no warning tint (owner, 2026-09-06). Suspending is routine and
@@ -2291,45 +2362,20 @@ export default function PodCockpit(props: PodCockpitProps) {
                       })
                     }
                   >
-                    {lifecycleBusy === "suspend" ? "Suspending…" : "Suspend"}
+                    Suspend
                   </Button>
                 )}
               </SettingRow>
               <SettingRow label="Delete this pod" desc="Machine, volume, and login — gone for good">
             <Button
+              pending={removing} pendingLabel="Deleting…"
               variant="outline"
               size="sm"
               className="border-destructive/40 text-destructive hover:bg-destructive/10 hover:text-destructive"
               disabled={pending || removing || updating}
-              onClick={() =>
-                setConfirm({
-                  title: "Delete this pod?",
-                  message: (
-                    <>
-                      The machine, its volume, and its Claude login are removed{" "}
-                      <strong>for good</strong>. This can’t be undone.
-                    </>
-                  ),
-                  confirmLabel: "Delete pod",
-                  danger: true,
-                  run: () => {
-                    setRemoving(true);
-                    setActionError(null);
-                    track("pod_deleted", { pod_id: slug, environment: environmentName });
-                    start(async () => {
-                      const r = await destroyPod(slug);
-                      if (r?.error) {
-                        setRemoving(false);
-                        setActionError(`Couldn't delete pod: ${r.error}`);
-                      } else {
-                        router.push("/dashboard");
-                      }
-                    });
-                  },
-                })
-              }
+              onClick={askDelete}
             >
-              {removing ? "Deleting…" : "Delete"}
+              Delete
             </Button>
           </SettingRow>
             </CardContent>
@@ -2339,14 +2385,10 @@ export default function PodCockpit(props: PodCockpitProps) {
       </div>
       )}
 
-      {actionError && (
-        <p className="rounded-xl border border-destructive/30 bg-destructive/10 px-3.5 py-2.5 text-sm text-destructive">
-          {actionError}
-        </p>
-      )}
 
 
       {confirmDialog}
+      {deleteDialog}
 
       <AlertDialog open={resizeOpen} onOpenChange={setResizeOpen}>
         <AlertDialogContent>
@@ -2370,7 +2412,18 @@ export default function PodCockpit(props: PodCockpitProps) {
             <SizePicker
               value={resizeTo}
               onChange={setResizeTo}
-              note={(s) => (POD_TIERS[s].diskGb < diskGb ? `keeps ${diskGb} GB disk` : null)}
+              note={(s) =>
+                [
+                  s === size ? (freePod ? "Current · free" : "Current") : null,
+                  POD_TIERS[s].diskGb < diskGb
+                    ? `keeps ${diskGb} GB disk`
+                    : s === size && diskGb < POD_TIERS[s].diskGb
+                      ? `disk ${diskGb} → ${POD_TIERS[s].diskGb} GB`
+                      : null,
+                ]
+                  .filter(Boolean)
+                  .join(" · ") || null
+              }
             />
           )}
           <AlertDialogFooter>
@@ -2394,10 +2447,10 @@ export default function PodCockpit(props: PodCockpitProps) {
               </AlertDialogAction>
             ) : (
               <AlertDialogAction
-                disabled={resizeTo === size}
+                disabled={resizeTo === size && !diskBelowTier}
                 onClick={() => {
                   setResizeOpen(false);
-                  if (resizeTo === size) return;
+                  if (resizeTo === size && !diskBelowTier) return;
                   // Same shape as runUpdate: mark it in-flight locally so the state and
                   // progress render immediately, and do NOT wrap it in a transition —
                   // the action returns as soon as the pod is marked, and progress
@@ -2416,7 +2469,11 @@ export default function PodCockpit(props: PodCockpitProps) {
                   });
                 }}
               >
-                {resizeTo === size ? "No change" : `Resize to ${POD_TIERS[resizeTo].label}`}
+                {resizeTo !== size
+                  ? `Resize to ${POD_TIERS[resizeTo].label}`
+                  : diskBelowTier
+                    ? `Grow disk to ${POD_TIERS[size].diskGb} GB`
+                    : "No change"}
               </AlertDialogAction>
             )}
           </AlertDialogFooter>
@@ -2440,9 +2497,11 @@ export default function PodCockpit(props: PodCockpitProps) {
       {showDeeplinkWalkthrough && previewUrl && (
         <DeeplinkWalkthrough
           appTitle={envTitle ?? environmentName}
+          claudeOptional={claudeOffer}
           onDone={dismissDeeplinkWalkthrough}
         />
       )}
     </div>
   );
 }
+

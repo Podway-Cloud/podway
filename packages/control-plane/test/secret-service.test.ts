@@ -95,6 +95,18 @@ describe("PodService app secrets", () => {
     expect(marker).not.toContain("123:ABC");
   });
 
+  it("saving a requested key fulfils (removes) that request on the pod, and only that one", async () => {
+    const s = svc();
+    const rec = await s.launchPod("u1", "bot-env");
+    await s.provisionPending();
+    provider.secretReqs.set(rec.id, [
+      { key: "TELEGRAM_BOT_TOKEN", description: "bot", at: "2026-11-23T00:00:00Z" },
+      { key: "OTHER_KEY", description: "x", at: "2026-11-23T00:00:00Z" },
+    ]);
+    await s.setSecret("u1", rec.id, "TELEGRAM_BOT_TOKEN", "123:ABC");
+    expect((await s.secretRequests("u1", rec.id)).map((r) => r.key)).toEqual(["OTHER_KEY"]);
+  });
+
   it("setting a secret encrypts it and (running pod) pushes it live", async () => {
     const s = svc();
     const rec = await s.launchPod("u1", "bot-env");

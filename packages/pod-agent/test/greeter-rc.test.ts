@@ -17,12 +17,15 @@ import path from "node:path";
  * declines RC and sets remoteDialogSeen so the modal never returns.
  */
 
-let diskState: { url?: string; status?: string; waitingFor?: string } = {};
+// `url` = any live Claude's link (session files); `paneUrl` = the link of the Claude in the greeted pane.
+let diskState: { url?: string; status?: string; waitingFor?: string; paneUrl?: string } = {};
 vi.mock("../src/signals.js", () => ({
   sessionStateFromDisk: () => ({ ...diskState }),
+  bridgeUrlForPane: (ref: string) => (ref === "main:@0.%0" ? diskState.paneUrl : undefined),
 }));
 
 const { runGreeter } = await import("../src/greeter.js");
+const { writeRcSessionHash, hashRcSessionId } = await import("../src/rc-session-identity.js");
 
 const fast = { pollMs: 1, readyTimeoutMs: 300, submitConfirmMs: 250, rcConfirmMs: 80 };
 const noSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, Math.min(ms, 1)));
@@ -33,7 +36,7 @@ const noSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, Math.min(
  * how RC_ACTIVE_RE used to report success over an open modal).
  */
 function fakeTmux(
-  opts: { rcActivates?: boolean; sessionUrl?: string; activateViaTextOnly?: boolean } = {},
+  opts: { rcActivates?: boolean; sessionUrl?: string; activateViaTextOnly?: boolean; diskLags?: boolean; menuLagPolls?: number } = {},
 ) {
   const calls: string[][] = [];
   const activatedUrl = opts.sessionUrl ?? "https://claude.ai/code/session_x";
@@ -41,15 +44,17 @@ function fakeTmux(
   let modalOpen = false;
   let rcUrl: string | null = null;
   let textOnlyActive = false; // RC confirmed via pane text, but no bridge id ever hit disk
+  let menuIn = 0; // capture-panes that still miss a just-opened modal (menuLagPolls: the CLI draws it late)
 
   const screen = () =>
-    modalOpen
+    modalOpen && menuIn-- <= 0
       ? `Remote Control\n This session is available at https://claude.ai/code/session_x\n  Disconnect this session\n  Show QR code\n❯ Continue\n Enter to select · Esc to continue`
       : `${rcUrl ? `/remote-control is active · ${rcUrl}\n` : textOnlyActive ? "remote control enabled\n" : ""}❯ ${draft}\n  ⏵⏵ bypass permissions on`;
 
   const tmux = async (args: string[]): Promise<string> => {
     calls.push(args);
     if (args[0] === "capture-pane") return screen();
+    if (args[0] === "display-message") return "main:@0.%0\n";
     if (args[0] === "send-keys") {
       const last = args[args.length - 1];
       if (args.includes("-l")) {
@@ -69,8 +74,12 @@ function fakeTmux(
         } else if (draft.startsWith("/remote-control")) {
           draft = "";
           modalOpen = true;
-          diskState.waitingFor = "dialog open";
-          diskState.status = "waiting";
+          menuIn = opts.menuLagPolls ?? 0;
+          // diskLags: the session file has not caught up with the screen yet (the real CLI writes it later).
+          if (!opts.diskLags) {
+            diskState.waitingFor = "dialog open";
+            diskState.status = "waiting";
+          }
         } else {
           draft = "";
         }
@@ -137,18 +146,42 @@ describe("greeter remote control", () => {
     expect(diskState.waitingFor).toBeUndefined();
   });
 
-  it("still re-sends /remote-control when a bridge id is already on disk", async () => {
-    // The id survives a suspend whether or not the connection did, so it must not
-    // be treated as proof RC is healthy — re-sending is what rebuilds the bridge.
-    diskState.url = "https://claude.ai/code/session_old";
+  it("closes the menu it opened even when the session file still shows the old link and no dialog (The Observatory, 2026-11-25)", async () => {
+    diskState = { status: "idle", url: "https://claude.ai/code/session_old" };
+    const hashPath = tmpHashPath();
+    writeRcSessionHash(hashRcSessionId("https://claude.ai/code/session_old"), hashPath); // same session → no /rename
+    const t = fakeTmux({ diskLags: true });
+
+    await runGreeter(opts(t.tmux, { rcSessionHashPath: hashPath }));
+
+    expect(await t.tmux(["capture-pane"])).not.toContain("Disconnect this session");
+  });
+
+  it("never types /remote-control into a Claude whose link is already up (emailprices.com, 2026-12-01)", async () => {
+    // The resume watch re-ran the greeter on a linked Claude. claude 2.1.332 drew the menu just after the
+    // greeter's last look, the bridge id already on disk counted as success, and the greeter walked away
+    // from an open "Disconnect this session / ❯ Continue" menu for 6 minutes.
+    diskState = { status: "idle", url: "https://claude.ai/code/session_live", paneUrl: "https://claude.ai/code/session_live" };
+    const hashPath = tmpHashPath();
+    writeRcSessionHash(hashRcSessionId("https://claude.ai/code/session_live"), hashPath);
+    const t = fakeTmux({ diskLags: true, menuLagPolls: 2 });
+
+    const result = await runGreeter(opts(t.tmux, { rcSessionHashPath: hashPath }));
+
+    expect(await t.tmux(["capture-pane"])).not.toContain("Disconnect this session");
+    const typed = t.calls.filter((c) => c[0] === "send-keys" && c.includes("-l")).map((c) => c[c.length - 1]);
+    expect(typed.some((s) => s.startsWith("/remote-control"))).toBe(false);
+    expect(result.rcActive).toBe(true);
+  });
+
+  it("another Claude's link (an added agent) does not stop this pane from linking", async () => {
+    diskState = { status: "idle", url: "https://claude.ai/code/session_other" }; // no paneUrl
     const t = fakeTmux();
 
     await runGreeter(opts(t.tmux, { rcSessionHashPath: tmpHashPath() }));
 
-    const typed = t.calls
-      .filter((c) => c[0] === "send-keys" && c.includes("-l"))
-      .map((c) => c[c.length - 1]);
-    expect(typed.some((s) => s.includes("/remote-control"))).toBe(true);
+    const typed = t.calls.filter((c) => c[0] === "send-keys" && c.includes("-l")).map((c) => c[c.length - 1]);
+    expect(typed.some((s) => s.startsWith("/remote-control"))).toBe(true);
   });
 });
 

@@ -58,7 +58,22 @@ that was never made SHALL be discarded.
 Because the single-use code cannot authenticate a RECONNECT, pairing SHALL also issue a durable,
 reusable reconnect token bound to the owner; the relay SHALL store it and reconnect with it, and the
 platform SHALL validate it without consuming it. So a gateway restart or a network blip SHALL NOT force
-re-pairing. The token SHALL expire on its own and SHALL be revocable (a relay reset forgets it).
+re-pairing. The token SHALL expire on its own and SHALL be revocable (a relay reset forgets it). Its expiry SHALL slide forward on each successful use: the TTL bounds how long an UNUSED token stays valid, so an always-on relay (one started at boot with no pairing code) SHALL NOT be un-paired merely by the age of its pairing.
+
+Trade-off, accepted: because the expiry slides, a token that leaks and keeps being used never expires on
+its own. The owner's revocation path is therefore required, not optional: the owner's relay card SHALL
+offer **Disconnect**, which SHALL delete every reconnect token the owner holds, mark the relay
+disconnected, and ask the gateway to close the live link with close code 4401. A relay whose credential
+is rejected with 4401 and that holds no pairing code SHALL forget its stored token and stop (it SHALL NOT
+reconnect in a loop, and its supervisor SHALL NOT restart it); `relay status` SHALL say re-pairing is
+needed.
+
+#### Scenario: The owner disconnects their relay
+
+- **GIVEN** the owner's relay is connected with a reconnect token
+- **WHEN** the owner confirms Disconnect on their relay card
+- **THEN** none of their reconnect tokens SHALL validate any more, the live link SHALL be closed with 4401,
+  and the relay SHALL stop and report that it needs a new pairing code
 
 #### Scenario: The relay survives a gateway restart without re-pairing
 
@@ -131,6 +146,51 @@ Two protections remain, and both protect the OWNER:
 The relay SHALL return page content only, never a cookie or stored session. It SHALL bound how many
 pages it opens at once, and a fetch over that bound SHALL wait rather than be refused. It SHALL survive
 a transient disconnect by reconnecting, so a network blip does not require the owner to restart it.
+
+`relay start` SHALL run a small supervisor process (plain Node, no service manager, the same on macOS,
+Linux and a NAS) that runs the relay daemon and restarts it whenever it exits, with a backoff from 1 s
+doubling to 60 s that resets once a daemon has run 10 minutes. Only one supervisor SHALL run per relay
+data directory (an exclusive pidfile). `relay stop` and SIGTERM SHALL stop the daemon and then the
+supervisor; a daemon that exits on purpose (stop, the dashboard's Stop) or because its pairing was
+rejected SHALL NOT be restarted. The daemon SHALL exit itself when unhealthy so the supervisor restarts
+it: no gateway link for 5 minutes (time the process was frozen by host sleep does not count), or
+resident memory above 300 MB (`--link-timeout-min` / `--max-rss-mb`, or `RELAY_LINK_TIMEOUT_MIN` /
+`RELAY_MAX_RSS_MB`). `relay status` SHALL show the supervisor and daemon pids, the restart count and the
+last exit reason.
+
+`relay start` SHALL be idempotent: when a relay already runs it SHALL say so and exit 0. `relay
+install-service` SHALL start the relay at boot with the host's own mechanism and no sudo: a systemd USER
+unit running `relay start --foreground` (the supervisor in the foreground) with `Restart=always` except
+exit 78 (`RestartPreventExitStatus=78`: an unpaired or rejected relay exits 78 and stays down, so it does
+not restart every 10 s; `relay status` says re-pair), plus
+`loginctl enable-linger` (or the printed `sudo` line when that is refused) — a system unit when run as
+root; a macOS LaunchAgent (`RunAtLoad`, `KeepAlive`, logs in the relay directory); and on Synology DSM or
+a host without a systemd user session, the user's crontab (`@reboot` and every 5 minutes, a plain `relay
+start`), printing the DSM Task Scheduler command when there is no crontab. It SHALL refuse to run from
+the npx cache and SHALL require a paired relay. What it installed SHALL be recorded so `relay
+uninstall-service` removes exactly that (linger only if install turned it on), and `relay status` SHALL
+show the service kind and whether it is running, or that none is installed.
+
+The relay SHALL send a health report on connect and once a minute — version, resident memory (MB),
+uptime, restart count and last exit reason (a coarse reason, never an error message or URL). The platform
+SHALL store only the latest report per owner (sanitized and bounded), SHALL treat a report older than
+3 minutes as absent, and SHALL show it on the owner's relay card and the admin relay view, flagging
+**memory high** above 250 MB and **outdated** when the version is older than the newest published relay
+or no report arrives (a relay older than 0.2.8).
+
+#### Scenario: A hung or leaking relay recovers on its own
+
+- **GIVEN** a relay daemon whose memory rises above its cap, or that has had no gateway link for 5 minutes
+- **WHEN** its self-check runs
+- **THEN** it SHALL exit with that reason, its supervisor SHALL start a new daemon after the backoff, and
+  `relay status` and the owner's relay card SHALL show the restart and the reason
+
+#### Scenario: The owner makes the relay survive a reboot
+
+- **GIVEN** a paired relay installed with `npm i -g`
+- **WHEN** the owner runs `relay install-service` on a Linux host with a systemd user session
+- **THEN** a user unit SHALL be written and enabled, linger turned on (or the `sudo` line printed), and
+  `relay status` SHALL show `service: installed (systemd user) · running`
 
 #### Scenario: A pod fetches a public page
 
@@ -296,6 +356,36 @@ A rung that does not answer in time SHALL be recorded as a `timeout`, distinct f
 is TRANSIENT — a slow or hung transport, not the source saying no — so it SHALL be presented as such
 (worth retrying) rather than collapsed into `blocked`, and it SHALL NOT be the basis for skipping a rung
 whose availability is live (the relay above).
+
+A relay that reached the site SHALL report the site's own answer (a 403 is `blocked` by the verifier,
+like any rung). A relay rung that FAILS on its own side — the platform refused it, the owner blocked the
+site or paused the pod, or the owner's machine has no browser — SHALL be recorded as `error`, with the
+relay's own reason in the attempt, and SHALL NOT be written to the shared record: it is not the site's
+verdict. When a relay `error` is among the outcomes, the advice SHALL say the relay itself failed rather
+than recommend the relay.
+
+#### Scenario: The relay is up but cannot fetch
+
+- **WHEN** the relay is connected (its egress tunnel works) but its fetch fails, e.g. no browser is
+  installed on the owner's machine
+- **THEN** the relay attempt SHALL read `error` with the relay's reason (e.g. "no browser found"), not
+  "could not be reached", and no `relay` outcome SHALL be stored for the domain
+
+When no browser can START on the owner's machine (none installed, or Chromium crashes on launch — a
+NAS), the relay SHALL fall back to a plain HTTP GET rather than fail every fetch: honest User-Agent
+`podway-relay/<version>`, no cookies (never the owner's session, even for a signed-in site), a 20 s
+timeout, a 10 MB body cap, and redirects followed by the relay itself so that EVERY hop — and the
+addresses each hop's name resolves to — passes the same private-address guard before it is requested.
+Its reply SHALL keep the `{status, body, finalUrl}` shape and add `via: "plain"`. The relay SHALL
+remember the launch failure for 10 minutes and use the plain path directly meanwhile, and SHALL report
+the launch error up to ~400 characters. A JS-rendered page fetched this way is judged by the pod's
+verifier like any other rung.
+
+#### Scenario: The relay's browser cannot start
+
+- **WHEN** a relay fetch runs on a machine where the browser launch throws
+- **THEN** the relay SHALL answer with a plain HTTP fetch marked `via: "plain"`, SHALL refuse any hop to
+  a private address without requesting it, and SHALL NOT relaunch the browser for 10 minutes
 
 A refusal signature SHALL be treated as a refusal only when the response is NOT also carrying
 substantial content. Sites serve real pages that contain a bot-management vendor's script, or a "log in

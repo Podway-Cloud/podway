@@ -150,15 +150,16 @@ Non-essential (analytics) cookies SHALL NOT be set, and analytics SHALL NOT capt
 visitor has consented. Until then analytics run in a cookieless, opted-out mode; a consent banner
 records the choice in a strictly-necessary first-party cookie, and only an explicit accept switches
 analytics to persistent storage and opts capturing in. Strictly-necessary cookies (session, the
-consent choice itself) are exempt. Exception (owner decision, 2026-10-14): Google Ads advertising
-cookies are set on every cloud visit, without consent — see "Google Ads measures sign-ups on cloud"; the
-cookie policy states it. The consent surface SHALL be a non-blocking banner, not a full-screen wall.
+consent choice itself) are exempt. Google Ads advertising storage is behind the same Accept (owner,
+2026-11-23, reversing the 2026-10-14 exception that set `_gcl_au` and doubleclick's `test_cookie` before any
+choice): Google Consent Mode defaults `ad_storage`, `ad_user_data`, `ad_personalization` and
+`analytics_storage` to `denied` before the Google tag loads, and only Accept grants all four. The consent surface SHALL be a non-blocking banner, not a full-screen wall.
 
 #### Scenario: A visitor has not chosen yet
 
 - **WHEN** a first-time visitor loads the site
-- **THEN** no analytics cookies SHALL be set and no analytics SHALL be captured until they accept (Google Ads
-  advertising cookies excepted, see above),
+- **THEN** no analytics or advertising cookies SHALL be set (no `_ga*`, `_gcl_au`, `IDE` or `test_cookie`; proven
+  against the real Google tag by `e2e/consent.spec.ts`) and no analytics SHALL be captured until they accept,
   and a non-blocking consent banner SHALL offer accept/decline
 
 #### Scenario: A visitor accepts, then returns
@@ -217,6 +218,18 @@ as a broken page; a dedicated progress view reads as a busy pod that is working 
 - **THEN** the page SHALL show a dedicated view — the suspended state, when it was suspended and for how
   long, a few at-a-glance facts, and Resume as the single primary action — and SHALL NOT show the
   terminal, stats, secrets or preview, since a suspended pod runs nothing to operate
+- **AND** the view SHALL also offer Delete (confirmed, outline destructive): a suspended pod still holds
+  its slot, so it must be deletable without resuming it first (QA 2026-11-23: the view offered only
+  Resume, so a pod whose Delete had failed could not be deleted at all)
+
+#### Scenario: Delete shows progress and its errors
+
+- **WHEN** the owner confirms Delete on a pod in any state the cockpit shows (running, waking,
+  suspended, or stuck removing)
+- **THEN** the button SHALL read "Deleting…" until the server answers (the action waits up to 10 s for
+  the teardown, one retry included); on success the page SHALL go to the dashboard, and on failure the
+  error SHALL show in a banner under the page header (or in the suspended view), never only at the
+  bottom of a long tab, and Delete SHALL stay available to try again
 
 ### Requirement: The running history is running-vs-suspended, with crashes marked
 
@@ -267,12 +280,15 @@ definition and surfacing its display metadata. Each entry SHALL show a human **t
 
 The catalog SHALL group environments by `kind`: **Workspaces** (`kind: workspace` — open-ended coding
 environments, e.g. bring-your-own-repo) and **Apps** (`kind: app` — a self-hosted OSS app Podway
-deploys and keeps updated for the user, e.g. n8n) SHALL each be their own tab; **Playbooks**
+deploys and keeps updated for the user, e.g. Baserow) SHALL each be their own tab; **Playbooks**
 (`kind: playbook` — guided, outcome-driven) are hidden from the catalog for now (owner call).
 **Workspaces is the default (active) tab.** Workspace and app cards are rendered with a visually
 distinct treatment so they don't read as consumer playbooks. The former `kind: engine` is the
 deprecated name for `workspace` and SHALL be accepted and normalized to `workspace` on read, so
 existing env definitions keep working.
+The logged-out catalog (`/start`) SHALL paint the active theme's ground (`bg-background`), like the dashboard
+shell: under the light theme its cards once sat on the body's legacy navy, grey and with a near-invisible "Apps"
+tab (2026-11-15).
 
 The page SHALL frame both options as ways to create a pod without promising that the agent is
 already authenticated or that an app preview is already running. Catalog cards SHALL use concise
@@ -288,7 +304,12 @@ taxonomy tags do not help the owner choose and SHALL NOT dominate the card.
 
 - **WHEN** the owner opens the environments catalog
 - **THEN** the catalog SHALL present three tabs, "Workspaces", "Playbooks", and "Apps", with **Workspaces active by default**
-- **AND** an engine environment (e.g. `byo-project`) SHALL be launchable from the Workspaces tab, a playbook environment from the Playbooks tab, and an app environment (e.g. n8n) from the Apps tab
+- **AND** an engine environment (e.g. `byo-project`) SHALL be launchable from the Workspaces tab, a playbook environment from the Playbooks tab, and an app environment (e.g. Baserow) from the Apps tab
+
+#### Scenario: Searching the Apps tab
+- **WHEN** the owner types in the Apps tab's search box (signed in or on the public `/start?tab=apps`)
+- **THEN** the grid SHALL show only the apps whose name or description contains the text, and say so when none
+  matches (QA F21)
 
 #### Scenario: Catalog copy sets truthful expectations
 
@@ -300,6 +321,22 @@ taxonomy tags do not help the owner choose and SHALL NOT dominate the card.
 
 - **WHEN** a directory has no valid `podway.yaml`
 - **THEN** it SHALL be omitted from the catalog without failing the others
+
+
+### Requirement: A new user's first pod starts from one short choice
+
+On cloud, a signed-in user with no pods (gone pods do not count) who opens Create a pod without an app
+in the link (`/dashboard/create`, or `/start` with no app) SHALL see "Start your first pod" instead of the
+full catalog: one recommended "Start my workspace" (the empty `byo-project` workspace), the 4 most-starred
+catalog apps, and "See all apps" (`/dashboard/create?all=1`), which opens the full catalog. A link that
+asks for every app (`/start?all=1`, the landing's "Explore all N apps") skips this screen. A user with a
+pod SHALL see the full catalog as before. Self-host SHALL keep its catalog. The choice is recorded as
+`first_pod_choice` (owner, 2026-11-12: the 5 sign-ups who never made a pod all landed on the full catalog).
+
+#### Scenario: A new user without an app in mind
+- **WHEN** a signed-in cloud user with no pods opens `/start?tab=apps`
+- **THEN** they SHALL see "Start your first pod" with "Start my workspace" and 4 apps, and "See all apps"
+  SHALL open the full catalog
 
 ### Requirement: Owner-scoped pod list
 
@@ -319,6 +356,16 @@ every interaction and the idle sweep, which previously made the unsorted list ch
 
 - **WHEN** a signed-in user opens the dashboard
 - **THEN** it SHALL display that user's pods (status + last active) and no others
+
+#### Scenario: Another user's pod page is a real 404
+
+- **WHEN** a signed-in user requests the cockpit (`/dashboard/pods/<id>`, and its sub-pages) or the web
+  terminal (`/pods/<id>`) of a pod they do not own, or one that does not exist
+- **THEN** the response SHALL carry HTTP status **404** (not a 200 page that reads "Page not found"),
+  under a production build as well as `next dev`, and the owner's request SHALL return 200
+- **AND** the ownership check SHALL run in the route's layout, ABOVE any loading.tsx/Suspense boundary
+  (a notFound() under one is sent after streaming starts, so the status line stays 200); the dashboard
+  home's skeleton therefore lives in the `(pods-list)` route group so it wraps `/dashboard` only
 
 #### Scenario: Stable ordering across refreshes
 
@@ -441,28 +488,48 @@ image update.
 - **WHEN** a user reads or writes Claude settings for a pod they do not own
 - **THEN** the action SHALL be denied as not-found
 
-### Requirement: A bring-your-own-repo environment requires a repository at launch
+### Requirement: A bring-your-own-repo environment offers an OPTIONAL repository at launch
 
-An environment declaring `byoRepo` IS the user's own repository, so the launch form SHALL require a
-repository before the pod can be created, and the launch action SHALL reject a `byoRepo` launch that
-carries no repository. When GitHub connect is not configured on the deployment, the form SHALL say
-so instead of hiding the field.
+An environment declaring `byoRepo` SHALL offer the user's repository at launch, marked optional: the
+pod SHALL be creatable with no repository, and the launch action SHALL accept a `byoRepo` launch
+without one (`~/work` then starts empty; the user adds a repo later from the pod's Settings → GitHub,
+and the env's kickoff says so). Owner, 2026-10-24: an outreach link opened the BYO env, and a Create
+locked behind "connect GitHub + pick a repo" lost the visitor in 5 seconds. When GitHub connect is not
+configured on the deployment, the form SHALL say so instead of hiding the field.
 
 #### Scenario: No repository picked
 
 - **WHEN** the user opens the launch form for a `byoRepo` environment and has picked no repository
-- **THEN** "Create pod" is disabled and the form explains that a repository is required
+- **THEN** the field reads "Repository (optional)", the form says a repo can be added later, and
+  "Create my pod" is enabled
 
 #### Scenario: The repository picker
 
 - **WHEN** the user's repositories have loaded
-- **THEN** they are presented in a filterable picker (type to narrow, arrow keys to move, Enter to
-  select) that marks private repositories, not a plain native select
+- **THEN** the field is ONE field-height control ("Choose a repository", or the chosen repo with a lock
+  if private), so "Create my pod" stays on a phone screen without scrolling
+- **AND** opening it shows a sheet (docked to the bottom on phones, a centred dialog on wider screens)
+  with a search box over a single-select radio list, most-recently-updated first, private repos marked
+- **AND** on a phone the sheet tracks `window.visualViewport` (via the dialog primitive, see "Every dialog
+  and sheet stays above the on-screen keyboard"): its bottom sits on top of the on-screen
+  keyboard and its height is capped to the visible area, so the title, search box and first results
+  stay visible while typing and the list scrolls inside the sheet
+- **AND** picking a repository closes the sheet and the field shows it; the list ORDER never changes
+  on a pick (the pick is checked in place, never floated to the top)
+- **AND** on the launch form, where the repo is optional, a chosen repo can be cleared from the field
+- **AND** the cockpit's add-GitHub flow uses the same picker
 
 #### Scenario: GitHub connect is unavailable
 
 - **WHEN** the deployment has no GitHub OAuth app configured
 - **THEN** the field states that this environment cannot clone a repo yet, rather than rendering nothing
+- **AND** only the server's explicit "not configured" answer says this
+
+#### Scenario: The GitHub status or repo request fails
+
+- **WHEN** the status or repositories request fails (network error, 5xx, a blocked request)
+- **THEN** the field says "Couldn't load your repositories" with a "Try again" button, never "GitHub
+  isn't configured", and "Create my pod" stays usable without a repo
 
 ### Requirement: The cockpit's GitHub connection is disconnected explicitly and confirmed
 
@@ -483,8 +550,8 @@ wherever the flow appears.
 ### Requirement: The cockpit's active tab survives a reload
 
 The selected cockpit tab SHALL be reflected in the URL so that reloading, or opening a shared link,
-restores that tab instead of resetting to the default. The default tab is **Control** (the agents +
-T3 Code control — the primary thing an owner does with a pod), shown first.
+restores that tab instead of resetting to the default. The default tab is **Control** (the agents —
+the primary thing an owner does with a pod), shown first.
 
 #### Scenario: Reloading on a non-default tab
 
@@ -499,7 +566,7 @@ T3 Code control — the primary thing an owner does with a pod), shown first.
 ### Requirement: A replaced view starts at its top, not the previous view's scroll offset
 
 When a view is REPLACED rather than navigated to — a cockpit full-page takeover (update/resize,
-T3 enabling, Codex pairing, agent sign-in, T3 connect, token renew) or a launch-wizard step change —
+Codex pairing, agent sign-in) or a launch-wizard step change —
 the scroll position SHALL be reset to the top of the new content. Otherwise the new view inherits the
 previous one's offset and opens already scrolled past its heading, which is the normal case on mobile:
 the control that triggers the change (Update, Next) sits at the BOTTOM of a long page, which is exactly
@@ -546,6 +613,14 @@ reaches ready.
   pod's login markers so the sign-in link can surface)
 - **THEN** the cockpit SHALL show the controls tabs, with the agent card offering the sign-in — never
   the full-page guided setup, which would hide Settings → Update (t3tt, 2026-09-25)
+
+#### Scenario: The setup step advances on a slow server
+
+- **GIVEN** the cockpit polls the server's setup step every few seconds while onboarding
+- **WHEN** one poll's page refresh takes longer than the poll interval
+- **THEN** the cockpit SHALL NOT start another poll refresh until that one has been applied (or ~20 s
+  have passed), so a step the server has moved on (e.g. signed in → past Connect) still reaches the page
+  instead of every refresh being superseded before it lands (PR #770 CI, 2026-11-24)
 
 ### Requirement: An image update never blocks the dashboard and reports its progress
 
@@ -600,10 +675,17 @@ updates every pod that is genuinely idle AND behind the current image in one act
 updates are a host-level `docker compose pull`, not a per-pod dashboard action, so this control
 SHALL NOT appear in the OSS edition.
 
+Each night update SHALL record WHY the pod was eligible as a `night_update_reason` pod event — `idle`,
+`stale_question` (a question unanswered over 24 hours, interrupted by design) or `inactive_unknown_status`
+— with the idle minutes and the agent status, so an interrupted question can be audited (owner, 2026-10-21).
+
 A pod is **update-eligible** for this control when ALL hold: it is behind the current pinned image
-(its recorded `imageDigest` differs from the provider's pin), it is `running` and not already
-updating, it is not excluded from auto-update (`autoUpdate !== "off"`), it is **not T3-controlled**,
-NO agent is busy/waiting/shell, and it is idle by one of two arms. The idle test: at least one agent
+(its recorded `imageDigest` differs from the provider's pin) OR only its app bundle is behind the current
+bundle (the same `bundleBehind` rule as its own Quick update), it is `running` and not already
+updating or queued in a running batch, it is not excluded from auto-update (`autoUpdate !== "off"`), it is **not T3-controlled**, no running job holds its updates (an active `podway hold` — afisha crawler, 2026-11-06),
+NO agent is busy/waiting/shell (except a `waiting` agent with no activity for over 24 hours — an
+abandoned question, not a live one: "Keep it", 2026-10-17, sat waiting for days and never updated, so
+its app stayed down; such a pod IS eligible), and it is idle by one of two arms. The idle test: at least one agent
 AFFIRMATIVELY reports `idle` and has been idle for a fixed dwell (≈10 minutes, so a pod merely paused
 between turns is not interrupted mid-task) — OR the agent status is UNKNOWN (null, e.g. Claude not
 reporting because it is sitting at a gate) but the pod has been demonstrably inactive for a MUCH
@@ -617,6 +699,27 @@ timestamp that goes stale; the client timestamp MAY be a fallback only when the 
 the agent idle. The control SHALL render only when at least one pod is eligible, and its label SHALL
 carry the count.
 
+**One plan, from the server (owner, 2026-11-12).** The control's visibility, its count and the
+confirmation's list SHALL come from the server's bulk-update plan (`GET /api/pods/update-plan`, control-plane
+`bulkUpdatePlan`) — the SAME rules the action runs; the pods list SHALL NOT keep its own copy of the
+eligibility rules (a client copy drifted: "Update 4 idle pods" started 3 and the button at once read "Update 1
+idle pod"). The plan is polled with the live signals and read again right after the action, so a pod the
+action started or skipped never comes back as a stray button.
+
+**Honest result.** The action SHALL decide from a FRESH read of the agents (not the ≈10 s poll cache) and
+return the pods it started plus every behind pod it left, each with a plain reason: `busy`, `waiting for
+you`, `a job holds updates`, `T3 drives it`, `auto-update off`, `not running`. The line under the control
+SHALL name each pod the owner confirmed that did not start, with why — e.g. "Updating 3 pods. afisha
+crawler is busy — it updates as soon as it's idle." — in at most two lines on a phone.
+
+**Update when idle.** A pod left because it was busy, waiting, or held by a job SHALL be marked "update
+when idle" (`pods.update_when_idle_since`, nullable). Its card SHALL show a quiet "Update when idle" chip
+instead of the "Update available" invite, and the owner can still update it by hand. The gateway SHALL
+update a marked pod as soon as it is idle (a sweep every ≈2 minutes, `PODWAY_UPDATE_WHEN_IDLE_SWEEP_MS`;
+same eligibility rules, same handoff, same concurrency; only the marked pods). The mark SHALL clear when
+any update of the pod starts, when it is no longer behind, or after 24 hours. Cloud only — self-host never
+sets it.
+
 The action SHALL recompute eligibility server-side and update only the pods that still qualify —
 never a client-supplied list — and SHALL start the updates without blocking the dashboard. Each
 updated pod keeps its files and login and resumes its agent after the restart, exactly as a single
@@ -626,7 +729,11 @@ on the host; each pod flips to "updating" as its recreate actually starts.
 
 Activating the control SHALL first open a confirmation that shows WHAT the update brings and WHICH
 pods it affects — the target build (like the single-pod update) with its "what's new" summary, and a
-scannable LIST of the eligible pods — not a prose sentence of names. It SHALL state concisely what
+scannable LIST of the eligible pods — not a prose sentence of names. Each pod takes the same path as its
+own Update button: behind the image → a full update; only the bundle behind → a Quick bundle switch
+(owner, 2026-11-05: bundle-only pods showed "Update available" but got no bulk button). Each listed pod
+SHALL say "Quick" or "Full restart" in the single dialog's tints, and Quick pods SHALL get their own
+"Quick to <date> <version>" row with the summaries of the shipped bundles they catch up on. It SHALL state concisely what
 happens (each restarts about a minute, its agent resumes, files are kept, and working/waiting/excluded
 pods are skipped); the updates start only on confirm, and cancelling changes nothing.
 
@@ -642,6 +749,12 @@ pods are skipped); the updates start only on confirm, and cancelling changes not
   eligible pods, and only on confirm does it start an image update on each of them (cancel starts
   nothing)
 
+#### Scenario: Bundle-only idle pods are offered too
+
+- **WHEN** an idle pod runs the current image and an older app bundle
+- **THEN** the "Update N idle pods" count includes it, its row says "Quick", and confirming gives it a
+  Quick bundle switch, not an image update
+
 #### Scenario: A large batch updates in bounded waves
 
 - **WHEN** the bulk action runs against many eligible pods
@@ -654,6 +767,18 @@ pods are skipped); the updates start only on confirm, and cancelling changes not
   dwell, or its `autoUpdate` is `off`
 - **THEN** that pod is NOT counted by the control and is NOT updated by the bulk action
 
+#### Scenario: A pod turns busy while the confirmation is open
+
+- **WHEN** the owner confirms "Update 4 pods" and one of them started working a moment before
+- **THEN** three pods update, the line names the fourth with "is busy — it updates as soon as it's idle",
+  no "Update 1 idle pod" control appears, and that pod's card shows "Update when idle"
+
+#### Scenario: A pending pod catches up
+
+- **WHEN** a pod marked "update when idle" has been idle for the dwell
+- **THEN** the gateway updates it (with the handoff) and clears the mark; a mark older than 24 hours, or
+  on a pod no longer behind, is dropped without an update
+
 #### Scenario: Self-host edition
 
 - **WHEN** the dashboard runs in the OSS/self-host edition
@@ -661,7 +786,7 @@ pods are skipped); the updates start only on confirm, and cancelling changes not
 
 ### Requirement: A pod can be excluded from auto-update
 
-On cloud (`!editionOss()`), the pod's Settings tab SHALL offer an "Auto-update" toggle (on/off) that
+On cloud (`!editionOss()`), the pod's Settings tab SHALL offer an "Include in pod updates" toggle (renamed 2026-11-15 from "Auto-update" and again 2026-11-26, so it is not confused with "Automatic app updates"; it sits under the Settings tab's "Advanced · rarely needed" heading with Claude settings) (on/off) that
 sets the pod's `autoUpdate` between `inherit` (on — included in the bulk "update idle pods" action)
 and `off` (excluded — never touched by the bulk action; the owner updates it deliberately from the
 pod's own Update control). The toggle reflects the current state, its change is durable on the pod
@@ -673,6 +798,19 @@ NOT appear in the OSS edition.
 - **WHEN** the owner sets a pod's Auto-update to off (e.g. a pod running a long-lived service)
 - **THEN** the pod is durably marked `autoUpdate: "off"` and is skipped by the bulk idle-update
   action, while remaining individually updatable from its own Update control
+
+### Requirement: The owner can turn the "Made with Podway" badge on or off per pod
+
+On cloud, the pod's Settings tab SHALL offer a "Made with Podway badge" switch ("Shows a small badge
+on your public site. Visitors can hide it.") showing the EFFECTIVE state — the owner's stored choice,
+else the plan default (on for a free pod, off for a paid one). Flipping it stores an explicit
+`pods.badge` through an owner-gated server action; the gateway picks it up within a minute. The row
+and the action are cloud-only (self-host refuses the action and shows no row).
+
+#### Scenario: Owner turns the badge off
+
+- **WHEN** the owner of a free pod switches the badge off
+- **THEN** `pods.badge` is false, the switch stays off across a reload, and the public site stops carrying the badge within a minute
 
 ### Requirement: A running pod's config is kept in sync automatically, without a restart
 
@@ -767,7 +905,10 @@ reports — never invented. For a running pod that answers, the card SHALL show:
 activity (`busy` → working, `waiting` → waiting for the owner, `shell` → in the terminal, `idle` →
 idle; a reported blocking dialog → "Needs you"), written in words on an agent line with that agent's
 mark; and a colour spine on the card's edge encoding the same state so a stack of cards scans
-at a glance (a running-shell command counts as Working, not a separate state). Codex has no live
+at a glance (a running-shell command counts as Working, not a separate state). An IDLE Claude that still
+runs background tasks (the pod-agent's `agentBackgroundTasks`) SHALL read Idle, with a small muted line
+"⟳ N background task(s)" under the agent line — on the card and on the pod page's Claude row (owner chose
+design A, 2026-11-11). Codex has no live
 state file, but it DOES have an activity signal derived on the pod from how recently it wrote to its
 rollout log — so a Codex pod shows the SAME vocabulary as Claude (Working / Idle), never a bare
 "Running". Its paired devices list as inline pills on the Codex line (that carries the pairing info,
@@ -817,6 +958,12 @@ iframe a URL carrying it (`?__pw_t=`); the gateway consumes the token, sets a ho
 preview cookie, and serves the app — no cross-site session cookie required. This applies ONLY to a
 private cloud preview; a public preview, a delegated-auth preview, or a same-origin self-host preview
 frames with the plain URL. The visible "Open" link and the copyable address stay token-free.
+When that frame later reaches the app's preview sign-in hop (`/preview-auth`) WITHOUT a session (the
+preview cookie expired or the browser blocked it), the hop SHALL NOT render the sign-in page inside the
+frame (Google/GitHub refuse to load framed). A framed request (`Sec-Fetch-Dest: iframe`) SHALL get a small
+"This preview is private · Open preview in a new tab" page whose link opens the same hop top-level; a
+top-level request keeps the sign-in redirect. Each such miss SHALL send a `preview_auth_no_session` event
+(framed yes/no, whether a session cookie arrived — by name only — and the browser family).
 
 Beyond owner-only and public, a THIRD preview visibility — **delegated-auth** (`previewAppAuth`) — SHALL
 forward the preview as public transport WITHOUT requiring a podway session, for a pod running an
@@ -908,7 +1055,7 @@ physically move as its pod went Working → Waiting → Idle (owner report, 2026
 
 ### Requirement: A rejected sign-in code is never a dead end
 
-During a pod's FIRST Claude sign-in, "Submit code" SHALL stay disabled until the owner has opened the
+During a pod's FIRST Claude sign-in, the code field (step 2) SHALL appear only after the owner has opened the
 sign-in link in that view (remembered per pod for the browser session). When the CLI rejects a code
 ("OAuth error: Invalid code … Press Enter to retry"), the pod-agent SHALL press Enter itself so the CLI
 asks for a code again — at most 3 times per 10 minutes, at least 10 s apart; never for an already-authed
@@ -916,7 +1063,7 @@ agent's re-login, which stays an owner decision. (Claude 2.1.296 keeps the SAME 
 CLIs could start a fresh login with a new link.) While a submitted code is pending the cockpit SHALL keep
 polling the persisted sign-in link. The pod-agent SHALL count each rejected code it sees (the oauth-retry
 gate) and send the count as `codeRejections` in every terminal status frame. The card SHALL say "That code
-didn't work. Open the sign-in link again and copy the full code." and clear the paste box when the link
+didn't work." with the way back (step 1: "Sign in with Claude again…"; step 2: "Open Claude again…") and clear the paste box when the link
 changes (then the new link must be opened), or when `codeRejections` rises after Submit. A pod-agent that
 does not send `codeRejections` (older image) falls back to a guess: still at the sign-in step 20 s after
 Submit.
@@ -928,6 +1075,28 @@ Submit.
 - **WHEN** a new owner submits a code the CLI rejects
 - **THEN** the pod-agent presses Enter on the retry screen and its `codeRejections` count rises, and the
   card shows the error at once (an older image: on a new link, or after 20 s) with an empty box
+
+### Requirement: A Claude Team/Enterprise login is told why Remote Control is off
+
+Remote Control on a Claude Team or Enterprise plan stays off until an Owner of the Claude organization
+turns it on (claude.ai/admin-settings/claude-code). The pod SHALL report the login's plan (`plan`, read
+from ONE field of the credentials file, never the token) and whether Claude refused Remote Control with
+"disabled by your organization's policy" (`rcOrgDisabled`, sticky until RC comes up). The Claude
+sign-in step SHALL offer "Claude Team / Enterprise" in its "Other ways to connect" line; the link opens
+the Team help window (see "Team and Enterprise help opens from the sign-in step"). When a signed-in Team/Enterprise login (or one Claude refused for org policy) has
+Remote Control off, the "Starting your agent" step and the Claude card SHALL say why and link the admin
+setting instead of "couldn't be verified", and the card SHALL offer Restore. Because Claude reads the
+org policy only when it starts, a Restore after an org refusal SHALL restart Claude (the conversation
+resumes) rather than retype `/remote-control`. (A new user, 2026-10-17, waited on a spinner with no reason
+given.)
+
+#### Scenario: Team plan with Remote Control off
+- **WHEN** the pod reports `plan: "team"` and Remote Control is not active
+- **THEN** the card SHALL name the plan, link Claude Code admin settings, and offer Restore
+
+#### Scenario: Restore after the Owner turned it on
+- **WHEN** the owner clicks Restore after Claude refused Remote Control for org policy
+- **THEN** the pod SHALL restart Claude, which re-reads the policy and turns Remote Control on
 
 ### Requirement: The sign-in link survives a refresh mid-login
 
@@ -978,20 +1147,14 @@ BOTH the live agent state and the persisted pod row, so a lag in either path sti
 - **THEN** the wizard SHALL NOT treat that initial authed state as "done" and close — it stays open
   through the wipe, and only returns to the cockpit once the re-login actually completes
 
-#### Scenario: A setup-token pod renews non-destructively; a subscription pod reconnects
+#### Scenario: Re-auth opens the reconnect wizard
 
 The cockpit's re-auth affordance (both the "expiring soon" prompt on a still-valid login and the
-"Reconnect" action on an expired one) SHALL route by the pod's Claude auth MODE. A setup-token pod
-SHALL open the RENEW wizard — minting a fresh ~1-year token WITHOUT signing the agent out or
-interrupting the session — and its still-valid confirm SHALL NOT carry the session-interrupt warning.
-A subscription pod SHALL open the RECONNECT wizard, a full session-interrupting re-login, directly
-(no confirm dialog); the wizard itself states the session interrupt. Only an explicit setup-token mode
-renews; an unset or subscription mode reconnects.
+"Reconnect" action on an expired one) SHALL open the RECONNECT wizard, a full session-interrupting
+re-login, directly (no confirm dialog); the wizard itself states the session interrupt. (The
+non-destructive setup-token "Renew" wizard was T3-only and was removed with T3 Code, 2026-11-26.)
 
-- **WHEN** the owner triggers re-auth for `claude-code` on a setup-token pod
-- **THEN** the non-destructive renew wizard SHALL open, labelled "Renew", with no session-interrupt warning
-
-- **WHEN** the owner triggers re-auth on a subscription pod
+- **WHEN** the owner triggers re-auth on any pod
 - **THEN** the reconnect wizard SHALL open directly, labelled "Reconnect", stating the session interrupt
 
 #### Scenario: The pasted code is validated against the LIVE agents, not stale stored config
@@ -1029,22 +1192,25 @@ cockpit's ownership gate).
 ### Requirement: The sign-in step is agent-aware (Claude vs Codex)
 
 The onboarding sign-in step SHALL match the pod's agent. Claude uses an auth URL + a code pasted
-BACK into the CLI. Codex uses a device-code flow: a one-time code entered on OpenAI's site, nothing
+BACK into the CLI. Codex signs in by default with "Paste the link" (the same two steps as Claude: sign
+in with ChatGPT from inside a card that shows the error page coming next, then paste that page's address —
+agent-credentials; a "With a link" | "With a code" switch tops the step, defaulting to the code on a phone); its
+fallback "With a code" is the device-code flow: a one-time code entered on OpenAI's site, nothing
 pasted back — the gateway captures that code from the pod's terminal output (gated on the
 `codex/device` marker) and persists it so the cockpit shows it, refresh-safe. Copy names the correct
 agent and subscription throughout onboarding.
 
 #### Scenario: A Codex pod signs in
 
-- **WHEN** the sign-in step renders for a pod whose agent is Codex
-- **THEN** it says "Sign in to Codex", names the OpenAI subscription, shows the captured one-time code
+- **WHEN** the sign-in step renders for a pod whose agent is Codex on the device-code fallback
+- **THEN** it says "Connect your ChatGPT account", names the ChatGPT plan, shows the captured one-time code
   as a one-click copy control with a visible copy affordance (the same control the GitHub device flow
   uses), with a link to OpenAI's device page, and has NO paste-back field
 
 #### Scenario: A Claude pod signs in
 
 - **WHEN** the sign-in step renders for a Claude pod
-- **THEN** it shows the auth URL and the paste-a-code-back field, unchanged
+- **THEN** it shows the two Connect steps: "Sign in with Claude", then "Paste your code"
 
 ### Requirement: Reaching "ready" is agent-aware (Codex has no remote control)
 
@@ -1199,7 +1365,7 @@ The app view SHALL be a LIVE scaled-down iframe of the running app (owner prefer
 more useful than a static thumbnail). The card SHALL NOT render any app view until liveness is
 CONFIRMED (`appListening` true) — never optimistically while still checking — so it never flashes a
 view it is about to hide. After the app comes up the view refreshes itself twice (at 5 s and 13 s —
-an app like n8n answers its port before its first render, so the first load can be stale), and the
+an app that runs database migrations on first boot answers its port before its first render, so the first load can be stale), and the
 manual Reload does the same, WITHOUT a visible flash: a refresh loads in a hidden frame and replaces the
 shown one only after it has loaded and had a moment to paint; exactly one frame is visible at all times
 (owner, 2026-10-11).
@@ -1295,13 +1461,25 @@ inside the pod, and SHALL be labelled as such.
 
 ### Requirement: Resource charts are a timeline the owner can zoom
 
-Resource history SHALL be presented over selectable windows (hour, day, week, month), each served at
-its own resolution. Alongside the selection the surface SHALL state what the pod ACTUALLY holds —
+Resource history SHALL be presented over selectable windows (1h, 3h, 8h, 24h, 7d, 30d), each served at
+its own resolution (up to 24h at the 1-minute tier, then 5-minute, then hourly). Alongside the selection the surface SHALL state what the pod ACTUALLY holds —
 how many points, covering how long — because a "30 days" button on a pod that booted yesterday
 otherwise implies a month of history that does not exist.
 
 Gaps SHALL be drawn as breaks, never bridged: a suspended pod records nothing, and a line drawn
 across that gap claims activity that did not happen.
+
+Network SHALL be drawn as two series in one chart — in and out, on the `--net-in` / `--net-out` data
+tokens (no status colour) — with a legend carrying each current value. When the pod reports per-core
+CPU, the CPU card SHALL also show, under the line chart, a per-core heatmap over the window (a row label
+per core; 0% very light → 100% the full CPU colour), and one labelled row per core ("Core 1", a bar, the
+current % in tabular numbers) in core order — past 8 cores only the busiest 8, with a "+N more" toggle; a pod that does not report it (pod-agent older than per-core sampling, or a cgroup-limited
+self-host pod) SHALL show the total only, with no error. Owner cockpit (cloud and self-host) and the
+admin Usage tab render the same component.
+
+#### Scenario: A pod on an older image
+- **WHEN** the samples carry no `cpuCores`
+- **THEN** the per-core view is hidden and the total CPU chart renders as before
 
 #### Scenario: A young pod viewed over a wide window
 
@@ -1588,14 +1766,20 @@ content.
 
 ### Requirement: The cockpit surfaces pod health only when it is bad
 
-The cockpit's main (ready) surface SHALL be reserved for what is **broken right now** — the pod is
-down, unreachable, out of disk, or auto-repair has given up. It SHALL render a health strip when the
-pod reports a **live, pod-level, CRITICAL** problem, and SHALL render NOTHING otherwise — the strip's
-presence is itself the signal, and a permanent "all good" banner trains people to ignore the one place
-they will need to look. Live warn-level pod problems SHALL NOT pin to the main surface (they are not
-"the pod is down"); per-agent problems SHALL stay on that agent's card; informational findings SHALL
-NOT appear in the cockpit at all. The health strip is a live signal and self-clears when the condition
-clears; it is not dismissible.
+The cockpit's main (ready) surface SHALL be reserved for problems the OWNER would notice or must act
+on (alerts option B, owner 2026-11-15). The health strip SHALL render only a WHITELIST
+(`apps/web/lib/owner-issues.ts`), and NOTHING otherwise — the strip's presence is itself the signal:
+the session is dead or could not be restarted; an agent stopped (exited to a shell, or the watchdog gave
+up on it, or it did not come back after an update); the dev server (the owner's app) keeps crashing; the
+disk is critically full; an agent is stopped at a prompt (`agent-menu-stuck:*`). Each problem is ONE card:
+one plain sentence of what is wrong and what Podway already did, and ONE button (Open terminal, Open in
+Claude, or Resize…) — never a CLI command. Sign-in expired / needs sign-in and Remote Control down stay on
+the agent's card, which already carries their one button (Reconnect / Restore remote control). An agent's
+own background job (`repair-gave-up:startup:<slug>`, not the dev server) is NEVER on this surface, nor on
+the dashboard card's red status, regardless of the severity an older bundle reports. Warn-level
+machinery (low disk, low memory, a scheduler) stays in Admin. The health strip is a live signal and
+self-clears when the condition clears; it is not dismissible. The incident banner owns its own spacing,
+so a banner that hides itself leaves no gap above the pod name.
 
 The full check list (warn and info included) and an explicit healthy result SHALL live in the Admin
 tab, drawn from ONE source so that opening the tab and running the check on demand can never disagree:
@@ -1622,6 +1806,16 @@ silence.
 
 - **WHEN** the owner opens the Admin tab's health panel on a healthy pod
 - **THEN** it SHALL say no problems were found, rather than showing an empty area
+
+#### Scenario: An agent stopped at a prompt
+- **WHEN** the pod reports `agent-menu-stuck:claude-code`
+- **THEN** the Control tab SHALL show one card, "Claude is stopped at a question in its terminal and is
+  waiting for your answer.", with one "Open terminal" button
+
+#### Scenario: An agent's own job keeps failing
+- **WHEN** the pod reports `repair-gave-up:startup:t01-shadow`
+- **THEN** the Control tab SHALL show nothing, and Admin › Pod health SHALL show a grey row "t01-shadow
+  keeps exiting · Claude was told · <time ago> · nothing for you to do" with no fix button
 
 ### Requirement: Past incidents are dismissible and retraceable in an Activity log
 
@@ -1886,115 +2080,12 @@ renders a pod that looks untouched beside a message saying something went wrong.
 - **THEN** the page SHALL still be invalidated, so the owner is never shown a stale pod
   alongside an error describing it
 
-### Requirement: Connect a pod to the T3 Code app
+### Requirement: The cockpit offers no T3 Code control
 
-The pod cockpit SHALL offer a T3 Code control action that turns the pod into a backend for the T3 Code
-app (iOS/Android/desktop), as a **confirmed, reversible, first-class control mode** — not a silent
-one-shot. Enabling SHALL first present a confirm dialog (the shared cockpit `AlertDialog` pattern)
-that states what T3 takes over, that currently-running Claude/Codex sessions will end and restart
-under T3, that files and sign-ins are preserved (nothing is logged out), and that it can be turned off
-at any time. On confirm, enabling SHALL: run `t3 serve` on a DEDICATED port (NOT :3000) DURABLY
-(via `podway startup`, surviving restarts) — registering the startup is NOT enough, enabling SHALL
-also LAUNCH it in-session (`podway startup start`) and wait for that port to actually answer before
-reporting ready. Enabling SHALL **leave the pod's own :3000 dev server running** — T3 is reached by
-the T3 app via T3's own relay (which follows the serve port), NOT via the podway preview, so :3000
-stays the user's app and its preview keeps working while T3 drives the agents. (Consequently the enable
-does NOT flip the preview to delegated-auth — that was only needed when t3 occupied :3000.) Because
-provisioning downloads the T3 runtime (a large, native-compiled package) and can take a minute or two,
-enabling SHALL run as an **asynchronous, refresh-safe full-page setup flow** that replaces the cockpit
-(the same pattern as an image update), showing progress through its stages — and the download stage
-SHALL report a REAL percentage (measured from the runtime cache growing), not a static spinner.
-The wait SHALL follow progress, not a fixed count: it continues while the cache grows (capped just
-under the orphan-sweep age, so the sweep never races a live enable) and fails early with a "download
-stalled" error only when the cache stops growing for a sustained window.
-
-If a gateway restart orphans an in-flight enable (its detached task dies with `t3_since` still set), a
-maintenance sweep SHALL reconcile it — failing the stale enable so the wizard surfaces an error and the
-owner can retry — and a re-enable of a stale (orphaned) pod SHALL be allowed rather than blocked as a
-duplicate.
-
-When the enable completes, the cockpit SHALL guide the owner straight into a **T3 Connect** wizard step
-(in the flow, not the control page): sign the pod's t3 into the OWNER'S T3 cloud account and LINK this
-environment, via T3's headless out-of-band OAuth (`t3 connect login --headless` → `t3 connect link`) —
-the same open-a-link, approve, paste-a-code shape as the Claude 1-year token. This account link
-(recorded durably as `t3Connected`) is what makes the pod appear in the T3 app on EVERY signed-in
-device, synced and remotely reachable; a per-device pairing token/QR does not, so it is NOT used. The
-connect step is skippable (the pod still runs t3 locally) and re-enterable from the Control tab.
-
-While T3 Code is in control, the cockpit SHALL show a persistent "T3 Code is in control" indication
-and SHALL hide the Open-in-Claude and Codex-pairing controls (which are inert while T3 owns the
-agents). The enable and turn-off triggers SHALL follow the cockpit's button conventions — tinted
-outline actions, not the blue/primary style reserved for opening an external window. The cockpit SHALL
-offer a "Turn off T3 control" action (its own confirm dialog) that fully reverses the mode: stops
-`t3 serve`, removes the durable startup entry, returns the preview to owner-auth, restores the Podway
-dev server on :3000, and restores Podway's own agent controls — leaving the agents signed in.
-
-#### Scenario: A completed enable guides the owner into connecting their T3 account
-
-- **WHEN** the owner enables T3 Code control on a running pod and it reaches ready
-- **THEN** `t3 serve` SHALL be provisioned durably, the preview SHALL become delegated-auth, and the
-  cockpit SHALL present the T3 Connect wizard step (sign into the T3 account + link this environment)
-  so the pod syncs to the owner's devices — not a per-device pairing QR
-
-#### Scenario: The setup flow leaves the progress screen the moment T3 takes control
-
-- **WHEN** the durable enable state reports the pod is now in T3 control (the enable finished, so the
-  in-progress marker `t3Since` has cleared and `t3Control` is set)
-- **THEN** the cockpit SHALL treat that as completion and advance to the T3 Connect step, and SHALL
-  NOT keep showing the progress screen. Completion SHALL be recognised by the pod being **in control**,
-  never by the presence of the in-progress marker alone — a finished enable and a not-yet-started
-  enable both clear that marker, and conflating them once froze the setup flow on its first stage
-  ("Preparing") while the pod was already fully in T3 control. An unrecognised or terminal progress
-  stage SHALL NOT render as the first stage.
-
-#### Scenario: Concurrent enable triggers do not double-provision
-
-- **WHEN** a T3 enable is requested for a pod that is already in T3 control, or whose enable is already
-  in flight (multiple triggers exist — the post-token server action, the launch/auto-enable path, and
-  the Control-tab button — with no cross-coordination)
-- **THEN** the request SHALL be a no-op: it SHALL NOT reset the progress stage back to the start nor
-  start a second provisioning run that would race the first, and the skip SHALL be logged
-
-#### Scenario: A failed enable rolls the pod back, not stranded
-
-- **WHEN** enabling T3 Code fails partway (e.g. `t3 serve` never answers on :3000)
-- **THEN** the pod SHALL be restored to its pre-enable state — the Podway dev server re-enabled on
-  :3000, the t3 startup entry removed, and agent remote-control handed back — rather than left with
-  its preview dark, and the cockpit SHALL surface the failure (t3 stage = error)
-
-#### Scenario: Enabling is confirmed before anything changes
-
-- **WHEN** the owner clicks the T3 Code enable action
-- **THEN** a confirm dialog explains the hand-off (T3 takes control, running sessions restart,
-  files/sign-ins preserved, reversible) and nothing is provisioned until the owner confirms
-
-#### Scenario: Enabling runs as an async, refresh-safe setup flow
-
-- **WHEN** the owner confirms enabling T3 Code control on a running pod
-- **THEN** the cockpit shows a full-page setup flow with progress stages while `t3 serve` is
-  provisioned durably and the preview becomes delegated-auth, the flow survives a page refresh, and it
-  resolves into the T3 Connect step (T3-account sign-in + environment link)
-
-#### Scenario: The dashboard card AND cockpit reflect T3 control, not a false "needs sign-in"
-
-- **WHEN** a pod is in T3 Code control (or an enable is in flight) and its Podway Claude agent
-  therefore reads as not-signed-in (its remote-control is yielded to T3, and it has no Podway session)
-- **THEN** BOTH the pod's dashboard card AND its cockpit header SHALL show a **T3 Code** state (an
-  "Enabling T3…" state while the enable is in flight) and SHALL NOT present it as onboarding
-  ("Finish setup"/"Cancel") nor as "Needs you — Claude needs sign-in". An in-flight image update
-  SHALL still take precedence over the T3 indication.
-
-#### Scenario: The cockpit shows who is in control
-
-- **WHEN** T3 Code is in control of a pod
-- **THEN** the cockpit shows a persistent "T3 Code is in control" indication and hides the
-  Open-in-Claude and Codex-pairing controls
-
-#### Scenario: Turning off T3 control restores Podway control
-
-- **WHEN** the owner turns off T3 control and confirms
-- **THEN** `t3 serve` is stopped and its startup entry removed, the preview returns to owner-auth, the
-  Podway dev server and Podway's own agent controls are restored, and the agents remain signed in
+The cockpit SHALL NOT offer T3 Code (removed 2026-11-26; see `agent-harness-toggle`): no enable/turn-off
+row, no T3 status chip on the card or header, no "Managed by T3" agent rows, no enabling takeover and no
+T3 Connect wizard. The control-plane T3 code stays dormant; the one backend behaviour still reachable is
+the destroy-time cleanup below, which only acts on a pod that was linked before the removal.
 
 #### Scenario: Destroying a T3-linked pod frees its T3 account slot
 
@@ -2025,8 +2116,7 @@ that state, not only once the login has already expired. Because a reconnect is 
 INTERRUPTS the running session (a refresh token cannot be extended past its hard expiry without signing
 in again), the action SHALL be OPTIONAL and SHALL open the full-page reconnect wizard directly — no
 separate confirm dialog (owner call, 2026-10-07: it was a redundant extra click). The wizard SHALL state
-that reconnecting signs the agent out and interrupts running tasks. The affordance
-SHALL NOT appear for an agent whose session is managed by T3.
+that reconnecting signs the agent out and interrupts running tasks.
 
 #### Scenario: The dashboard warning has a matching Control-tab action
 
@@ -2063,27 +2153,16 @@ Instead it SHALL offer **Sign in to your Claude account**, which switches the po
 login and opens the same subscription sign-in flow reconnect uses. Because this restarts the Claude
 session, the action SHALL be confirmed first, using the same session-interrupt warning as other
 interrupting reconnects. When `rcCapable` is absent (a pod image that predates this flag), the agent
-SHALL be treated as capable — unchanged behavior. While an external harness (T3) is driving the
-session on that same setup-token login, the row SHALL still dim to "Managed by T3" rather than
-showing this prompt, since T3 does not need native RC.
+SHALL be treated as capable — unchanged behavior.
 
 #### Scenario: An inference-only login gets the real fix, not a spinning restore
 
-- **GIVEN** Claude is authed on an api-key or setup-token login (`rcCapable: false`) and Podway (not
-  T3) is meant to own remote control
+- **GIVEN** Claude is authed on an api-key or setup-token login (`rcCapable: false`)
 - **WHEN** the Control tab renders, regardless of the concurrent `rcState` (including `down` or
   `login-required`)
 - **THEN** it SHALL show **Sign in to your Claude account** instead of Restore remote control or
   Reconnect, and invoking it SHALL confirm first, then switch the pod to a subscription login and
   open the subscription sign-in flow
-
-#### Scenario: A T3-driven setup-token pod is not shown the incapable-login prompt
-
-- **GIVEN** Claude is authed on a setup-token login (`rcCapable: false`) and T3 is currently driving
-  the session on that same pod
-- **WHEN** the Control tab renders
-- **THEN** the row SHALL dim to "Managed by T3" as it does for any other otherwise-healthy Claude
-  state, not show "Sign in to your Claude account"
 
 #### Scenario: Valid login plus RC-down is actionable
 
@@ -2151,7 +2230,7 @@ skeleton that mirrors the shape of the content, not an empty panel or a lone cen
 
 ### Requirement: Agent sign-in and reconnect run as a full-page wizard
 
-When an owner signs a pod's Claude agent in (or reconnects it) from the Control tab, the cockpit SHALL present a **full-page takeover** flow that replaces the normal cockpit tabs (the same pattern as pod update / T3-enable), not a block squeezed inside the agent card. The wizard SHALL show a header (a status dot, the pod name, and a "Claude sign-in" label), the line "Sign this pod in to Claude so you can drive it from the Claude app or browser." (no additional reassurance copy), a **Step 1** that opens the agent's sign-in page (the OAuth URL) with the caption "Approve it, then Claude shows you a code to paste back.", and a **Step 2** with a paste-the-code input and a submit control. After the code is submitted it SHALL show a "Signing in…" progress state, and SHALL return to the cockpit automatically once the agent reports authed. Reconnect SHALL reuse the same screen titled "Reconnect Claude". The sign-in mechanics (OAuth URL, code submission, reconnect action) are unchanged — only the presentation moves to full-page.
+When an owner signs a pod's Claude agent in (or reconnects it) from the Control tab, the cockpit SHALL present a **full-page takeover** flow that replaces the normal cockpit tabs (the same pattern as pod update), not a block squeezed inside the agent card. It SHALL follow the set-up page's Connect screen (create-wizard-v1, owner 2026-10-18): "Cancel" on the "← Dashboard" row (right), the pod name, then the shared step title and hint — "Connect your Claude account" (sign-in) or "Reconnect your Claude account" with "About 30 seconds. This signs Claude out and starts a fresh sign-in." plus the session-interrupt warning (reconnect) — and the same `ConnectAgent` steps (open the sign-in page, paste the code, "Connect Claude"; Codex: copy the code with its expiry, open OpenAI). A fresh link or code is offered inside step 1 ("Link expired or not working? Get a new one"). After the code is submitted it SHALL show "Signing in…", and SHALL return to the cockpit automatically once the agent reports authed. The sign-in mechanics (OAuth URL, code submission, reconnect action) are unchanged — only the presentation.
 
 #### Scenario: Signing in takes over the cockpit and returns on success
 
@@ -2165,7 +2244,7 @@ When an owner signs a pod's Claude agent in (or reconnects it) from the Control 
 
 ### Requirement: Codex pairing runs as a full-page wizard
 
-Connecting the ChatGPT app to a pod's Codex agent SHALL be presented as a **full-page takeover** wizard (like update/T3-enable), not an inline card block. It SHALL keep the existing Phone/Desktop step-1 pairing instructions (how to reach the pair screen and enter the code, with the QR on a wide viewport + Phone), a **step 2 "Open your session"** that renders the shared "continue this Codex session" guidance (below), and SHALL refer to the **ChatGPT app** (not "Codex app"). It SHALL NOT show a "Remote control needs the pod awake…" footer line.
+Connecting the ChatGPT app to a pod's Codex agent SHALL be presented as a **full-page takeover** wizard (like update), not an inline card block. It SHALL keep the existing Phone/Desktop step-1 pairing instructions (how to reach the pair screen and enter the code, with the QR on a wide viewport + Phone), a **step 2 "Open your session"** that renders the shared "continue this Codex session" guidance (below), and SHALL refer to the **ChatGPT app** (not "Codex app"). It SHALL NOT show a "Remote control needs the pod awake…" footer line.
 
 #### Scenario: Pairing takes over the cockpit and keeps the pairing steps
 
@@ -2234,6 +2313,41 @@ owner is typing.
 
 - **WHEN** a text field is focused and the keyboard covers part of the screen
 - **THEN** the shell's height SHALL NOT collapse to the reduced visual viewport
+
+### Requirement: Every dialog and sheet stays above the on-screen keyboard
+
+iOS Safari keeps the layout viewport full-height under the on-screen keyboard, so a `position: fixed`
+dialog centred in it (or a sheet docked to its bottom) sits partly under the keyboard while the owner
+types. The shared dialog primitives (`components/ui/dialog`, `components/ui/alert-dialog`) SHALL track
+`window.visualViewport` while open and expose the visible area to their content (`--vv-top`,
+`--vv-bottom`, `--vv-height`), so no screen needs its own wiring: a centred dialog SHALL centre in, and
+cap its height to, the visible area and scroll inside; a phone bottom sheet (the repository picker)
+SHALL dock its bottom on the keyboard; a full-screen sheet (the "Sign in to Claude" pod-browser viewer)
+SHALL fill only the visible area, so its typing box stays on screen. Without a visual viewport the
+viewport-unit fallbacks apply. (The terminal's Paste box is already inside the terminal's own
+visual-viewport-sized wrapper.)
+
+#### Scenario: Typing in a dialog on a phone
+
+- **WHEN** a dialog or sheet with a text input is open on a phone and the keyboard leaves 400px visible
+- **THEN** the dialog's bottom edge SHALL be at or above 400px, with its input and the first item
+  below it inside the visible area
+
+### Requirement: An in-flight button keeps its size
+
+A button whose label changes while its action runs ("Clone to ~/work" → "Cloning…") SHALL stay ONE
+button that changes its label and is disabled, with no change in width: the shared `Button` takes
+`pending` + `pendingLabel` and reserves the wider of the two labels (both share one grid cell, the
+inactive one invisible and hidden from assistive tech). A shrinking label used to move a right-aligned
+button's left edge mid-press, and iOS Safari left a ghost of the old, wider button beside the new one
+(owner, iPhone, 2026-11-22).
+
+#### Scenario: Tapping Clone on the GitHub page
+
+- **WHEN** the owner taps "Clone to ~/work"
+- **THEN** exactly one button SHALL show, labelled "Cloning…" and disabled, in the same box the Clone
+  button occupied, overlapping nothing
+
 ### Requirement: The cockpit tab strip sticks directly below the header
 
 The tab strip SHALL stick flush beneath the mobile header, with a rule separating it from the block
@@ -2327,6 +2441,45 @@ it has no certificate and would present a TLS error rather than a page.
 - **WHEN** the owner opens the cockpit
 - **THEN** the primary address shown SHALL be the custom domain, with the preview URL still offered
 
+### Requirement: A custom domain keeps the preview public
+
+Adding a custom domain SHALL make the pod's preview public, and the domain wizard SHALL say so before
+the owner continues ("Your app becomes public: anyone who opens this address sees it."). While any
+custom domain is attached (live or not), the system SHALL refuse to make the preview private, and the
+Settings "Preview access" row SHALL disable "Make private" and name the domain that locks it. Removing
+the domain SHALL NOT change the preview's visibility. (Owner decision 2026-10-27; it replaces the
+2026-09-07 rule that attaching a domain must not change privacy, under which a private pod's domain
+showed every visitor a 404.)
+
+#### Scenario: The owner adds a domain to a private pod
+
+- **WHEN** the owner adds `app.acme.com` in the domain wizard
+- **THEN** the preview SHALL become public, and "Make private" SHALL be disabled with "Locked while
+  app.acme.com is attached."
+
+#### Scenario: A request to make the preview private while a domain is attached
+
+- **WHEN** a request to make the preview private arrives while a domain is attached
+- **THEN** it SHALL be refused with "Remove app.acme.com first. A custom domain needs a public preview."
+
+### Requirement: A bare domain and its www name on one pod
+
+A pod has ONE address, but its custom domain MAY be a pair (owner, 2026-10-18): when the owner enters a
+bare domain (`acme.com`) or its www name (`www.acme.com`), the wizard SHALL offer the other one ("Also use
+www.acme.com — it sends visitors to acme.com"), on by default. The name the owner typed is the main one;
+the second is stored with `redirect_to` = the main hostname. Both names get their own DNS records (shown
+together) and their own certificate. A bare domain's records SHALL include an AAAA record to the edge's IPv6
+(`PODWAY_DOMAIN_ANYCAST_IP6`) besides the A record — Fly will not issue its certificate on the A record
+alone — and the DNS check SHALL name a missing AAAA record as the reason; the pair is live when both are. The gateway SHALL answer a request for
+the second name with a 308 to `https://<main><path>` and SHALL never serve the pod on it. Removing the main
+name removes the second. Connecting Cloudflare writes both names' records. So an owner can move a whole
+site (bare + www) to Podway without keeping another host just for the redirect.
+
+#### Scenario: Moving a site off another host
+- **WHEN** the owner enters `www.ulpan-ivrit.de` and keeps "Also use ulpan-ivrit.de" on
+- **THEN** both names get HTTPS, `www` serves the pod, and `https://ulpan-ivrit.de/path` answers 308 to
+  `https://www.ulpan-ivrit.de/path`
+
 
 
 ### Requirement: Concurrent live-signals reads share ONE fleet sweep
@@ -2413,7 +2566,15 @@ When the owner confirms a new pod name, the dashboard SHALL send an owner-scoped
 (`user.night_update_off`; default false, owner 2026-10-15). When on, the platform SHALL run the
 existing idle bulk update for that account once a night between 03:00 and 05:00 in the owner's
 timezone, with the same eligibility rules (behind, running, idle, not T3, per-pod auto-update not off).
-It SHALL send the owner one summary email of what was updated and what was skipped and why (no email when no pod is behind). The owner's timezone is the browser's (`user.night_update_tz`): the dashboard reports it once a session and it is stored while none is known; switching the setting also stores it. Until a timezone is known the window is 03:00–05:00 UTC. A pod set to auto-update "off" is still skipped. Cloud only.
+It SHALL send the owner one summary email, greeting them by first name, with ONE plain sentence per reason and pod names in bold: what was updated; which were busy (retried tonight); which had a job running, naming the job (held — retried tonight); which are driven by T3 Code or not running (skipped); and which have auto-update off (theirs to update — never promised a retry). It SHALL send NO email unless a pod was updated or a busy pod will be retried, so pods that are never touched do not mail the same lines every night. The owner's timezone is the browser's (`user.night_update_tz`): the dashboard reports it once a session and it is stored while none is known; switching the setting also stores it. Until a timezone is known the window is 03:00–05:00 UTC. Settings → Updates SHALL also offer a timezone
+picker (the browser's list of IANA zones, the stored zone preselected, or the browser's when none is stored);
+a pick is stored in the same column (QA F23). A pod set to auto-update "off" is still skipped. Cloud only.
+"Once a night" SHALL be durable: before the run the platform records the owner's local date in `user.night_update_ran_on` with a conditional write that only one gateway can win, and an owner whose recorded date is tonight is not run again, so a gateway deploy or restart inside the window (or two machines overlapping during a rolling deploy) never repeats the update or re-sends the summary (2026-11-15: a deploy at 12:52 UTC sent one owner the email twice).
+
+#### Scenario: A gateway restart inside the night window
+
+- **WHEN** the night run already ran for an owner tonight and the gateway restarts before 05:00 local
+- **THEN** the next sweep SHALL NOT run that owner again or send a second summary email
 
 #### Scenario: A pod is busy at night
 
@@ -2425,15 +2586,708 @@ It SHALL send the owner one summary email of what was updated and what was skipp
 - **WHEN** the account setting is off
 - **THEN** no pod of that account is updated without a click
 
+### Requirement: A failed automatic update is retried quietly; the owner is told only when Podway cannot fix it
+
+An AUTOMATIC update — the night run, the update-when-idle and update-when-ready sweeps, and the night
+bundle auto-apply — that fails SHALL record a quiet `update_deferred` pod event (meta: raw `error` for logs,
+plain `message`, `attempt`, `touched`; `kind: "bundle"` for a bundle) and SHALL NOT record `update_failed`,
+so it never raises a cockpit banner or failure line. An image update is "touched" once the provider reported
+its first stage (stopping); a failure before that left the pod running its old version. An untouched failure
+SHALL be retried ONCE more in the same run, after the batch (default 10 minutes later), and only when the pod
+is still eligible (idle, not held); later nights retry it naturally, because the pod is still behind. The
+pod is restarted after a failure only when the update touched it. (2026-11-30 01:12–01:24 UTC: 14 night
+updates died on `incus GET … timed out` on an overloaded box before any pod stopped, and each raised a
+critical "A pod update failed" banner with no action.)
+
+The owner SHALL get ONE email (an `update_attention` event records it; at most one per pod and issue per
+24 h) only when: automatic updates of a pod failed on 3 separate nights (failures within 12 h count as one
+night) with no `updated` since (`update-keeps-failing`; says the pod still runs the old version when the
+failures left it untouched; action: open the pod and click Update), or any failed update (automatic or the
+owner's) left the pod off because the restart after it failed (`update-left-pod-off`; action: restart it
+from Settings). Self-host without a mail sender records the event only.
+
+A failed restart is NOT proof the pod is off: a busy box often brings it up minutes later, and a timed-out
+update may roll back or finish on its own. The control plane SHALL look again 10 min later and send
+`update-left-pod-off` only when the provider reports the pod not running or its agent unreachable; when it
+cannot ask the provider it sends nothing. Two failure paths racing for the same pod SHALL send at most one
+email (an in-flight guard around the 24 h check). (2026-12-01: 12 owners, customers included, were told
+"did not start again" while every one of those pods was running; one pod got two emails in the same second.)
+
+An update the OWNER started that fails records `update_failed` with the same meta. The cockpit SHALL show
+only plain words for it (`meta.message`; never the raw provider error), SHALL NOT show its banner once a
+later `updated` event exists, and the cockpit's failure line SHALL ignore a dismissed `update_failed` and
+one followed by any later update or resize event.
+
+#### Scenario: The box is overloaded during the night run
+
+- **WHEN** a pod's automatic update fails before the pod was stopped
+- **THEN** the pod keeps running its old version, an `update_deferred` event is recorded, no banner shows,
+  and the update is tried once more after the batch
+
+#### Scenario: Three failed nights
+
+- **WHEN** a pod's automatic update has failed on 3 nights with no success between
+- **THEN** the owner gets one email that the pod still runs the old version, with one action (Update)
+
+#### Scenario: A failed update leaves the pod off
+
+- **WHEN** an update fails after it stopped the pod, the restart after it fails, and 10 min later the
+  provider still reports the pod not running (or its agent unreachable)
+- **THEN** the owner gets one email to restart the pod from Settings
+
+#### Scenario: The restart failed but the pod came up
+
+- **WHEN** the restart after a failed update throws (`guest agent not ready after start`, a timed-out
+  update that rolled back) and the re-check finds the pod running with its agent reachable
+- **THEN** no email is sent
+
+### Requirement: A running job holds automatic updates
+
+A pod that reports an active **update hold** (`updateHolds` in its live signals: a `podway hold`, or a
+scheduled background job that is running) SHALL NOT be updated by the bulk idle update, the night run,
+or the update-when-ready sweep, however idle its agent is; a hold whose `until` has passed does not count,
+and a pod on an image that reports no holds is judged as before. The night email SHALL list a held pod
+with the hold's reason ("had a job running (…)") and retry it the next night. The owner's manual Update
+SHALL still work on a held pod, but its confirm SHALL warn with the job's reason and how long it has held
+("A job is running: <reason>, held 1h40m. Updating restarts the pod and stops it.") in place of the
+generic interrupt warning. (afisha crawler, 2026-10-28: its nightly crawl was killed by update restarts
+while the agent sat idle.) Edition parity: the field is optional; self-host passes it through when the
+pod reports it and has no night run.
+
+#### Scenario: An idle pod with a running job at night
+- **WHEN** the night run finds a behind pod whose agent is idle past the dwell but which reports an active hold
+- **THEN** it SHALL NOT update the pod, and the email SHALL name the pod and the hold's reason
+
+#### Scenario: An expired hold
+- **WHEN** the pod's only hold has an `until` in the past
+- **THEN** the pod SHALL be eligible exactly as if it had no hold
+
+#### Scenario: The owner updates a held pod by hand
+- **WHEN** the owner clicks Update on a pod with an active hold
+- **THEN** the confirm SHALL name the running job and how long it has held, and confirming SHALL update the pod
+
+### Requirement: A busy pod's agent is asked to get ready, and updates at its own safe point
+
+**Off by default (owner, 2026-10-20):** this path runs only when `PODWAY_UPDATE_WHEN_READY=1` on the
+gateway. The afisha crawler's agent said "ready" while a nightly crawl ran inside its own service, and the
+update killed the crawl two nights running; with the path off, a busy pod is skipped at night, as before.
+
+When the night run cannot update a behind pod because its agent is busy (auto-update on, running, not
+driven by T3), the platform SHALL type ONE request into that agent — once per target image, recorded as
+an `update_requested` pod event — that SHALL say the update erases everything outside the home folder
+(naming /tmp), and ask it, at its next safe point, to move every file it still needs into ~ and commit open
+work, write its handoff note, and only then create `~/.podway/update-ready` (plain `touch`, so a pod on any image can answer), and to wait if its
+owner is talking with it. A sweep every 15 minutes, all day, SHALL update a pod whose ready file is newer
+than the request (event `update_when_ready`). The night email SHALL say the busy pods' agents were asked,
+and list pods updated since the last email because their agent was ready. A pod never asked is never
+updated by a stray ready file. (Owner, 2026-10-18: always-busy pods never went idle at night, so they
+never updated. The first request text did not mention /tmp, and the afisha crawler's agent lost its
+uncommitted work there in the update, 2026-10-19.)
+
+#### Scenario: An always-busy pod
+- **WHEN** the night run skips a busy pod that is behind
+- **THEN** its agent SHALL get the request once, and the pod SHALL update within 15 minutes of the agent
+  creating the ready file
+
+#### Scenario: A ready file older than the request
+- **WHEN** the ready file predates the request (e.g. left from an earlier update)
+- **THEN** the pod SHALL NOT be updated
+
 ### Requirement: Google Ads measures sign-ups on cloud
 
 On cloud, every page SHALL load the Google Ads tag (`AW-18501280601`) through the existing Google tag, with
-Google's advertising storage granted by default (owner decision, 2026-10-14: not consent-gated), while
-analytics storage stays behind the cookie Accept. The dashboard SHALL fire one `sign_up` event for an account
-less than 15 minutes old, at most once per browser (`pw_signup_sent` cookie). The cookie policy SHALL say this.
+Google's advertising storage, like analytics storage, denied until the cookie Accept (owner, 2026-11-23); before
+Accept the tag sends only cookieless Consent Mode signals. The dashboard SHALL send sign-up measurement only for
+the session that created the account (session started within 60 s of the account, at most 24 h ago) —
+never for a returning sign-in — with GA `method` from the account's provider (`github` / `google` /
+`email`). Because the post-sign-up landing is a full page load on which the Google tag loads AFTER the
+page's effects, the dashboard SHALL wait for the tag before sending, and SHALL mark each event sent (per
+account, per browser) only once it was actually sent: the Google Ads sign-up conversion as soon as the tag
+is up (cookieless until Accept), and GA `sign_up` only once analytics consent is granted (retried on Accept and on later loads within
+the 24 h). The cookie policy SHALL say this. A successful "Create my pod" SHALL send one `pod_created`
+event (with the environment), likewise only with analytics consent, so the GA digest can count created
+pods next to sign-ups (2026-10-19). No GA event is sent without analytics consent.
 Self-host loads no Google tag.
 
 #### Scenario: A new account's first dashboard page
 
-- **WHEN** an account created minutes ago opens any dashboard page
-- **THEN** one `sign_up` event is sent and the browser is marked so it is not sent again; an older account never sends it
+- **WHEN** a visitor who accepted analytics finishes sign-up and lands on the dashboard
+- **THEN** exactly one `sign_up` (with `method`) is sent once the Google tag has loaded, and not again on later pages
+
+#### Scenario: No consent, or a returning sign-in
+
+- **WHEN** the visitor has not accepted analytics, or signs in to an account they created earlier
+- **THEN** no `sign_up` is sent (a not-yet-consented sign-up stays queued until they accept)
+
+### Requirement: The set-up screens show one step at a time under the step bar
+
+After "Create my pod", the cockpit SHALL show the set-up as wizard screens (create-wizard-v1, owner
+2026-10-18): the step bar on top (Name it · Build · Connect · Start · Ready), "Delete pod" on the
+"← Dashboard" row (right; see "Set-up offers another AI account instead of deleting the pod"), no status chip and no "active …" line in the header, and ONLY the
+current step — its title, a one-line hint with the time, and its content: "Build your pod" (build
+progress), "Connect your Claude account" (Codex: "Connect your ChatGPT account"; the Connect steps), and
+"Open it in the Claude app" (Codex: "Start Codex"; turning on Remote Control). Completed steps are shown
+only in the step bar, never as content. When the pod is ready, the page gives way to the ready cockpit,
+whose agent card holds "Open in Claude".
+
+#### Scenario: Connecting after the build
+- **WHEN** the pod is built and waits for the sign-in
+- **THEN** the page shows the step bar and only "Connect Claude" with its steps — not the
+  finished build step
+
+### Requirement: Connecting Claude is one component with two steps in place
+
+Every Claude sign-in SHALL render one component (`ConnectAgent`): the set-up page, the sign-in / reconnect
+wizard (agent-card Reconnect, Sign in again, expired or needs-login). It renders its
+own title. Step 1: eyebrow "Step 1 of 2" on set-up (none on a reconnect), title "Connect Claude" (reconnect:
+"Sign in to Claude again"), "Uses your Claude Pro or Max plan." with
+"Pro or Max" linking to Claude's plans, ONE primary "Sign in with Claude ↗" that opens the sign-in link in a new
+tab, three short lines ("Sign in and tap Authorize", "Copy the code Claude shows", "Come back to this tab"), and
+"Other ways to connect: Claude Team / Enterprise". Once the link was opened (remembered per pod/link for the
+browser session, so a reload resumes), the same place SHALL switch to step 2, moving focus to its title: "Paste
+your code", "Copied the code on claude.ai? Tap Paste.", ONE primary "Paste code" that reads the clipboard inside
+the click, trims it, fills the box and submits at once, then "or type it" and the code field (Enter, or a small
+"Connect" once text is present), and "No code yet? Open Claude again ↗". When the clipboard can't be read
+(denied, empty, in-app browser) it SHALL say "Couldn't read the clipboard. Type or long-press to paste the code
+below." (aria-live) and focus the field; without the clipboard API the Paste button is hidden. Each Paste
+press SHALL send `agent_signin_paste_clicked` with `ok` and `reason`. After the code is sent the step shows
+"Code sent. Connecting Claude…"; when the sign-in lands, set-up shows "✓ Claude connected". Wrong-code
+handling SHALL work as before (a new link returns to step 1 with "That code didn't work"). The Codex variant
+shows (1) copy the code, (2) open OpenAI's device page, (3) the page continues by itself.
+
+#### Scenario: Opening the link
+- **WHEN** the owner taps "Sign in with Claude"
+- **THEN** the step switches in place to "Paste your code" with focus on its title
+
+#### Scenario: Pasting the code
+- **WHEN** the owner copied the code on claude.ai and taps "Paste code"
+- **THEN** the trimmed code reaches the pod without another press
+
+#### Scenario: The clipboard is blocked
+- **WHEN** reading the clipboard fails
+- **THEN** the error shows and focus moves to the code field
+
+#### Scenario: The paste is clearly not a code
+- **WHEN** the owner pastes or types fewer than 10 characters into the Claude code box (a real code is about
+  90; Senkat sent 3, 2026-11-10)
+- **THEN** the box SHALL NOT send it and SHALL say "That isn't the code. Copy the whole code Claude shows, then
+  paste it here."
+
+#### Scenario: Reconnect uses the same steps
+- **WHEN** the owner reconnects a pod's Claude
+- **THEN** the same two steps show, titled "Sign in to Claude again", with no step count
+
+### Requirement: Team and Enterprise help opens from the sign-in step
+
+The Connect steps SHALL end with "Other ways to connect: Claude Team / Enterprise" (no Codex — see the
+next requirement). "Claude Team / Enterprise" SHALL
+open a window titled "Team or Enterprise account?" that says Remote Control is off on those plans until an
+Owner turns it on, and lists: (1) an Owner opens Claude Code admin settings (a button to
+claude.ai/admin-settings/claude-code), (2) they switch on Remote Control, (3) come back and sign in, or, if
+already signed in, click Restore on the Claude card. It SHALL offer "Copy link" for a non-Owner to send,
+say a personal Claude Pro or Max account works right away, and link Anthropic's Remote Control guide.
+
+#### Scenario: A Team user opens the help
+- **WHEN** the owner clicks "Claude Team / Enterprise"
+- **THEN** the window shows the three steps, the admin-settings button, and "Copy link"
+
+### Requirement: An app pod opens on its running app; Claude is optional
+
+On cloud, a pod from a `kind: app` environment SHALL have no Connect step (owner, 2026-11-10: users who
+came for an app left at the agent sign-in). Its step bar SHALL read Name it → Build → Ready; it SHALL stay
+on Build until the pod runs and then open the cockpit, not the set-up screens. While Claude was never
+signed in, the cockpit SHALL lead with the first-minute checklist (owner picked variant A, 2026-11-29; see
+the scenario below), whose optional AI admin card's "Connect Claude…" opens the same 2-step Claude connect every
+sign-in uses. The Claude agent card SHALL read "Not connected · Optional"
+with a neutral dot, never a warning, and the header SHALL show no agent-activity chip next to the pod name. A login that existed and was lost keeps the normal reconnect state.
+No copy on this page SHALL say Claude provides the backups, checks or weekly safe updates: they run without it.
+A "start from scratch" pod and self-host keep the Connect step.
+
+#### Scenario: A new owner creates a listmonk pod
+- **WHEN** the pod finishes building on cloud and Claude is not signed in
+- **THEN** the cockpit shows "Your listmonk is ready", "Open listmonk ↗" and the optional AI admin card, with no Connect step
+
+#### Scenario: A scratch pod
+- **WHEN** a new owner creates a pod from "Start from scratch"
+- **THEN** the set-up screens show the Claude Connect step as before
+
+#### Scenario: The app generated its admin sign-in
+- **WHEN** the env marks a `generate: true` secret as the app's first sign-in (`signIn: { user: admin }`,
+  or `signIn: {}` for a password or token alone)
+- **THEN** step 2 "Sign in as <user>" SHALL show "Sign in as **<user>**" (or "Sign in with this
+  password/token") with a masked value and "Reveal" + "Copy" buttons, which call the Secrets tab's own
+  owner-gated reveal action (each fetch audited as `secret_revealed`; the value is kept in memory only).
+  An app with no generated sign-in shows step 2 "Create your admin account".
+
+#### Scenario: An older app pod has no stored sign-in secret
+- **WHEN** the env declares the generated sign-in but THIS pod has no value stored for that secret (it was
+  created before the app generated it)
+- **THEN** the landing SHALL NOT show the sign-in line (its Reveal could only fail) and step 2 reads "Create
+  your admin account". The page reads only whether the secret is set, never its value
+
+#### Scenario: The first minute on a new app pod
+- **WHEN** the owner opens an app pod's cockpit and Claude was never signed in
+- **THEN** it SHALL show "Running", "Your <app> is ready" with three steps, each with a checkbox: 1 "Open your
+  <app>" (the Open button, which ticks it), 2 "Sign in as <user>" (the generated sign-in; Reveal or Copy
+  ticks it) or "Create your admin account", 3 the app's first in-app action (`lib/host-pages.ts`
+  `firstStep`, e.g. listmonk "Add your mail settings", Uptime Kuma "Add your first monitor"; otherwise
+  "Change the admin password" or "Bookmark your link"); ticks persist per pod per browser
+  (`localStorage pw-first-min:<slug>`). Under the steps, for an app with AI admin jobs (`lib/app-jobs.ts`:
+  listmonk, Uptime Kuma, Ghost, Paperless-ngx, Actual Budget, Glance, changedetection.io, OpenClaw), a card
+  "Your AI admin, for the jobs that take an evening" (owner picked variant A, 2026-12-06) SHALL list three
+  quoted jobs, each with "You give it: …" (never a file upload: "paste it, or a share link"), then
+  "Connect Claude…" and, when the pod can run Codex, "Connect ChatGPT…" (the same connect flows), the line
+  "Needs your own paid plan: Claude Pro or Max, or ChatGPT Plus, Pro or Business." (Claude only without
+  Codex), "Your <app> works the same without it." and the app's own note if any (OpenClaw: its replies
+  still use its model key). Once Claude or Codex is signed in the card SHALL read "Your AI admin is
+  connected" with the jobs as copyable prompts and no Connect buttons. An app with no jobs shows no card.
+  Analytics: `app_ai_card_view {app, signed_in}`, `app_ai_connect_click {app, agent}`. Last, a quiet strip
+  "Already running for you": the 5-minute app check with restart + email (only while Watch app is on),
+  nightly encrypted off-site backups (7 daily + 4 weekly), safe weekly updates with a restore point and
+  rollback (only while Automatic app updates is on).
+
+#### Scenario: The first-minute view while the app is not answering yet
+- **WHEN** the app pod's cockpit shows the first-minute checklist and the pod reports nothing listening on
+  the app port (the same `getPodAppListening` probe the preview card uses, polled every 10 s)
+- **THEN** instead of "Running" it SHALL show a spinner status line (`role="status"`) "Your app is starting…"
+  and the heading "Your <app> is almost ready", keeping the three steps; once the app answers it SHALL
+  flip back to "Running" / "Your <app> is ready" without a reload. It SHALL NOT show the dev-server
+  advice "Nothing is serving the preview yet". Restart app stays on the Admin tab.
+
+### Requirement: The dashboard card of an app pod opens its app
+
+On cloud, the dashboard card of a `kind: app` pod whose Claude was never signed in SHALL NOT read as
+onboarding (owner, 2026-11-17): no "Setup" chip, no "Last step: connect your Claude account." ribbon and no
+"Finish setup"/"Cancel". Once its app answers on :3000 it SHALL show the normal running state (the
+lifecycle "Running" badge), one quiet line "Claude · optional, not connected", and the preview button
+labelled "Open <app> ↗" (primary when there is no Claude session to open, otherwise outline). While the app
+has not come up yet the chip SHALL read "Setting up" and the card keeps "Finish setup"/"Cancel". A critical
+issue or a requested secret still shows its ribbon. Agent-first pods (start from scratch, a BYO project)
+and self-host keep the onboarding card.
+
+The onboarding card's "Cancel" SHALL ask first (the canonical `useConfirm`): "Delete this pod?" / "Its app
+and data are removed." with a destructive "Delete pod" and "Keep it".
+
+#### Scenario: A listmonk pod without Claude on the dashboard
+- **WHEN** the owner opens the dashboard and their listmonk pod runs with Claude not connected
+- **THEN** its card shows "Running", "Claude · optional, not connected" and "Open listmonk ↗", not "Finish setup"
+
+#### Scenario: Cancel on a pod in setup
+- **WHEN** the owner taps "Cancel" on a card in setup
+- **THEN** a confirm asks "Delete this pod?"; "Keep it" keeps the pod and "Delete pod" deletes it
+
+### Requirement: Set-up offers Claude only; Codex is added later
+
+On cloud, sign-up and set-up SHALL offer Claude only (owner, 2026-11-10: the Codex device code lost 2 of 3
+new users who picked it). The create wizard SHALL show no agent picker when only one agent is offered and
+say "Your pod runs Claude Code. You can add Codex later from your pod's page."; the Claude Connect step
+SHALL offer no switch to Codex; the set-up delete confirm SHALL offer no "Use Codex instead". Codex SHALL
+be added only from the cockpit's agent cards ("Enable Codex…"), after the pod exists. Existing Codex-primary
+pods keep their Codex Connect steps. Self-host keeps its full agent choice at create (its provider cannot
+add an agent later, so dropping Codex there would remove it entirely).
+
+The top-right set-up action SHALL read "Delete pod" (muted, destructive on hover). Its confirm (the
+canonical `useConfirm`) SHALL read "Delete this pod?" / "It removes the pod and everything on it." with a
+destructive "Delete" and "Cancel".
+
+#### Scenario: A new owner creates a first pod
+- **WHEN** a new owner opens the create wizard and then the Connect step on cloud
+- **THEN** no Codex choice is shown anywhere in set-up, and Claude's Connect steps are the only way on
+
+#### Scenario: Adding Codex later
+- **WHEN** the owner clicks "Enable Codex…" on the pod's agent cards
+- **THEN** Codex is added and its sign-in starts, as before
+
+#### Scenario: Deleting from set-up
+- **WHEN** the owner clicks "Delete pod" then "Delete"
+- **THEN** the pod is deleted and the owner returns to the dashboard; Cancel or Escape keeps it
+
+### Requirement: Custom-domain record Names are relative to the real DNS zone
+
+The domain wizard SHALL show each DNS record's Name relative to the zone the owner manages at their DNS
+provider. The zone SHALL be found from DNS (the first name, walking up from the hostname, that has NS
+records), not guessed from the last two labels, so multi-label endings such as `co.il` and `co.uk` work.
+When DNS gives no answer, the last two labels are the fallback.
+
+#### Scenario: A co.il subdomain
+- **WHEN** the owner adds `crm.ogo.co.il`, whose zone is `ogo.co.il`
+- **THEN** the CNAME Name reads `crm` and the TXT Name reads `_podway-challenge.crm`
+
+### Requirement: The domain wizard shows progress per record and per step
+
+While a custom domain is not live, the wizard SHALL re-check its records every 15 seconds and show:
+three steps (address record, ownership, HTTPS certificate), a Found / Not found status on each record,
+where a misplaced TXT record was found when the owner typed a wrong Name, and when the last check ran.
+When both records are found, the wizard SHALL confirm the domain at once, so the HTTPS step starts
+without waiting for the background poller. There is no manual re-check button.
+
+A `pending` domain (new, records not visible yet) SHALL read as waiting, never red: the wizard shows a
+spinner line "Waiting for DNS… This usually takes a few minutes. We check again automatically." and its
+missing records/steps read "Not found yet" in neutral; the Settings row shows a neutral "Waiting for DNS"
+tag. Only an `error` domain shows red: the wizard shows its error (the reason and the fix) in a red box and
+"Not found" on the missing records, and the row shows "Needs attention" with that error. Above the record
+cards the wizard SHALL say why these record types: a subdomain (`pod.example.com`) needs a CNAME named
+`pod`, not an A record; a root domain needs A (and AAAA) records named `@` and can't use a CNAME.
+
+The button that removes a domain SHALL read "Cancel setup" before the domain is live and "Disconnect
+domain" after, and SHALL ask to confirm, saying that the records stay at the owner's DNS provider.
+
+#### Scenario: A TXT record at the wrong name
+- **WHEN** the owner's TXT challenge is at `_podway-challenge.crm.ogo.ogo.co.il`
+- **THEN** the TXT record shows "Not found" and names the place it was found, with the right Name
+
+#### Scenario: A domain added a minute ago
+- **WHEN** the owner adds `pod.example.com` and has not created the records yet
+- **THEN** the wizard shows "Waiting for DNS…" and "Not found yet", with nothing red
+
+### Requirement: The night run also applies the current app bundle (fast-ship-loop, off until configured)
+
+When `PODWAY_BUNDLE_BASE_URL` AND `PODWAY_BUNDLE_AUTO_APPLY=1` are set on the gateway (the base URL alone
+says where pods fetch bundles; auto-apply is its own switch, off by default — 2026-11-03) and a bundle is
+current, the night auto-update SHALL,
+after its image step, apply the current app bundle to the owner's pods whose IMAGE is current and whose
+bundle is behind (`bundleBehind`, below; an image older than the bundle's `requiresImageMin` is left to
+the image update).
+
+`bundleBehind` is ONE rule for every bundle path — the night run, the image update's follow-on bundle,
+the cockpit Quick update offer and click, the bulk update, and the admin test route. A pod is behind a
+bundle ONLY when the bundle's VERSION is higher than the newest code the pod runs: the higher of its
+image's version and the version of the bundle it reports, compared as numbers (0.8.99 < 0.8.100). Bundle
+ids only say "different": an image carries its own newer baked bundle, so on 2026-11-18 an id-only rule
+put current bundle 0.8.116 onto 34 pods on images 0.8.122/0.8.123 — a downgrade. Any version that is
+unknown (the bundle's, the pod image's, or the pod's reported bundle's) means NOT behind: no apply. No
+path SHALL apply an older bundle over newer code; the admin test route refuses (409) a named bundle that
+is not newer than the pod's code. It SHALL use exactly the image auto-update's
+eligibility (running, auto-update on, no T3, no update hold, idle for the dwell, not busy) and its
+concurrency. A pod behind the pinned image SHALL get only the image update. Pods it applied to count as
+updated in the night summary. Without both settings the night run is unchanged.
+
+Every bundle update (the night run, the owner's Update click, the admin test route) SHALL take one per-pod
+guard first: a pod that is already updating, by image or by bundle, is skipped by the night run and the
+Update click is refused with "This pod is already updating." So a pod is never switched twice at once.
+
+#### Scenario: Two updates of one pod overlap
+- **WHEN** a night sweep is switching a pod and a second sweep, or the owner's Update click, reaches it
+- **THEN** the second one does not switch it: the sweep skips it and the click shows "This pod is already updating."
+
+#### Scenario: An idle pod on the current image
+- **WHEN** a new bundle is current and an idle pod with auto-update on runs the current image
+- **THEN** the night run switches it to the bundle and stores the bundle it now runs
+
+#### Scenario: An older current bundle and a newer image
+- **WHEN** the current bundle is 0.8.116 and a pod runs image 0.8.123 (with its own baked bundle, or with
+  bundle 0.8.116 already applied)
+- **THEN** the pod is not behind: the night run applies nothing and the cockpit offers no Quick update
+
+#### Scenario: A newer current bundle
+- **WHEN** the current bundle is 0.8.125 and a pod runs image 0.8.123
+- **THEN** the pod is behind and the night run (or a Quick update) applies 0.8.125
+
+#### Scenario: A version that cannot be read
+- **WHEN** the pod's image or reported bundle is not recorded, or a version is missing
+- **THEN** the pod is not behind and nothing is applied
+
+#### Scenario: A held or auto-update-off pod
+- **WHEN** a pod's updates are on hold, or its auto-update is off
+- **THEN** the night run does not apply the bundle to it
+
+### Requirement: One Update button for quick and full updates (owner-approved UI, 2026-11-02)
+
+The cockpit Software row SHALL keep ONE Update button and its existing text ("Update available ·
+<from> → <to> — <summary>"); bundle and image releases share one version number. When the pod's image
+is current and only its app bundle is behind (and the image meets the bundle's `requiresImageMin`), the
+update is QUICK; otherwise it is FULL. The update dialog SHALL show one extra row under "Updates to":
+`Type` → "Quick · about 1–2 minutes" (success tint) or "Full restart · about 1 minute" (warning tint). Its
+footer note SHALL be: a running job's hold warning when one is active; else for a quick update the
+success-tinted "Your apps keep running. Claude and Codex restart and resume where they left off."; else
+the session-interrupt warning. The confirm button reads "Update". The click SHALL pick the path
+server-side from the same rule (`updatePodImage` → `startPodBundleUpdate` or `startPodImageUpdate`); a
+quick update reports progress and failure through the same `updatingSince` / `updated` / `update_failed`
+contract as an image update. A finished image update clears the pod's recorded bundle (the new image runs
+its own). Quick updates are offered only when the gateway serves bundles (`PODWAY_BUNDLE_BASE_URL`) and
+never on self-host. A quick update's "What changes" list SHALL show every shipped bundle (current or
+superseded, never a candidate or retired one) newer than what the pod runs, up to the target, newest
+first; each line of a multi-line list SHALL say "Quick" or "Image". The pod card SHALL show the same
+"Update available" tag for a quick update as for an image update. The `<from>` and `<to>` versions (and the
+bulk modal's "Updates to" version) SHALL name the NEWER of the image's version and the bundle's
+(`releaseVersion`): a bundle older than the image under it never names the release, and a full update's
+target counts the current bundle only when it is newer than the target image.
+
+#### Scenario: A bundle-only update
+- **WHEN** the pod runs the current image and an older bundle
+- **THEN** the row offers one Update; its dialog says "Quick · about 1–2 minutes" and the calm note, and the
+  click switches the bundle in place
+
+#### Scenario: A pod several bundles behind
+- **WHEN** the pod runs image 0.8.78 and bundles 0.8.81, 0.8.84 and 0.8.85 shipped since
+- **THEN** "What changes" lists 0.8.85, 0.8.84 and 0.8.81, and its pod card shows "Update available"
+
+#### Scenario: An older bundle on a newer image
+- **WHEN** the pod runs image 0.8.123 with bundle 0.8.116, and the pinned image is 0.8.124 with current bundle 0.8.116
+- **THEN** the row reads "Update available · v0.8.123 → v0.8.124 — …", never "v0.8.116 → v0.8.116"
+
+#### Scenario: An image update
+- **WHEN** the pod is behind the pinned image
+- **THEN** the dialog says "Full restart · about 1 minute" with the session-interrupt warning, and the click
+  starts the image update
+
+### Requirement: Pod progress is an ordered step log that never goes backwards
+
+Each image update, resize and quick update SHALL be recorded as one operation with a fixed, ordered
+list of steps for its kind. A step SHALL only move forward (pending, active, then done, skipped or
+failed), and a write for an earlier step SHALL be ignored. The progress screen SHALL render that log:
+each step's state, its duration, and, for a skipped or failed step, the reason in plain words.
+
+An image update's last step SHALL be "Latest app files": when a current app bundle exists that the new
+image can take (`bundleBehind`, incl. `requiresImageMin`), it SHALL be applied right after the recreate,
+inside the same operation, so one Update ends fully current (owner, 2026-11-05: a bulk image update left
+3 pods showing "Update available" again). The step is skipped ("already current") when there is none. A
+failed switch SHALL NOT undo the image: the update still ends ok, the step reads skipped with a reason,
+and the pod then offers its Quick update. The update dialog for a full update SHALL name that final
+version in "Updates to" and list the bundles after the image (marked Quick) above the image builds.
+
+#### Scenario: An image update ends on the current bundle
+- **WHEN** a pod behind the image is updated and a current bundle exists
+- **THEN** it ends on the new image AND that bundle, with "Latest app files" done, and shows no
+  "Update available"
+
+#### Scenario: The bundle switch fails after the image
+- **WHEN** the image update succeeds but the bundle switch fails
+- **THEN** the update still ends ok, "Latest app files" reads skipped with the reason, and the pod offers
+  the Quick update
+
+#### Scenario: Resize shows each real step in order
+
+- **WHEN** the owner resizes a running pod
+- **THEN** the screen shows Hand off, Snapshot, Stop, Resize the machine, Boot and Wait for the agent
+  in that order, and a step that is done never becomes active again
+
+#### Scenario: The hand-off always runs and shows its outcome
+
+- **WHEN** an update or resize starts on a running pod, even with an idle agent
+- **THEN** the agent is asked to hand off, and the Hand off step shows "Handoff written",
+  "Handoff skipped: <reason>" (no agent window, or its window is not accepting input), or
+  "Handoff timed out after 75 s", and the operation continues
+
+#### Scenario: Out-of-memory warning
+
+- **WHEN** the pod ran out of memory at least once in the last 24 hours
+- **THEN** the progress screen says how many times, with a hint that steps can be slow
+
+#### Scenario: A page loaded mid-operation shows the real steps at once
+
+- **WHEN** the owner opens or reloads the cockpit while an operation runs
+- **THEN** the first paint already shows the operation's steps (never a guessed stage first), and the
+  page renders without a hydration mismatch (clock-derived times appear once the page is live)
+
+#### Scenario: A quick update never looks like an image update
+
+- **WHEN** a quick (bundle) update runs
+- **THEN** the screen shows Download, Switch, Restart the agent and Wait for the agent, and does not
+  show "Handing off" or "new pod image"
+
+### Requirement: Pod operations end only when the agent is ready, within honest time budgets
+
+An operation SHALL be finished only when the pod's agent reports ready. Each step SHALL have a usual
+time and a hard cap. Past the usual time the screen SHALL say the step is taking longer than usual.
+Past the hard cap the step SHALL fail with a reason, and the operation SHALL fail or roll back; it
+SHALL NOT stay "updating" silently.
+
+#### Scenario: A slow stop
+
+- **WHEN** the Stop step runs longer than its usual time
+- **THEN** the screen says it is taking longer than usual, and still counts the elapsed time
+
+#### Scenario: An interrupted operation
+
+- **WHEN** Podway restarts while an operation is open
+- **THEN** the operation is marked interrupted with the pod's real state, and the owner sees that
+
+### Requirement: The reconciler does not report on a pod during its own operation
+
+While a pod has an open operation, the reconciler SHALL NOT change the pod's status or record
+status events for it, because the stop and start are part of the operation.
+
+#### Scenario: No false "suspended" during a resize
+
+- **WHEN** a resize stops the pod's machine
+- **THEN** no "suspended" or "back online" event is recorded for that stop
+
+### Requirement: One canonical app host
+
+The web app SHALL serve on `podway.io` only. It SHALL redirect `www.podway.io` and the old
+`podbay.cloud` / `www.podbay.cloud` to `podway.io`, keeping any port. `podway.cloud` and
+`www.podway.cloud` were retired on 2026-11-04 (no certificates, no DNS records, no redirect).
+
+#### Scenario: A retired host
+- **WHEN** a request arrives for `podway.cloud`
+- **THEN** the app does not redirect it (the host no longer resolves)
+
+#### Scenario: Nothing live names the retired domain
+- **WHEN** any non-comment line in `apps/`, `packages/`, `scripts/` or `environments/` (tests
+  excepted) names `podway.cloud`
+- **THEN** `apps/web/test/retired-domain.test.ts` fails — previews are `*.podway.site`, the gateway
+  `gw.podway.site`, the app `podway.io`
+
+### Requirement: A swipe opens the menu on a phone
+
+On phone widths, a horizontal swipe on any dashboard page that shows the menu button SHALL open the menu
+drawer (swipe right) or close it (swipe left), except on a pod's own pages, where the terminal and preview own
+horizontal gestures. A swipe counts only when it is clearly horizontal (more than 60 px, and more than twice
+its vertical travel). A touch that starts within 16 px of the left edge (the browser's back gesture), in a field,
+or in a block that scrolls sideways (code, tables, the terminal) SHALL NOT open the menu. With reduced motion,
+the drawer opens without the slide. The phone menu SHALL be a modal dialog named "Menu" on the shared Dialog
+primitive (QA F09): it moves focus inside when it opens, closes on Escape or a tap outside, and returns focus to
+the menu button. While the cookie bar shows, the dashboard shell and the phone menu SHALL be shortened by the
+bar's height (`--consent-h`), so the account menu is never under it (QA F10).
+
+#### Scenario: Swipe right on the pods list
+- **WHEN** the owner swipes right across the pods list on a phone
+- **THEN** the menu drawer opens, and a swipe left closes it
+
+#### Scenario: A swipe inside a code block
+- **WHEN** the owner swipes sideways inside a code block that scrolls sideways
+- **THEN** the menu stays closed
+
+
+### Requirement: An agent row shows one forward-only progress while it signs in, reconnects or restarts
+
+After a sign-in wizard finishes, after a restart, or after Retry, the agent's row in the Control tab SHALL show
+three compact steps — Sign in · Start · Connect — with check marks, instead of the agent's raw state, until the
+agent is Ready; then it SHALL collapse into the normal one-line row ("Ready · open it in the Claude app",
+"Ready · paired devices can reach this pod", or "Ready · remote control off (setup token)"). The steps SHALL
+only move forward within one operation, so a lagging poll never shows an earlier state or "couldn't be
+verified". While an operation runs, the row SHALL poll every 2 s and the pod header SHALL read "Starting".
+If the agent is signed in but not Ready 2 minutes later, the row SHALL show "Remote control didn't start"
+with one Retry button. The same pattern SHALL apply to Claude and Codex. At rest, an unverified remote
+control SHALL read as one calm line, "Ready · checking remote control". There SHALL be no separate
+"connected" pill beside the row (owner, 2026-11-12).
+
+#### Scenario: A signed-in agent whose window is a bare shell is not started (2026-12-01)
+- **WHEN** the pod reports an agent signed in but `exited` (its window fell to the PODWAY-AGENT-EXITED shell)
+- **THEN** its row SHALL read not running with a Start button, and the steps SHALL NOT tick Start (Codex showed
+  Start ✓ over a dead window on dedistock.com)
+
+#### Scenario: A pod too old to run Codex says Update (2026-12-01)
+- **WHEN** the pod reports `codex-runtime-missing` (its software has no Codex standalone build to install)
+- **THEN** the Control tab SHALL show one amber card, "Codex can't connect on this pod until the pod is
+  updated.", with an Update… button to Settings, and SHALL NOT also show "Codex stopped running — Podway could
+  not restart it on its own" for the same pod
+
+#### Scenario: A scheduled chat job held over an hour names itself (2026-12-02)
+- **WHEN** the pod reports `job-held` (a chat job held back over 60 minutes; its title is the pod's one line,
+  e.g. "Morning brief is waiting: Claude has an open question")
+- **THEN** the Control tab SHALL show one amber card with that line and the open-in-Claude button (podway ops:
+  the 07:30 brief sat 3 h behind an unanswered question with nothing on the dashboard naming it)
+
+#### Scenario: A Claude reconnect
+- **WHEN** the owner finishes a Claude reconnect and remote control takes a while to come back
+- **THEN** the row SHALL show Sign in ✓ · Start ✓ · Connect (in progress), never an earlier step or "couldn't be verified", and then "Ready · open it in the Claude app"
+
+#### Scenario: Remote control does not come back
+- **WHEN** the agent is signed in but not Ready 2 minutes after the sign-in
+- **THEN** the row SHALL show "Remote control didn't start" and a Retry button
+
+### Requirement: A new deploy never reloads a page the owner is using
+
+An open tab whose page came from an older deploy SHALL still be brought onto the new build (so it stops
+calling server actions the new build lacks), but it SHALL NOT reload while the owner is using it. The tab
+checks the server's build id when it becomes visible and every 5 minutes; on a difference it SHALL reload
+only when the tab goes hidden, or after 2 minutes with no input, no non-empty focused text field and no open
+dialog. Before reloading it SHALL save the scroll position (the dashboard scrolls `<main>`, not the window)
+for that URL, and after the reload restore it once the content is tall enough, unless the owner scrolls or
+types first. The cockpit tab survives because it lives in `?tab=`. Saving or sharing a secret and live
+status changes re-render in place (soft refresh) and SHALL NOT move the page (owner, 2026-11-16). A page with any
+field the owner has typed into (a real `input` event hit it) that is still on the page and still holds text
+SHALL NOT reload at all, hidden or not, until that text is saved or cleared: switching tabs to copy a secret's
+value lost the half-filled key name (owner, 2026-11-20). Comparing a field's value with its default does NOT
+detect this — React keeps a controlled input's value attribute equal to its value — so the first fix never
+held a reload (owner, 2026-11-22). Text the page itself filled in does not hold a reload.
+
+#### Scenario: A deploy lands while the owner works in the cockpit
+- **WHEN** the owner is scrolled down in the Secrets tab and the server reports a newer build
+- **THEN** the page SHALL NOT reload while they keep using it
+- **AND WHEN** they switch to another tab, it SHALL reload in the background and, on return, show the Secrets tab at the same scroll position
+
+#### Scenario: The owner switches tabs mid-way through adding a secret
+- **WHEN** the owner has typed a key name, switches to another tab to copy its value, and a newer build is reported
+- **THEN** the page SHALL NOT reload, and on return the typed key name SHALL still be there
+- **AND WHEN** they clear the field and switch away again, the stale page SHALL reload
+
+#### Scenario: Saving or sharing a secret, or a status change
+- **WHEN** the owner saves a secret, shares one with another pod, or the agent's activity changes while they are scrolled down
+- **THEN** the page SHALL NOT reload and the scroll position and tab SHALL stay where they were
+
+### Requirement: The pod page tells the truth through its lifecycle
+
+From the podway ops pod's live lifecycle test (2026-11-23):
+
+- **Free pod wording.** The cockpit learns whether billing ever charges for the pod (control-plane
+  `loadPodFree`, the same rule as the badge default: no card on file, or the account's free pod). The Resume
+  dialog SHALL say a free pod costs nothing ("It's your free pod, so there's nothing to pay"), a paid pod
+  that billing resumes at its monthly price, and self-host neither. The Resize dialog SHALL mark the pod's
+  current size "Current · free" for the free pod and "Current" otherwise.
+- **Restart app.** An app pod (env `kind: app`, either edition) SHALL offer "Restart app" in the Admin tab:
+  an outline button confirmed through `useConfirm`. It runs the app engine's `restart` when the pod's
+  `app-admin.sh` has one, else `docker compose restart <APP_SERVICE>` of the app's compose project, through
+  the provider `exec` channel doctor and app watch already use (cloud Incus and self-host Docker both
+  implement it; no pod-agent route, no image). It is owner-scoped, needs a running pod, records an
+  `app_restarted` event (meta `by: "owner"`), and a failure shows the output's last lines. A workspace pod
+  has no such row.
+- **Starting states.** While nothing answers on an app pod's port, the preview card SHALL say "Your app is
+  starting…" with a spinner, not the dev-server advice. While a pod is `waking` (resuming), the cockpit
+  SHALL be replaced by a full-page "Resuming…" state (the PodUpdating pattern), never the set-up wizard.
+  In an app pod's first 10 minutes, its Open link and preview SHALL say "First start can take up to a minute".
+- **Phones.** On a phone an empty preview state is a short strip (not the 220 px frame height), and a
+  `?tab=` link SHALL scroll the tab strip into view when it starts below the fold.
+- **Doctor.** The healthy doctor line SHALL say what is true about agents: "Pod healthy · no agent
+  connected" when none is signed in, "… agent connected …" when one is, and nothing about agents in the
+  operator view, which does not know.
+
+#### Scenario: Resuming an app pod
+- **WHEN** the owner resumes a suspended app pod and it is `waking`
+- **THEN** the page SHALL show "Resuming…" and SHALL NOT show the set-up wizard or its Delete pod
+- **AND WHEN** the pod answers, the cockpit SHALL come back by itself
+
+#### Scenario: A hung app
+- **WHEN** the owner taps Restart app on an app pod and confirms
+- **THEN** the app's service SHALL restart, the row SHALL say it restarted, and the pod's events SHALL hold `app_restarted`
+
+#### Scenario: A phone opens ?tab=admin
+- **WHEN** a 390×664 screen opens the pod page with `?tab=admin`
+- **THEN** the Admin tab SHALL be in view without scrolling by hand
+
+### Requirement: Agentic behavior has a wake schedule screen
+
+The cockpit's Control tab "Agentic behavior" dialog (both editions) SHALL offer the wake schedule screen and
+the single "Unanswered questions" choice described in `relentless/spec.md`. Weekday selection SHALL use the
+shared `components/ui/day-chips.tsx` primitive (toggle buttons with `aria-pressed`, Monday first). The
+dialog SHALL fit a 390 px phone without sideways scrolling.
+
+#### Scenario: Owner sets a weekday schedule
+- **WHEN** the owner picks the Weekdays quick pick, chooses "Pick the recommended option" and saves
+- **THEN** the row SHALL read "Unanswered questions: pick recommended after 10 min" and the stored setting
+  SHALL survive a reload
+
+### Requirement: Support chat from the sidebar
+
+On cloud, when `CHATWOOT_URL`, `CHATWOOT_WEBSITE_TOKEN` and `CHATWOOT_HMAC_SECRET` are all set, the dashboard
+sidebar SHALL show a "Support" item (lucide `MessageCircle`) directly above the account menu, on desktop and
+in the phone menu. Self-host (`PODWAY_EDITION=oss`) and an unconfigured cloud SHALL NOT show it, and its
+server action SHALL return nothing there. Chatwoot's SDK SHALL load only on the first click (no page pays
+for it before), with Chatwoot's own floating bubble hidden; the click SHALL open the chat window. The user
+SHALL be identified with `setUser(userId, { email, name, identifier_hash })`, where `identifier_hash` is
+HMAC-SHA256 of the user id keyed by `CHATWOOT_HMAC_SECRET`, computed on the server (the secret never reaches
+the browser), and the Chatwoot inbox SHALL require it, so one user can never open another's conversation.
+The only custom attribute sent is the user's pod count. Conversations, including images, are kept by the
+self-hosted Chatwoot on the "podway support" pod (support.podway.io); its bridge forwards each user message
+to the podway GTM pod, which answers directly until a conversation reaches the approval threshold (default
+7 messages) or a person is assigned — then its replies are saved as private notes for the owner to send.
+
+#### Scenario: A user opens support
+- **WHEN** a signed-in cloud user taps Support
+- **THEN** the chat window SHALL open with their verified identity, and a second tap SHALL reuse the loaded widget
+
+#### Scenario: Self-host
+- **WHEN** the edition is `oss`
+- **THEN** no Support item SHALL render and `supportChatSession()` SHALL return null

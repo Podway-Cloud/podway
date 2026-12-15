@@ -42,6 +42,16 @@ describe("buildReport", () => {
     expect(Buffer.byteLength(JSON.stringify(r))).toBeLessThanOrEqual(REPORT_MAX_BYTES);
     expect(r.bundle.startup).toContain("NOT RUNNING");
   });
+  it("a summary over 300 chars keeps its full text in detail", () => {
+    const long = `${"a".repeat(300)} TAIL-THAT-WAS-LOST`;
+    const r = buildReport({ summary: long, area: "cli", source: "agent" }, {}, [], "t");
+    expect(r.summary.length).toBeLessThanOrEqual(300);
+    expect(r.detail).toContain("TAIL-THAT-WAS-LOST");
+    const withDetail = buildReport({ summary: long, area: "cli", detail: "more", source: "agent" }, {}, [], "t");
+    expect(withDetail.detail).toContain("TAIL-THAT-WAS-LOST");
+    expect(withDetail.detail).toContain("more");
+  });
+
   it("an unknown area becomes 'other'", () => {
     expect(buildReport({ summary: "x", area: "bogus", source: "agent" }, {}, [], "t").area).toBe("other");
   });

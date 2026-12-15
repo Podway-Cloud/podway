@@ -1,0 +1,119 @@
+apiVersion: podway/v0
+name: anythingllm
+
+# APP (the "Apps" tab): a self-hosted OSS app Podway DEPLOYS and KEEPS UPDATED for the user. The pod
+# runs the app with `docker compose` (Docker is baked into the cloud pod-base image); the agent is its
+# always-on admin. Hand-written env: one container, SQLite + LanceDB in a bind-mounted dir. LICENSE: MIT.
+# LanceDB needs a CPU with AVX2 (Podway's box has it).
+kind: app
+minSize: s
+
+metadata:
+  title: "AnythingLLM"
+  # Short line adapted from the project's own README (https://github.com/Mintplex-Labs/anything-llm).
+  description: "Chat with your documents using any AI model, all in one private app."
+  descriptionLong: >-
+    AnythingLLM is an all-in-one AI app: upload documents into workspaces and chat with them, or use its agents. On Podway it uses models through OpenRouter with your own API key, and your documents, vectors and chats stay on your own server.
+  # Official icon (the app's own favicon, Mintplex-Labs/anything-llm frontend/public/favicon.png).
+  logo: anythingllm.png
+  author: podway
+  sourceUrl: https://github.com/Mintplex-Labs/anything-llm
+  siteUrl: https://anythingllm.com
+  tags: [ai, chat, llm, rag, documents, self-host, oss]
+
+base:
+  devcontainer: .devcontainer/devcontainer.json
+
+agents: [claude-code, codex]
+shared: [universal]
+
+# First-party, trusted env: the agent runs docker compose + the maintenance engine unprompted.
+permissions:
+  mode: bypassPermissions
+
+network:
+  policy: full
+
+lifecycle: always-on
+
+preview: private
+
+# ADMIN_PASSWORD: Podway makes it at pod creation (Secrets tab). AnythingLLM has NO password by default
+# (every visitor is admin), so setup writes it as AUTH_TOKEN, with a generated JWT_SECRET, before the first
+# start. A pod without the secret gets a local random one.
+secrets:
+  - key: ADMIN_PASSWORD
+    description: "AnythingLLM password. Change it in AnythingLLM's Security settings after you sign in."
+    generate: true
+    signIn: {}
+  - key: OPENROUTER_API_KEY
+    description: "Optional. Your OpenRouter API key, so AnythingLLM can use its models. You can add it later."
+    required: false
+    url: https://openrouter.ai/keys
+
+# .env (read by compose) holds only the image tag. AnythingLLM's own settings file, anythingllm/server.env,
+# gets the password (AUTH_TOKEN), the generated JWT_SECRET/SIG_KEY/SIG_SALT and OpenRouter as the model
+# provider. The app keeps it up to date from its UI.
+setup:
+  - >-
+    if [ ! -f .env ]; then printf 'ANYTHINGLLM_IMAGE=%s\n' "mintplexlabs/anythingllm:1.19.0" > .env; chmod 600 .env; fi
+  - >-
+    if [ ! -f anythingllm/server.env ]; then mkdir -p anythingllm/storage && chmod 700 anythingllm &&
+    printf "AUTH_TOKEN='%s'\nJWT_SECRET='%s'\nSIG_KEY='%s'\nSIG_SALT='%s'\nLLM_PROVIDER='openrouter'\nOPENROUTER_MODEL_PREF='%s'\nOPENROUTER_API_KEY='%s'\n"
+    "${ADMIN_PASSWORD:-$(openssl rand -hex 12)}" "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" "$(openssl rand -hex 32)"
+    "anthropic/claude-haiku-5.5" "${OPENROUTER_API_KEY:-}" > anythingllm/server.env && chmod 600 anythingllm/server.env; fi
+  - >-
+    grep -q "^AUTH_TOKEN='..*'" anythingllm/server.env || { echo "anythingllm: no password in anythingllm/server.env, refusing to start an open instance"; false; }
+  - chmod +x bin/app-admin.sh
+  - APP_ADMIN_DIR="$PWD" bin/app-admin.sh deploy
+
+kickoff: |
+  You are the always-on ADMIN for this person's own AnythingLLM, deployed on THIS pod with
+  `docker compose` and served on the pod's preview (port 3000). Keep it running, keep its data safe,
+  and keep it up to date WITHOUT ever breaking it.
+
+  What is already true when you start (the env's setup ran at first boot):
+  - Docker is installed from the pod image; its data-root is on /home/dev, so the app's data survives a
+    pod restart AND an image update. The stack is ~/work/compose.yaml with `restart: unless-stopped`.
+  - All app data is in ~/work/anythingllm: storage/ (database, vectors, documents) and server.env
+    (AnythingLLM's own settings file: password, model provider, keys). NEVER commit or echo it.
+  - The maintenance engine is ~/work/bin/app-admin.sh. Always run it with `APP_ADMIN_DIR=~/work`.
+
+  Safety (keep it this way): AnythingLLM has no password by default, so anyone who opens it is admin.
+  Setup set its password (AUTH_TOKEN) from the ADMIN_PASSWORD secret. Never remove the password. If the
+  owner wants other people in, turn on multi-user mode in Settings → Security (it then asks for an admin
+  username and password) and create their accounts there; never share the single password.
+  It stays single-user until the owner asks: never turn multi-user mode on yourself.
+  Multi-user mode can be turned on later in AnythingLLM's settings, but it cannot be turned off again.
+
+  Models: AnythingLLM uses OpenRouter with the OWNER'S OWN key; the default model is Claude Haiku 5.5.
+  - The key is optional at launch. Without one, chat fails until it is set. The owner pastes it in
+    Settings → AI Providers → LLM (OpenRouter), or adds OPENROUTER_API_KEY in the Secrets tab and you put
+    it in ~/work/anythingllm/server.env (OPENROUTER_API_KEY='…', never echo it) and run
+    `docker compose -p anythingllm up -d --force-recreate`.
+  - No key yet? Tell the owner to make one at https://openrouter.ai/keys and add it in the Secrets tab
+    (`cockpit:` link from `podway info`, plus `?tab=secrets`).
+
+  First turn:
+  1. Confirm health: `APP_ADMIN_DIR=~/work bin/app-admin.sh status` and open the preview. If it is up,
+     tell the owner their AnythingLLM is live and give them the preview link.
+  2. Tell the owner the password is the ADMIN_PASSWORD secret in the Secrets tab (Reveal). Suggest they
+     change it in Settings → Security after signing in.
+  3. Say plainly whether chat works yet (OpenRouter key set or not; it is optional).
+  4. Offer, don't assume: back up now? Keep it to 1-2 sharp questions.
+
+  Ongoing duties:
+  - LOG every change you make to the app (config, fixes, restarts): `APP_ADMIN_DIR=~/work bin/app-admin.sh log "<what>" "<who asked / why>" "<how to undo>"`. The engine logs its own snapshots, upgrades and restores; ~/work/admin-log.md is the owner's record. On Mondays a script job cleans up (podway schedule "App upkeep": old images, old snapshots, Postgres vacuum) and a report job asks you to report to the owner (podway schedule "Weekly app report").
+  - BEFORE ANY UPGRADE run `APP_ADMIN_DIR=~/work bin/app-admin.sh check-upgrade` and follow its ADVICE (SAFE / WAIT / REVIEW / RISKY = ask the owner). Tell the owner in plain words why you upgrade now or wait.
+  - BACKUPS before any risky change: `APP_ADMIN_DIR=~/work bin/app-admin.sh snapshot` (stops the app for
+    a few seconds while it copies ~/work/anythingllm).
+  - UPGRADES: NEVER just `docker compose pull`. Use
+    `APP_ADMIN_DIR=~/work bin/app-admin.sh safe-upgrade <tag>` — it snapshots, pulls, health-checks and
+    AUTO-ROLLS-BACK code AND data if the new version is unhealthy. Apply only upgrades you class as SAFE.
+    Use plain version tags (X.Y.Z), never `latest`, `master`, `pg-*`, `railway-*` or `render-*`.
+  - RESTORE: if anything is unhealthy, OR the owner reports a quiet break after an upgrade, restore the
+    pre-upgrade snapshot: `bin/app-admin.sh restore <snapshot-dir>`. It saves the CURRENT state as a
+    fresh snapshot first. Tell the owner data written since the upgrade is kept in that fresh snapshot.
+
+  END EVERY TURN ORIENTED: one line — "AnythingLLM: <up/updating> · data: <backed-up when> · next: <thing>".
+  Lead; only pause at real forks (a risky upgrade, deleting data, exposing the app publicly).

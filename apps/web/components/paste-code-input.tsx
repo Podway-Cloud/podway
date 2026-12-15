@@ -22,6 +22,8 @@ export function PasteCodeInput({
   submittedLabel = "Sent ✓",
   placeholder = "Paste the code here",
   disabled = false,
+  hideSubmit = false,
+  hidePasteIcon = false,
 }: {
   value: string;
   onChange: (v: string) => void;
@@ -33,6 +35,10 @@ export function PasteCodeInput({
   placeholder?: string;
   /** Submit blocked (e.g. the sign-in link wasn't opened yet). */
   disabled?: boolean;
+  /** The caller renders its own submit (ConnectAgent's numbered "Connect" step). Enter still submits. */
+  hideSubmit?: boolean;
+  /** The caller shows its own "Paste code" button (ConnectAgent), so drop the in-field icon. */
+  hidePasteIcon?: boolean;
 }) {
   return (
     <div className="mt-2 flex flex-col gap-2">
@@ -44,9 +50,9 @@ export function PasteCodeInput({
           placeholder={placeholder}
           autoComplete="off"
           spellCheck={false}
-          onKeyDown={(e) => e.key === "Enter" && onSubmit()}
+          onKeyDown={(e) => e.key === "Enter" && !disabled && onSubmit()}
         />
-        <button
+        {!hidePasteIcon && <button
           type="button"
           aria-label="Paste from clipboard"
           title="Paste from clipboard"
@@ -61,9 +67,9 @@ export function PasteCodeInput({
           className="absolute right-1.5 top-1/2 inline-flex size-7 -translate-y-1/2 items-center justify-center rounded-md text-muted-foreground hover:bg-surface-3 hover:text-foreground"
         >
           <ClipboardPaste className="size-4" />
-        </button>
+        </button>}
       </div>
-      <Button
+      {!hideSubmit && <Button
         variant="outline"
         className="self-start"
         onClick={onSubmit}
@@ -71,7 +77,7 @@ export function PasteCodeInput({
       >
         {submitting ? <Loader2 className="mr-1 size-3.5 animate-spin" /> : null}
         {submitted ? submittedLabel : submitLabel}
-      </Button>
+      </Button>}
     </div>
   );
 }

@@ -1,11 +1,10 @@
 import { betterAuth } from "better-auth";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
+import { passkey, getAuthenticatorName } from "@better-auth/passkey";
 import { createNeonDb, createAppDb, schema, eq } from "@podway/db";
-import { notifySignup, sendNewAccountEmail, sendNewRequestEmail } from "./notify.js";
-import { mintActionToken } from "./action-token.js";
+import { notifySignup, sendNewAccountEmail } from "./notify.js";
 
 export * from "./notify.js";
-export * from "./action-token.js";
 export * from "./bridge-token.js";
 
 /**
@@ -31,7 +30,6 @@ export interface AuthEnv {
   /** "oss" ⇒ the self-host edition: email+password login (no GitHub OAuth). */
   PODWAY_EDITION?: string;
   /** "1" restores the cloud sign-up approval queue (default: open sign-up). */
-  PODWAY_SIGNUP_REVIEW?: string;
 }
 
 export type Auth = ReturnType<typeof createAuth>;
@@ -56,12 +54,6 @@ export function ossTrustedOrigins(headers?: Headers): string[] {
   return [`${proto}://${host}`];
 }
 
-/** Cloud sign-up is OPEN (approved at creation) unless PODWAY_SIGNUP_REVIEW=1 restores the queue.
- * Self-host has no queue at all (its single owner is approved by the OSS path). */
-export function isOpenSignup(env: AuthEnv): boolean {
-  return !isOssEdition(env) && env.PODWAY_SIGNUP_REVIEW !== "1";
-}
-
 export function isAuthConfigured(env: AuthEnv): boolean {
   // OSS: no GitHub OAuth — the owner logs in with email+password, so a database + a session secret
   // is all that's required. (The email+password plugin needs no external provider.)
@@ -75,6 +67,23 @@ export function isAuthConfigured(env: AuthEnv): boolean {
 /** Test-only email+password sign-in — enabled for e2e/local, never in production. */
 export function isTestLoginEnabled(env: AuthEnv = process.env as AuthEnv): boolean {
   return env.PODWAY_TEST_LOGIN === "1" && process.env.NODE_ENV !== "production";
+}
+
+/**
+ * Passkey sign-in (passkey-signin, 2026-11-04). A passkey is bound to the site's hostname (the WebAuthn
+ * RP ID) and only works in a secure context, so it is on only when Podway knows its own URL and that URL
+ * is https (or localhost, for dev/e2e). Cloud always sets BETTER_AUTH_URL=https://podway.io; a self-host
+ * install gets passkeys once its owner sets an https BETTER_AUTH_URL, and none on a bare IP over HTTP.
+ */
+export function isPasskeyEnabled(env: AuthEnv = process.env as AuthEnv): boolean {
+  const url = env.BETTER_AUTH_URL;
+  if (!url) return false;
+  try {
+    const u = new URL(url);
+    return u.protocol === "https:" || u.hostname === "localhost";
+  } catch {
+    return false;
+  }
 }
 
 export function createAuth(env: AuthEnv) {
@@ -94,10 +103,6 @@ export function createAuth(env: AuthEnv) {
   // Email+password is the login for OSS (the owner) and for e2e; both have no SMTP, so a created
   // account is trusted-verified (see the create.before hook below).
   const emailPassword = testLogin || oss;
-  // Open sign-up (owner, 2026-10-07: "let everyone in, notify me"): cloud accounts are approved at
-  // creation and the operator gets a "new account" email. PODWAY_SIGNUP_REVIEW=1 restores the
-  // approval queue (the e2e suite sets it to keep exercising the gate).
-  const openSignup = isOpenSignup(env);
   // Trusted origins for better-auth's CSRF origin check. Explicit TRUSTED_ORIGINS wins. Otherwise,
   // OSS is served on an UNKNOWABLE origin (the owner's VPS IP, a domain, or localhost:8080), so
   // trust the request's OWN host: a legit same-origin request has Origin == Host and passes; a
@@ -122,8 +127,35 @@ export function createAuth(env: AuthEnv) {
   // blank, 2026-10-08). Fly-Client-IP is the single client IP, set by Fly's edge (a client can't forge it).
   // Not for self-host: there nothing strips a forged Fly-Client-IP header.
   if (!oss) advanced.ipAddress = { ipAddressHeaders: ["fly-client-ip", "x-forwarded-for"] };
+  const plugins = isPasskeyEnabled(env)
+    ? [
+        passkey({
+          rpName: "Podway",
+          // rpID defaults to BETTER_AUTH_URL's hostname (podway.io in prod, localhost in e2e).
+          registration: {
+            // A passkey is added from Settings by a signed-in user (requireSession defaults to true), and
+            // gets a readable name ("iCloud Keychain", "Google Password Manager") when the browser sends none.
+            afterVerification: ({ verification }) => {
+              const name = getAuthenticatorName(verification.registrationInfo?.aaguid);
+              return name ? { name } : undefined;
+            },
+          },
+          authentication: {
+            // The plugin keeps no "last used"; Settings shows it, so stamp it on every passkey sign-in.
+            afterVerification: async ({ clientData }) => {
+              await db
+                .update(schema.passkey)
+                .set({ lastUsedAt: new Date() })
+                .where(eq(schema.passkey.credentialID, clientData.id))
+                .catch(() => undefined);
+            },
+          },
+        }),
+      ]
+    : [];
   return betterAuth({
     database: drizzleAdapter(db, { provider: "pg", schema }),
+    plugins,
     secret: env.BETTER_AUTH_SECRET,
     baseURL: env.BETTER_AUTH_URL,
     ...(trustedOrigins ? { trustedOrigins } : {}),
@@ -152,6 +184,16 @@ export function createAuth(env: AuthEnv) {
           },
         }
       : {}),
+    // GitHub <-> Google: a sign-in with a provider the user hasn't used yet lands on their EXISTING
+    // account when the email matches (better-auth lowercases both sides). Pinned explicitly so a
+    // better-auth default change can't silently split or merge accounts. It links ONLY when BOTH emails
+    // are verified: the incoming one by the provider (Google `email_verified`, GitHub's
+    // /user/emails `verified` flag) and the existing account's. Deliberately NO `trustedProviders`:
+    // in better-auth 1.6 a trusted provider SKIPS the incoming-verified check, so an attacker's GitHub
+    // account listing a victim's address unverified would be linked into the victim's account.
+    // requireLocalEmailVerified stops the reverse (an unverified squatter account absorbing the real
+    // owner's later Google sign-in). Proven in test/account-linking.test.ts.
+    account: { accountLinking: { enabled: true, requireLocalEmailVerified: true, disableImplicitLinking: false } },
     databaseHooks: {
       user: {
         create: {
@@ -175,36 +217,20 @@ export function createAuth(env: AuthEnv) {
                   if (oss && (await ownerCredentialExists(db))) {
                     throw new Error("This self-host install already has an owner.");
                   }
-                  // (OSS owner / open sign-up approval is written in `after` — see there.)
                   return { data: { ...user, emailVerified: true } };
                 },
               }
             : {}),
           after: async (created: { id: string; name?: string | null; email: string }) => {
-            // better-auth only writes fields it knows, so `approved: true` from `before` is silently
-            // dropped (Frank queued on 2026-10-07). Write it ourselves.
-            if (oss || openSignup) await db.update(schema.user).set({ approved: true }).where(eq(schema.user.id, created.id));
-            // No ops mailbox to notify on a self-host install — the "signup" is just the owner.
+            // Sign-up is open (owner, 2026-11-02: no approval step anywhere). No ops mailbox to notify
+            // on a self-host install — the "signup" is just the owner.
             if (oss) return;
             await notifySignup({ name: created.name, email: created.email });
-            // Email the operator a new-request alert with ONE-CLICK Approve / Later links (each a
-            // capability token only the server could mint). Best-effort — sendNewRequestEmail no-ops
-            // if Gmail isn't configured; nothing here may fail the signup.
+            // Best-effort "new account" email to the operator; it no-ops if Gmail isn't configured.
             const adminEmail =
               process.env.PODWAY_ADMIN_NOTIFY_EMAIL ||
               process.env.ADMIN_EMAILS?.split(",")[0]?.trim();
-            if (adminEmail && openSignup) {
-              await sendNewAccountEmail(adminEmail, { name: created.name, email: created.email });
-            } else if (adminEmail) {
-              const base = (process.env.PODWAY_PUBLIC_URL || "https://podway.io").replace(/\/+$/, "");
-              const link = (a: "approve" | "later"): string =>
-                `${base}/admin/quick?t=${encodeURIComponent(mintActionToken(a, created.id, Date.now()))}`;
-              await sendNewRequestEmail(
-                adminEmail,
-                { name: created.name, email: created.email },
-                { approveUrl: link("approve"), laterUrl: link("later") },
-              );
-            }
+            if (adminEmail) await sendNewAccountEmail(adminEmail, { name: created.name, email: created.email });
           },
         },
       },

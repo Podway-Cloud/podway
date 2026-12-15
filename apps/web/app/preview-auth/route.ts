@@ -2,12 +2,14 @@ import { NextResponse, type NextRequest } from "next/server";
 import { mintBridgeToken, BRIDGE_TOKEN_PARAM } from "@podway/auth/bridge-token";
 import { canonicalOrigin } from "@/lib/canonical-origin";
 import { getCurrentUser } from "@/lib/session";
+import { getPostHogClient } from "@/lib/posthog-server";
+import { isFramed, hasSessionCookie, browserFamily, breakOutPage } from "@/lib/preview-auth";
 
 /**
  * Cross-domain preview auth entry (domain split — docs/plans/domain-split-podway-io.md).
  *
  * The gateway sends a signed-out browser here (on podway.io) when it hits an owner-only preview on
- * `<slug>.podway.cloud`. This route runs WITH the session: if signed in, it mints a preview bridge
+ * `<slug>.podway.site`. This route runs WITH the session: if signed in, it mints a preview bridge
  * token for that pod and redirects to `https://<slug>.<previewBase>/<r>?t=<token>`, where the gateway
  * handshake sets the host-only cookie and lands on `r`. If signed out, it bounces through sign-in and
  * comes back. `r` is a path on the preview host, so it can't be an open redirect (host is fixed).
@@ -25,6 +27,17 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     // that is exactly what the owner saw as "the preview shows a broken page" (2026-09-06).
     const origin = canonicalOrigin(req.headers);
     if (!origin) return NextResponse.json({ error: "could not determine app origin" }, { status: 500 });
+    const framed = isFramed(req.headers);
+    // Measure the "session cookie not sent on the podway.site → podway.io hop" theory: names only, never values.
+    getPostHogClient()?.capture({
+      distinctId: "preview-auth",
+      event: "preview_auth_no_session",
+      properties: { framed, session_cookie: hasSessionCookie(req.headers), browser: browserFamily(req.headers.get("user-agent")) },
+    });
+    // Inside the cockpit's preview frame the app's session cookie does not ride along (the frame chain is
+    // cross-site), and Google/GitHub refuse to load in a frame — /signin there is a dead end (21 landings in
+    // 30 days; one owner retried with another Google account and made a duplicate account). Break out instead.
+    if (framed) return breakOutPage(new URL(self, origin).toString());
     return NextResponse.redirect(new URL(`/signin?next=${encodeURIComponent(self)}`, origin));
   }
 
@@ -45,3 +58,4 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   const dest = `https://${slug}.${base}${path}${sep}${BRIDGE_TOKEN_PARAM}=${encodeURIComponent(token)}`;
   return NextResponse.redirect(dest);
 }
+

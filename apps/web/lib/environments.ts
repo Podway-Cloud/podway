@@ -79,9 +79,14 @@ export interface EnvironmentDetail extends CatalogEntry {
   rules: string[];
   /** Env intentionally accepts a BYO GitHub repo at launch (gates the picker). */
   byoRepo: boolean;
+  /** Env opens any public GitHub project by link (gates the link field). */
+  publicRepo: boolean;
   /** Raw agent CLI ids the env declares (e.g. ["claude-code"]) — the launch agent
    * picker's options (multi-agent-plan.md slice 3). `agents` above is the display form. */
   agentIds: string[];
+  /** The app's generated first sign-in (manifest `signIn`): which secret holds it and the user to sign
+   * in as (null = password alone). Null when the env generates none. */
+  signIn: { key: string; user: string | null } | null;
 }
 
 const AGENT_LABELS: Record<string, string> = { "claude-code": "Claude Code", codex: "Codex" };
@@ -192,6 +197,7 @@ export async function getEnvironmentDetail(
     return null;
   }
   const secrets = toDeclaredSecrets(resolved.secrets);
+  const signInSecret = resolved.secrets.find((s) => s.generate && s.signIn);
   // Derive skill + rule names from the wired .claude layer paths.
   const files = resolved.claudeConfig?.files ?? [];
   const skills = files
@@ -227,6 +233,8 @@ export async function getEnvironmentDetail(
     skills,
     rules,
     byoRepo: resolved.byoRepo,
+    publicRepo: resolved.publicRepo,
     agentIds: [...(resolved.agents ?? [])],
+    signIn: signInSecret ? { key: signInSecret.key, user: signInSecret.signIn!.user } : null,
   };
 }

@@ -24,13 +24,23 @@ export interface ResolvedPod {
   preview: "public" | "private";
   /** Env intentionally accepts a user's own GitHub repo at launch (BYO/oss). */
   byoRepo: boolean;
+  /** Env opens any public GitHub project by link (public-project). */
+  publicRepo: boolean;
   /** Declared runtime capabilities, preserved for the launch/detail surfaces and
    * the in-pod spec. Dropping this at resolution made webFetch an inert YAML flag. */
   capabilities: Environment["capabilities"];
   network: Required<Pick<Network, "policy">> & { allow: string[] };
   env: Record<string, string>;
   /** Secret keys the app needs; the user supplies values per-pod (opsx pod-secrets). */
-  secrets: { key: string; description: string | null; required: boolean; url: string | null; generate: boolean }[];
+  secrets: {
+    key: string;
+    description: string | null;
+    required: boolean;
+    url: string | null;
+    generate: boolean;
+    /** The app's first sign-in (see SecretDecl.signIn); null when this secret is not one. */
+    signIn: { user: string | null } | null;
+  }[];
   setup: string[];
   repo: { url: string; ref: string | null } | null;
   /** Agent-led onboarding prompt, or null. */
@@ -81,6 +91,7 @@ export async function resolve(envDir: string): Promise<ResolvedPod> {
         : { default: env.lifecycle?.default ?? "auto", locked: env.lifecycle?.locked ?? false },
     preview: env.preview ?? "private",
     byoRepo: env.byoRepo ?? false,
+    publicRepo: env.publicRepo ?? false,
     capabilities: {
       browserTesting: env.capabilities.browserTesting,
       webFetch: {
@@ -105,6 +116,7 @@ export async function resolve(envDir: string): Promise<ResolvedPod> {
       required: s.required,
       url: s.url ?? null,
       generate: s.generate,
+      signIn: s.signIn ? { user: s.signIn.user ?? null } : null,
     })),
     setup: env.setup ? [...env.setup] : [],
     repo: env.repo ? { url: env.repo.url, ref: env.repo.ref ?? null } : null,

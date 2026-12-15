@@ -69,8 +69,8 @@ export function StatusAction({ id, status }: { id: string; status: string }) {
     return (
       <span className="inline-flex flex-wrap items-center justify-end gap-x-2 gap-y-1">
         {error && <span className="text-[11px] text-destructive">{error}</span>}
-        <Button variant="outline" size="sm" className={GREEN_BTN} disabled={pending} onClick={() => run(() => adminWakePod(id))}>
-          {pending ? "…" : "Resume"}
+        <Button pending={pending} pendingLabel="…" variant="outline" size="sm" className={GREEN_BTN} disabled={pending} onClick={() => run(() => adminWakePod(id))}>
+          Resume
         </Button>
       </span>
     );
@@ -104,8 +104,8 @@ export function StatusAction({ id, status }: { id: string; status: string }) {
               <Button variant="outline" size="sm" disabled={pending} onClick={() => setConfirmSuspend(false)}>
                 Cancel
               </Button>
-              <Button variant="outline" size="sm" disabled={pending} className="border-warning/40 text-warning hover:bg-warning/10 hover:text-warning" onClick={() => run(() => adminSleepPod(id), true)}>
-                {pending ? "Working…" : "Suspend"}
+              <Button pending={pending} pendingLabel="Working…" variant="outline" size="sm" disabled={pending} className="border-warning/40 text-warning hover:bg-warning/10 hover:text-warning" onClick={() => run(() => adminSleepPod(id), true)}>
+                Suspend
               </Button>
             </AlertDialogFooter>
           </AlertDialogContent>
@@ -212,8 +212,8 @@ export function ImageActions({
             <Button variant="outline" size="sm" disabled={pending} onClick={() => setConfirmUpdate(false)}>
               Cancel
             </Button>
-            <Button variant="outline" size="sm" disabled={pending} className="border-warning/40 text-warning hover:bg-warning/10 hover:text-warning" onClick={runUpdate}>
-              {pending ? "Working…" : "Update & restart"}
+            <Button pending={pending} pendingLabel="Working…" variant="outline" size="sm" disabled={pending} className="border-warning/40 text-warning hover:bg-warning/10 hover:text-warning" onClick={runUpdate}>
+              Update & restart
             </Button>
           </AlertDialogFooter>
         </AlertDialogContent>
@@ -235,13 +235,14 @@ export function ImageActions({
               {err && <p className="mt-2 text-[12.5px] text-destructive">{err}</p>}
               <div className="mt-3">
                 <Button
+                  pending={pending} pendingLabel="Rolling back…"
                   variant="outline"
                   size="sm"
                   className="border-warning/40 text-warning hover:bg-warning/10 hover:text-warning"
                   disabled={pending}
                   onClick={runRollback}
                 >
-                  {pending ? "Rolling back…" : "Roll back to this image"}
+                  Roll back to this image
                 </Button>
                 <p className="mt-1.5 text-[11.5px] text-muted-foreground">
                   Recreates the pod from the previous image (keeps the home volume). Use if the last
@@ -276,28 +277,45 @@ function ImageDetail({ label, meta }: { label: string; meta: ImageMeta }) {
 }
 
 // ── Size row: resize (restarts the pod, changes what the owner is billed) ────
-export function ResizeAction({ id, size }: { id: string; size: PodSize }) {
+export function ResizeAction({
+  id,
+  size,
+  open: openProp,
+  onOpenChange,
+}: {
+  id: string;
+  size: PodSize;
+  /** Controlled from outside (the pod page's "More ▾ → Resize…"): no trigger button is rendered. */
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
+}) {
   const router = useRouter();
   const [pending, start] = useTransition();
-  const [open, setOpen] = useState(false);
+  const [openState, setOpenState] = useState(false);
+  const controlled = openProp !== undefined;
+  const open = controlled ? openProp : openState;
+  const setOpen = (o: boolean) => (controlled ? onOpenChange?.(o) : setOpenState(o));
   const [to, setTo] = useState<PodSize>(size);
   const [error, setError] = useState<string | null>(null);
 
   return (
     <span className="inline-flex flex-wrap items-center justify-end gap-x-2 gap-y-1">
-      {error && <span className="text-[11px] text-destructive">{error}</span>}
-      <Button
-        variant="outline"
-        size="sm"
-        className={BTN}
-        disabled={pending}
-        onClick={() => {
-          setTo(size);
-          setOpen(true);
-        }}
-      >
-        {pending ? "…" : "Change"}
-      </Button>
+      {!controlled && error && <span className="text-[11px] text-destructive">{error}</span>}
+      {!controlled && (
+        <Button
+          pending={pending} pendingLabel="…"
+          variant="outline"
+          size="sm"
+          className={BTN}
+          disabled={pending}
+          onClick={() => {
+            setTo(size);
+            setOpen(true);
+          }}
+        >
+          Change
+        </Button>
+      )}
       <AlertDialog open={open} onOpenChange={(o) => !o && !pending && setOpen(false)}>
         <AlertDialogContent>
           <AlertDialogHeader>
@@ -321,6 +339,7 @@ export function ResizeAction({ id, size }: { id: string; size: PodSize }) {
               Cancel
             </Button>
             <Button
+              pending={pending} pendingLabel="Resizing…"
               size="sm"
               disabled={pending || to === size}
               onClick={() => {
@@ -335,7 +354,7 @@ export function ResizeAction({ id, size }: { id: string; size: PodSize }) {
                 });
               }}
             >
-              {pending ? "Resizing…" : to === size ? "Pick a different size" : `Resize to ${to}`}
+              {to === size ? "Pick a different size" : `Resize to ${to}`}
             </Button>
           </AlertDialogFooter>
         </AlertDialogContent>
@@ -397,12 +416,13 @@ export function DangerZone({ id }: { id: string }) {
               Cancel
             </Button>
             <Button
+              pending={pending} pendingLabel="Working…"
               size="sm"
               disabled={pending}
               className="bg-destructive text-white hover:bg-destructive/90"
               onClick={run}
             >
-              {pending ? "Working…" : "Delete"}
+              Delete
             </Button>
           </AlertDialogFooter>
         </AlertDialogContent>

@@ -29,3 +29,6 @@ test-results/
 vault.key
 **/PG_VERSION
 .last-built-fp
+
+# Python bytecode (a hook import wrote one into the repo, 2026-11-12)
+__pycache__/

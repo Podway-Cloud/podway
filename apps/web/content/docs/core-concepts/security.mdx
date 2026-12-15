@@ -1,0 +1,50 @@
+---
+title: Security and data
+description: Where pods run, how they are kept apart, who at Podway can reach them, and what happens when you delete one.
+---
+
+{/* Sources (checked 2026-11-23): live box (hostname podbay-box-1, Falkenstein, DE; 45 instances, all
+    VIRTUAL-MACHINE; nft table bridge podway_isolation active); apps/web/fly.toml + packages/gateway/fly.toml
+    primary_region "fra"; docs/runbooks/agent-ops-access.md (Neon in Frankfurt; root via incus exec; real
+    pods for reads/diagnostics only); scripts/incus/bootstrap-box.sh (pod-to-pod drop rule, default deny
+    incoming); packages/shared/src/crypto.ts + control-plane secret-vault.ts (AES-256-GCM);
+    control-plane service.ts revealSecret (secret_revealed event); provider.ts destroy (instance, then
+    home volume); live restic repo keeps snapshots of deleted pods. */}
+
+## Where your pod runs
+
+On podway.io, pods run on dedicated servers in Germany, in the EU. The website and its database run in
+Frankfurt. Self-hosted pods run on your own machine.
+
+## Pods are kept apart
+
+Each pod is its own virtual machine (a computer simulated in software) with its own system, memory and disk. Pods cannot reach each other
+over the network: a firewall rule on the server drops traffic between them. A pod can reach the
+internet, and you reach it through Podway, by its preview link or your own domain.
+
+## Secrets
+
+Podway stores your secrets encrypted (AES-256-GCM, a standard strong cipher). It unlocks a secret
+only to give it to your pod, or when you click **Reveal** or **Copy** on the **Secrets** tab. Each
+reveal shows up under **Insights → Activity**.
+Anything running on the pod can read its secrets, so give each pod only the keys it needs. More in
+[Secrets](/docs/core-concepts/secrets).
+
+## Who at Podway can reach your pod
+
+A small number of Podway operators can open an administrator (root) shell on any pod and can read the
+backups. We need this to run the servers and to help when you ask. Our rules for it:
+
+- We look inside a pod to diagnose a problem or to do what you asked, such as a restore.
+- We don't make changes in your pod to try things out. Tests run on throwaway machines.
+- We don't mine your files or conversations, and we don't train on them.
+
+If you need data no one but you can read, encrypt it before it reaches the pod.
+
+## Deleting a pod
+
+**Delete this pod** (on the pod's **Admin** tab) removes the pod, its disk with its restore points, and its custom
+domain at once. It cannot be undone. Copies already in the nightly off-site backup are not erased at
+the same moment. To have those erased too, or to delete your account, email
+[support@podway.io](mailto:support@podway.io). To take your data with you first, see
+[Your data and leaving](/docs/core-concepts/your-data).

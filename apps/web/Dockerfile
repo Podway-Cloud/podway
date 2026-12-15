@@ -30,6 +30,10 @@ ARG NEXT_PUBLIC_POSTHOG_PROJECT_TOKEN=""
 ARG NEXT_PUBLIC_POSTHOG_HOST=""
 ENV NEXT_PUBLIC_POSTHOG_PROJECT_TOKEN=$NEXT_PUBLIC_POSTHOG_PROJECT_TOKEN \
     NEXT_PUBLIC_POSTHOG_HOST=$NEXT_PUBLIC_POSTHOG_HOST
+# Version-skew protection (apps/web/deployment-id.mjs): the git commit, from scripts/deploy-app.sh.
+# Empty → the build uses a timestamp, so it is never off.
+ARG NEXT_DEPLOYMENT_ID=""
+ENV NEXT_DEPLOYMENT_ID=$NEXT_DEPLOYMENT_ID
 # Build @podway/web and every workspace dependency it needs, in topological order.
 RUN pnpm -r --filter "@podway/web..." build
 
@@ -52,7 +56,7 @@ COPY --from=build /app/apps/web/.next/static ./apps/web/.next/static
 COPY --from=build /app/apps/web/public ./apps/web/public
 # The environment catalog is read from disk at runtime.
 COPY --from=build /app/environments ./environments
-COPY apps/web/wg-up.sh /usr/local/bin/wg-up.sh
+COPY apps/web/wg-up.sh packages/gateway/wg-narrow.sh /usr/local/bin/
 RUN mkdir -p /data && chmod +x /usr/local/bin/wg-up.sh
 EXPOSE 3000
 CMD ["/usr/local/bin/wg-up.sh"]

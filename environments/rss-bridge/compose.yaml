@@ -1,0 +1,16 @@
+# RSS-Bridge stack for an app-pod. Stateless (feeds are generated on request; the cache is disposable),
+# so no volume. Configured by RSSBRIDGE_<section>_<key> env vars instead of a config.ini.php.
+# `restart: unless-stopped` makes docker bring it back on every boot — no boot hook needed.
+services:
+  rss-bridge:
+    image: ${RSS_BRIDGE_IMAGE}
+    restart: unless-stopped
+    # The cockpit preview forwards ONLY port 3000 → map the image's nginx (:80) onto 3000.
+    ports: [ "3000:80" ]
+    environment:
+      # A short whitelist of bridges that work from a pod (generic page→feed tools, open APIs) instead of
+      # all ~450. Add more with the agent: comma-separated bridge names, then `docker compose up -d`.
+      RSSBRIDGE_system_enabled_bridges: "CssSelectorBridge,XPathBridge,FeedMergeBridge,FeedReducerBridge,FilterBridge,MastodonBridge,YoutubeBridge,TelegramBridge,GithubIssueBridge,GitlabIssueBridge,BandcampBridge,WikipediaBridge"
+      # Optional access token (empty = off). The preview is private, so only the owner can reach it; set
+      # RSS_TOKEN in .env BEFORE making the preview public, or the pod becomes an open fetch proxy.
+      RSSBRIDGE_authentication_token: ${RSS_TOKEN:-}

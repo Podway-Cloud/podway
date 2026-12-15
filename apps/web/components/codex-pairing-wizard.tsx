@@ -4,7 +4,7 @@ import { ArrowLeft } from "lucide-react";
 import { CodexPairPanel } from "@/components/codex-pair-panel";
 
 /**
- * Full-page takeover for Codex pairing — the cockpit early-returns this (like PodUpdating / T3Enabling)
+ * Full-page takeover for Codex pairing — the cockpit early-returns this (like PodUpdating)
  * when the owner opens pairing, so the flow owns the whole view instead of being squeezed into the
  * agent card (agent-control-wizards). It reuses CodexPairPanel verbatim — the step-1 Phone/Desktop
  * pairing instructions and the shared "Continue this Codex session" step-2 live there.

@@ -1,0 +1,15 @@
+# Baserow per-app config for the shared app-admin engine (environments/_shared/app-admin).
+APP_PROJECT=baserow
+APP_SERVICE=baserow
+APP_IMAGE_VAR=BASEROW_IMAGE
+# /api/_health/ is the backend's own DB-aware health check (served through the image's Caddy), so a
+# dead backend or DB outage is caught, not masked by the static frontend. First boot runs migrations.
+APP_HEALTH_URL=http://localhost:3000/api/_health/
+APP_HEALTH_RETRIES=120
+# Postgres is a SIDECAR (not the image's embedded one) so snapshots are a real pg_dump, never a tar of
+# a live PGDATA directory.
+DB_TYPE=postgres
+DB_SERVICE=db
+DB_USER=baserow
+DB_NAME=baserow
+APP_DATA_VOLUMES="data"

@@ -4,6 +4,7 @@ import { revalidatePath } from "next/cache";
 import { createLogger } from "@podway/shared/log";
 import { requireAdmin } from "./access";
 import { getPodService } from "./pod-service";
+import { withToldAt } from "./agent-notices";
 
 const log = createLogger("web");
 
@@ -131,9 +132,23 @@ export async function runAdminPodDoctor(
 ): Promise<import("@podway/provider").DoctorReport | { error: string }> {
   await requireAdmin();
   try {
-    return await getPodService().adminRunDoctor(id, mode);
+    const r = await getPodService().adminRunDoctor(id, mode);
+    return { ...r, issues: await withToldAt(id, r.issues) };
   } catch (e) {
     log.error("admin_doctor_failed", { podId: id, mode, err: e });
+    return { error: message(e) };
+  }
+}
+
+/** Restart someone else's pod's agent (audited; the conversation resumes). */
+export async function adminRestartAgent(id: string): Promise<ActionResult> {
+  await requireAdmin();
+  try {
+    const r = await getPodService().adminRestartAgent(id);
+    revalidatePath(`/admin/pods/${id}`);
+    if (!r.ok) return { error: r.error ?? "The agent did not restart." };
+  } catch (e) {
+    log.error("admin_restart_agent_failed", { podId: id, err: e });
     return { error: message(e) };
   }
 }

@@ -2,6 +2,8 @@ import Link from "next/link";
 import { requireAdmin } from "@/lib/access";
 import { loadFunnel, type FunnelRow } from "@/lib/admin-funnel";
 import DashboardPage from "@/components/dashboard-page";
+import { FREE_POD_OFFERS } from "@podway/shared";
+import { offerCounts } from "@/lib/attribution";
 
 export const dynamic = "force-dynamic";
 export const metadata = { title: "Funnel" };
@@ -23,7 +25,12 @@ export default async function FunnelPage({ searchParams }: { searchParams: Promi
   await requireAdmin();
   const { days: raw } = await searchParams;
   const days = WINDOWS.find((d) => String(d) === raw) ?? 30;
-  const rows: FunnelRow[] = await loadFunnel(days);
+  const [rows, claims]: [FunnelRow[], Record<string, number>] = await Promise.all([
+    loadFunnel(days),
+    offerCounts().catch(() => ({}) as Record<string, number>),
+  ]);
+  // Free-pod offers that were claimed at least once; the rest are noise here (moved from /admin/users).
+  const claimed = Object.entries(FREE_POD_OFFERS).filter(([k]) => (claims[k] ?? 0) > 0);
   const th = "px-3 py-2 text-left text-[11px] font-medium uppercase tracking-wide text-muted-foreground";
   const td = "px-3 py-2.5 align-middle whitespace-nowrap";
   return (
@@ -57,6 +64,9 @@ export default async function FunnelPage({ searchParams }: { searchParams: Promi
                 <th className={`${th} text-right`}>Created a pod</th>
                 <th className={`${th} text-right`}>Agent signed in</th>
                 <th className={`${th} text-right`}>Came back (day 2+)</th>
+                <th className={`${th} text-right`}>Opened the app</th>
+                <th className={`${th} text-right`}>Messaged the agent</th>
+                <th className={`${th} text-right`}>Day-2 visit</th>
               </tr>
             </thead>
             <tbody>
@@ -67,16 +77,36 @@ export default async function FunnelPage({ searchParams }: { searchParams: Promi
                   <td className={`${td} text-right`}><Step n={r.createdPod} of={r.signedUp} /></td>
                   <td className={`${td} text-right`}><Step n={r.agentIn} of={r.signedUp} /></td>
                   <td className={`${td} text-right`}><Step n={r.cameBack} of={r.signedUp} /></td>
+                  <td className={`${td} text-right`}><Step n={r.openedApp} of={r.signedUp} /></td>
+                  <td className={`${td} text-right`}><Step n={r.messagedAgent} of={r.signedUp} /></td>
+                  <td className={`${td} text-right`}><Step n={r.day2Visit} of={r.signedUp} /></td>
                 </tr>
               ))}
             </tbody>
           </table>
         </div>
       )}
+      <section aria-label="Free-pod offers" className="flex flex-col gap-1.5">
+        <h2 className="text-[13px] font-semibold">Free-pod offers claimed</h2>
+        {claimed.length === 0 ? (
+          <p className="text-[12.5px] text-muted-foreground">None claimed yet ({Object.keys(FREE_POD_OFFERS).length} offers live).</p>
+        ) : (
+          <ul className="flex flex-wrap gap-1.5">
+            {claimed.map(([key, o]) => (
+              <li key={key} className="rounded-full bg-muted px-2.5 py-0.5 text-[12px] text-foreground">
+                {key} <span className="tabular-nums text-muted-foreground">{claims[key]} / {o.cap}</span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
       <p className="text-[12px] text-muted-foreground">
         Every account counts (our database, no cookies); admins are left out. Each step only counts people who
         also passed the step before. &ldquo;Agent signed in&rdquo; can undercount for pods deleted since.
-        &ldquo;Came back&rdquo; = signed in or used a pod 24 h or more after signing up.
+        &ldquo;Came back&rdquo; = signed in or used a pod 24 h or more after signing up. The last three are
+        recorded since December 2026 and count pod creators only: &ldquo;Opened the app&rdquo; from the
+        dashboard, &ldquo;Messaged the agent&rdquo; = the owner&rsquo;s first own message after sign-in,
+        &ldquo;Day-2 visit&rdquo; = opened the dashboard 20 h or more after signing up.
       </p>
     </DashboardPage>
   );

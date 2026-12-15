@@ -1,0 +1,34 @@
+# DocuSeal stack for an app-pod, from upstream's docker-compose.yml with Postgres (not SQLite) so the
+# engine snapshots it with pg_dump. The official image runs unmodified (AGPL-3.0; its attribution stays).
+# Docker is provided by the pod image with its data-root on the persistent /home/dev volume, so both
+# volumes survive a pod restart AND an image update. `restart: unless-stopped` brings them back on boot.
+services:
+  db:
+    image: postgres:16.11-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: docuseal
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD missing from .env}
+      POSTGRES_DB: docuseal
+    volumes: [ "pg:/var/lib/postgresql/data" ]
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U docuseal" ]
+      interval: 5s
+      retries: 15
+  docuseal:
+    image: ${DOCUSEAL_IMAGE}
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    # The cockpit preview forwards ONLY port 3000; DocuSeal listens on 3000.
+    ports: [ "3000:3000" ]
+    volumes: [ "data:/data/docuseal" ]
+    environment:
+      DATABASE_URL: postgresql://docuseal:${DB_PASSWORD}@db:5432/docuseal
+      # Generated per pod (upstream would write a random one into the data volume). It derives the key
+      # that encrypts the signing certificate and settings, so the key guard pins it.
+      SECRET_KEY_BASE: ${SECRET_KEY_BASE:?SECRET_KEY_BASE missing from .env}
+volumes:
+  pg: {}
+  data: {}

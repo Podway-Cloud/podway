@@ -80,4 +80,14 @@ describe("nextLoginAttempt", () => {
     const started = { value: null, issuedAt: null, expiresAt: null, running: true };
     expect(nextLoginAttempt(started, { value: null, exited: false }, T)).toEqual(started);
   });
+
+  it("codex browser login: the ChatGPT authorize link is the value; a later device attempt wins over it", () => {
+    const link = "https://auth.openai.com/oauth/authorize?response_type=code&code_challenge=abc&state=xyz";
+    const pane = `Starting local login server on http://localhost:1455.\nIf your browser did not open, navigate to this URL to authenticate:\n\n${link}\n`;
+    expect(parseLoginPane("codex", pane, [link])).toEqual({ value: link, exited: false });
+    expect(parseLoginPane("codex", pane + "Successfully logged in\n", [link])).toEqual({ value: link, exited: true });
+    const later = pane + "\nhttps://auth.openai.com/codex/device\nWXYZ-12345\n";
+    expect(parseLoginPane("codex", later, [link]).value).toBe("WXYZ-12345");
+  });
 });
+

@@ -4,10 +4,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 /**
- * Regression guard for pre-Alpha security H2: a Server Action is a directly-invocable POST,
- * so the /pending page-gate does NOT protect it. The one mutating action that CREATES/spends
- * — launchPod — MUST gate on requireApprovedUser (not bare requireUser), or an authenticated-
- * but-unapproved user can provision pods straight past the invite gate.
+ * Regression guard for pre-Alpha security H2: a Server Action is a directly-invocable POST, so no
+ * page gate protects it. The one mutating action that CREATES/spends — launchPod — must carry its
+ * own sign-in gate. (Sign-up is open since 2026-11-02, so the gate is requireUser.)
  */
 const libDir = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "lib");
 const src = readFileSync(path.join(libDir, "actions.ts"), "utf8");
@@ -22,15 +21,16 @@ function fnBody(source: string, name: string): string {
   return rest.slice(0, rest.indexOf("\n}\n") + 2);
 }
 
-describe("server-action approval gate (H2)", () => {
-  it("launchPod gates on requireApprovedUser, not bare requireUser", () => {
+describe("server-action sign-in gate (H2)", () => {
+  // A source check (launchPod's import graph is heavy to fake); the money paths are proven at runtime
+  // in action-gate-runtime.test.ts.
+  it("launchPod gates on requireUser before anything else", () => {
     const fn = fnBody(src, "launchPod");
-    expect(fn).toContain("requireApprovedUser()");
-    expect(fn).not.toMatch(/const user = await requireUser\(\)/);
+    expect(fn).toMatch(/\{\n(\s*\/\/[^\n]*\n)*\s*const user = await requireUser\(\);/);
   });
 
   // NOTE: startAddCard + markCardSaved were source-scanned here; they are now proven at RUNTIME
-  // (they refuse when the approval gate rejects, and never touch Stripe/credit) in
+  // (they refuse when the sign-in gate rejects, and never touch Stripe/credit) in
   // action-gate-runtime.test.ts. And EVERY "use server" action is checked for a gate by
   // ungated-action-meta.test.ts — so a newly-added ungated action fails without a per-action edit here.
 

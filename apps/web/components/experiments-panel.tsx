@@ -17,7 +17,7 @@ import {
   visitorsNeededFor95,
 } from "@/lib/experiment-stats";
 
-const SWATCH = ["bg-primary", "bg-warning"] as const;
+const SWATCH = ["bg-primary", "bg-warning", "bg-success"] as const;
 
 const pct = (v: number) => `${(v * 100).toFixed(1)}%`;
 const when = (d: Date) =>
@@ -27,9 +27,13 @@ function sample(row: PeriodRow) {
   return { visitors: row.visitors, conversions: row.signups };
 }
 
-/** One plain-words verdict for a period (control = the first landing). */
-function verdict(rows: PeriodRow[], names: string[]): { tone: string; head: string; body: string } {
-  const [c, v] = rows;
+/** One plain-words verdict for a period: the control (first landing) vs the best other landing. */
+function verdict(rows: PeriodRow[], allNames: string[]): { tone: string; head: string; body: string } {
+  const [c, ...rest] = rows;
+  // ponytail: pairwise control vs the best challenger, no multiple-comparison correction.
+  const vi = rest.reduce((best, row, i) => (conversionRate(sample(row)) > conversionRate(sample(rest[best]!)) ? i : best), 0);
+  const v = rest[vi];
+  const names = [allNames[0]!, allNames[vi + 1]!];
   if (!c || !v || c.visitors === 0 || v.visitors === 0) {
     return { tone: "text-muted-foreground", head: "Too early.", body: "Both landings need visitors before we can compare them." };
   }
@@ -108,20 +112,19 @@ export default function ExperimentsPanel({
   results: PeriodResult[];
   log: ChangeLogEntry[];
 }) {
-  const [controlV, challengerV] = definition.variants;
-  const landings = [controlV, challengerV].map((variant, i) => ({
+  const landings: TrafficLanding[] = definition.variants.map((variant, i) => ({
     variant,
-    name: LANDING_VARIANT_META[variant!].name,
-    pitch: LANDING_VARIANT_META[variant!].pitch,
-    swatch: SWATCH[i],
-  })) as [TrafficLanding, TrafficLanding];
+    name: LANDING_VARIANT_META[variant].name,
+    pitch: LANDING_VARIANT_META[variant].pitch,
+    swatch: SWATCH[i] ?? "bg-muted",
+  }));
   const names = landings.map((l) => l.name);
-  const challengerPct = traffic.weights[challengerV!] ?? 0;
-  const liveChallenger = traffic.mode === "one" ? (traffic.one === challengerV ? 100 : 0) : challengerPct;
+  const liveShare = (v: string) =>
+    traffic.mode === "one" ? (traffic.one === v ? 100 : 0) : (traffic.weights[v as keyof typeof traffic.weights] ?? 0);
   const liveLine =
     traffic.mode === "one"
       ? `Only ${LANDING_VARIANT_META[traffic.one!].name} (100%)`
-      : `Split test · ${100 - challengerPct}% ${names[0]} · ${challengerPct}% ${names[1]}`;
+      : `Split test · ${landings.map((l) => `${liveShare(l.variant)}% ${l.name}`).join(" · ")}`;
   const [current, ...earlier] = results;
   const v = current ? verdict(current.rows, names) : null;
 
@@ -138,8 +141,9 @@ export default function ExperimentsPanel({
             Since {when(traffic.periodStartedAt)} · results period {traffic.period}
           </p>
           <div className="mt-2 flex h-2.5 overflow-hidden rounded-full bg-muted" aria-hidden>
-            <div className="bg-primary" style={{ width: `${100 - liveChallenger}%` }} />
-            <div className="bg-warning" style={{ width: `${liveChallenger}%` }} />
+            {landings.map((l) => (
+              <div key={l.variant} className={l.swatch} style={{ width: `${liveShare(l.variant)}%` }} />
+            ))}
           </div>
         </CardHeader>
         <CardContent>
@@ -147,7 +151,7 @@ export default function ExperimentsPanel({
           <HomepageTrafficControl
             landings={landings}
             mode={traffic.mode}
-            challengerPct={challengerPct}
+            weights={traffic.weights}
             one={traffic.one}
             period={traffic.period}
           />
@@ -188,7 +192,7 @@ export default function ExperimentsPanel({
         <CardHeader>
           <CardTitle className="text-base">Landings</CardTitle>
         </CardHeader>
-        <CardContent className="grid gap-2.5 sm:grid-cols-2">
+        <CardContent className="grid gap-2.5 sm:grid-cols-3">
           {landings.map((l) => (
             <div key={l.variant} className="flex items-center justify-between gap-2 rounded-lg border border-border/60 px-3.5 py-3">
               <span className="flex items-center gap-2">

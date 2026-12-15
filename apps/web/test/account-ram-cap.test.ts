@@ -17,17 +17,25 @@ import { ACCOUNT_RAM_GB, CARDED_RAM_GB } from "@podway/shared/tiers";
 const isAdmin = vi.fn<(email: string) => boolean>();
 const editionOss = vi.fn<() => boolean>();
 const stripeConfigured = vi.fn<() => boolean>();
-const getAccount = vi.fn<() => Promise<{ hasCard: boolean }>>();
+const getAccount = vi.fn<() => Promise<{ hasCard: boolean; creditCents?: number }>>();
+const listPods = vi.fn<() => Promise<{ status: string }[]>>();
 const getAccountRef = vi.fn<() => Promise<string | null>>();
 const accountOffer = vi.fn<() => Promise<string | null>>();
 
 vi.mock("@/lib/access-rules", () => ({ isAdmin: (e: string) => isAdmin(e) }));
 vi.mock("@/lib/session", () => ({ editionOss: () => editionOss() }));
-vi.mock("@/lib/pod-service", () => ({ getBillingService: () => ({ getAccount }) }));
+vi.mock("@/lib/pod-service", () => ({ getBillingService: () => ({ getAccount }), getPodService: () => ({ listPods }) }));
 vi.mock("@podway/control-plane", () => ({ stripeConfigured: () => stripeConfigured() }));
-vi.mock("@/lib/attribution", () => ({ getAccountRef: () => getAccountRef(), accountOffer: () => accountOffer() }));
+const createdAt = vi.fn<() => Date | null>(() => null);
+const metaFails = vi.fn<() => boolean>(() => false);
+vi.mock("@/lib/attribution", () => ({
+  accountMeta: async () => {
+    if (metaFails()) throw new Error("db down");
+    return { ref: await getAccountRef(), offer: await accountOffer(), createdAt: createdAt() };
+  },
+}));
 
-const { accountRamCapGb } = await import("@/lib/account-limits");
+const { accountRamCapGb, freePodTaken, ACCOUNT_CHECK_FAILED } = await import("@/lib/account-limits");
 
 describe("accountRamCapGb", () => {
   beforeEach(() => {
@@ -58,6 +66,50 @@ describe("accountRamCapGb", () => {
     getAccount.mockResolvedValue({ hasCard: true });
     getAccountRef.mockResolvedValue("email-miron");
     expect(await accountRamCapGb("u1", "lead@example.com")).toBe(CARDED_RAM_GB); // a card still wins
+  });
+
+  it("free pod needs a card: a no-card account created after PODWAY_FREE_POD_NEEDS_CARD_FROM may run nothing", async () => {
+    vi.stubEnv("PODWAY_FREE_POD_NEEDS_CARD_FROM", "2026-12-13T00:00:00Z");
+    try {
+      createdAt.mockReturnValue(new Date("2026-12-20T00:00:00Z"));
+      expect(await accountRamCapGb("u1", "new@example.com")).toBe(0);
+      getAccountRef.mockResolvedValue("email-miron"); // not even a lead pass
+      expect(await accountRamCapGb("u1", "new@example.com")).toBe(0);
+      getAccount.mockResolvedValue({ hasCard: true });
+      expect(await accountRamCapGb("u1", "new@example.com")).toBe(CARDED_RAM_GB); // the card unlocks it
+      getAccount.mockResolvedValue({ hasCard: false });
+      getAccountRef.mockResolvedValue(null);
+      createdAt.mockReturnValue(new Date("2026-12-01T00:00:00Z")); // an older account keeps the old budget
+      expect(await accountRamCapGb("u1", "old@example.com")).toBe(ACCOUNT_RAM_GB);
+    } finally {
+      vi.unstubAllEnvs();
+      createdAt.mockReturnValue(null);
+    }
+  });
+
+  it("fails CLOSED when the account can't be read: a retryable error, never the old free budget", async () => {
+    metaFails.mockReturnValue(true);
+    try {
+      await expect(accountRamCapGb("u1", "user@example.com")).rejects.toThrow(ACCOUNT_CHECK_FAILED);
+      editionOss.mockReturnValue(true); // self-host never reads it
+      expect(await accountRamCapGb("u1", "owner@example.com")).toBe(Infinity);
+    } finally {
+      metaFails.mockReturnValue(false);
+    }
+  });
+
+  it("support-restored: a no-card account past the card cutoff may run (and resume) its free Small", async () => {
+    vi.stubEnv("PODWAY_FREE_POD_NEEDS_CARD_FROM", "2026-12-13T00:00:00Z");
+    try {
+      createdAt.mockReturnValue(new Date("2026-12-20T00:00:00Z"));
+      accountOffer.mockResolvedValue("support-restored");
+      expect(await accountRamCapGb("u1", "back@example.com")).toBe(2);
+      accountOffer.mockResolvedValue(null);
+      expect(await accountRamCapGb("u1", "new@example.com")).toBe(0);
+    } finally {
+      vi.unstubAllEnvs();
+      createdAt.mockReturnValue(null);
+    }
   });
 
   it("is unbounded for an admin", async () => {
@@ -102,5 +154,49 @@ describe("accountRamCapGb", () => {
 
   it("carded budget is actually higher than the free budget", () => {
     expect(CARDED_RAM_GB).toBeGreaterThan(ACCOUNT_RAM_GB);
+  });
+});
+
+describe("one free pod (create-wizard-v1, owner 2026-10-18)", () => {
+  beforeEach(() => {
+    isAdmin.mockReturnValue(false);
+    editionOss.mockReturnValue(false);
+    stripeConfigured.mockReturnValue(true);
+    getAccount.mockResolvedValue({ hasCard: false, creditCents: 0 });
+    listPods.mockResolvedValue([]);
+  });
+
+  it("no card, no credit: the first pod is allowed, a second is not — even when the first is suspended", async () => {
+    expect(await freePodTaken("u1", "user@example.com")).toBe(false);
+    listPods.mockResolvedValue([{ status: "running" }]);
+    expect(await freePodTaken("u1", "user@example.com")).toBe(true);
+    listPods.mockResolvedValue([{ status: "suspended" }]);
+    expect(await freePodTaken("u1", "user@example.com")).toBe(true);
+  });
+
+  it("a failed or deleted pod never blocks a retry", async () => {
+    listPods.mockResolvedValue([{ status: "error" }, { status: "destroyed" }]);
+    expect(await freePodTaken("u1", "user@example.com")).toBe(false);
+  });
+
+  it("a card or credit unlocks more pods (and the higher budget)", async () => {
+    listPods.mockResolvedValue([{ status: "running" }]);
+    getAccount.mockResolvedValue({ hasCard: true, creditCents: 0 });
+    expect(await freePodTaken("u1", "user@example.com")).toBe(false);
+    getAccount.mockResolvedValue({ hasCard: false, creditCents: 500 }); // e.g. an admin grant
+    expect(await freePodTaken("u1", "user@example.com")).toBe(false);
+    expect(await accountRamCapGb("u1", "user@example.com")).toBe(CARDED_RAM_GB);
+  });
+
+  it("does not apply to admins, self-host, or billing off", async () => {
+    listPods.mockResolvedValue([{ status: "running" }]);
+    isAdmin.mockReturnValue(true);
+    expect(await freePodTaken("u1", "admin@podway.io")).toBe(false);
+    isAdmin.mockReturnValue(false);
+    editionOss.mockReturnValue(true);
+    expect(await freePodTaken("u1", "owner@example.com")).toBe(false);
+    editionOss.mockReturnValue(false);
+    stripeConfigured.mockReturnValue(false);
+    expect(await freePodTaken("u1", "user@example.com")).toBe(false);
   });
 });

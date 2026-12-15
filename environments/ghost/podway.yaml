@@ -37,11 +37,28 @@ lifecycle: always-on
 
 preview: private
 
+# Ghost gives the site OWNER account to whoever opens /ghost first. ADMIN_PASSWORD: Podway makes it at
+# pod creation (Secrets tab); the last setup step creates the owner (admin@example.com) with it through
+# Ghost's own setup API, right after the first deploy, while the preview is still owner-only. If that
+# fails it STOPS Ghost, so the setup screen never serves. Ghost has no staff sign-up (staff are
+# invited); member sign-up is the newsletter, not admin. A pod without the secret gets a local random one.
+secrets:
+  - key: ADMIN_PASSWORD
+    description: "Ghost admin password (email: admin@example.com, at <your address>/ghost). Change both in Ghost after you sign in."
+    generate: true
+    signIn: { user: admin@example.com }
+
 setup:
   - >-
-    if [ ! -f .env ]; then printf 'GHOST_IMAGE=%s\n' "ghost:6.68.0" > .env; chmod 600 .env; fi
+    if [ ! -f .env ]; then printf 'GHOST_IMAGE=%s\nADMIN_PASSWORD=%s\n' "ghost:6.68.0" "${ADMIN_PASSWORD:-$(openssl rand -hex 12)}" > .env; chmod 600 .env; fi
   - chmod +x bin/app-admin.sh
   - APP_ADMIN_DIR="$PWD" bin/app-admin.sh deploy
+  - >-
+    PW="$(sed -n 's/^ADMIN_PASSWORD=//p' .env)";
+    [ -n "$PW" ] && curl -sf -m 120 -o /dev/null -H 'Content-Type: application/json' -H 'Origin: http://localhost:3000'
+    -d "$(jq -nc --arg p "$PW" '{setup:[{name:"Admin",email:"admin@example.com",password:$p,blogTitle:"My Ghost site"}]}')"
+    http://localhost:3000/ghost/api/admin/authentication/setup/
+    || { docker compose -p ghost stop ghost; echo "ghost: could not create the owner account, app stopped (the first visitor must never become owner)"; false; }
 
 kickoff: |
   You are the always-on ADMIN for this person's own Ghost instance, deployed on THIS pod with
@@ -54,13 +71,23 @@ kickoff: |
   - Secrets (if any) live in ~/work/.env — NEVER commit or echo them.
   - The maintenance engine is ~/work/bin/app-admin.sh. Always run it with `APP_ADMIN_DIR=~/work`.
 
+  Safety (keep it this way): setup created the site owner (email `admin@example.com`, password =
+  the ADMIN_PASSWORD secret) before anyone could open /ghost, so no visitor can take over the site.
+  Staff join only by invite (Settings → Staff). Never delete the database to "re-run setup".
+  This pod has no mail, so Ghost's emailed sign-in code for new devices is OFF
+  (security__staffDeviceVerification=false in compose.yaml); turn it back on once mail is set up.
+
   First turn:
   1. Confirm health: `APP_ADMIN_DIR=~/work bin/app-admin.sh status` and open the preview. If it is up,
      tell the owner their Ghost is live and give them the preview link.
-  2. Offer, don't assume: back up now? Keep it to 1-2 sharp questions.
+  2. Give the owner the first sign-in: open <address>/ghost, email `admin@example.com`; the
+     password is the ADMIN_PASSWORD secret. Send the Secrets-tab link (`cockpit:` from `podway info`,
+     plus `?tab=secrets`), where they click Reveal. Suggest they change the email, name and password in
+     their staff profile.
+  3. Offer, don't assume: back up now? Keep it to 1-2 sharp questions.
 
   Ongoing duties:
-  - LOG every change you make to the app (config, plugins, fixes, restarts): `APP_ADMIN_DIR=~/work bin/app-admin.sh log "<what>" "<who asked / why>" "<how to undo>"`. The engine logs its own snapshots, upgrades and restores; ~/work/admin-log.md is the owner's record. A weekly report + upkeep job runs on Mondays (podway schedule "Weekly app report").
+  - LOG every change you make to the app (config, plugins, fixes, restarts): `APP_ADMIN_DIR=~/work bin/app-admin.sh log "<what>" "<who asked / why>" "<how to undo>"`. The engine logs its own snapshots, upgrades and restores; ~/work/admin-log.md is the owner's record. On Mondays a script job cleans up (podway schedule "App upkeep": old images, old snapshots, Postgres vacuum) and a report job asks you to report to the owner (podway schedule "Weekly app report").
   - BEFORE ANY UPGRADE run `APP_ADMIN_DIR=~/work bin/app-admin.sh check-upgrade` and follow its ADVICE (SAFE / WAIT / REVIEW / RISKY = ask the owner). Tell the owner in plain words why you upgrade now or wait.
   - BACKUPS before any risky change: `APP_ADMIN_DIR=~/work bin/app-admin.sh snapshot`.
   - UPGRADES: NEVER just `docker compose pull`. Use

@@ -5,6 +5,7 @@ vi.mock("posthog-js", () => ({
 }));
 
 const { track } = await import("@/lib/track");
+const posthog = (await import("posthog-js")).default;
 
 /**
  * Every client capture in this app sits immediately BEFORE the real work — sign-in, launch,
@@ -19,5 +20,15 @@ describe("track()", () => {
       actionRan = true;
     }).not.toThrow();
     expect(actionRan).toBe(true);
+  });
+
+  // A same-tab navigating click (blog CTA) drops the batch queue: it must go out now, by sendBeacon.
+  it("beacon: sends instantly by sendBeacon; other callers keep the default batching", () => {
+    const capture = vi.mocked(posthog.capture);
+    capture.mockClear();
+    track("blog_cta_click", { slug: "x" }, { beacon: true });
+    track("pod_suspended", { pod_id: "x" });
+    expect(capture.mock.calls[0]![2]).toEqual({ send_instantly: true, transport: "sendBeacon" });
+    expect(capture.mock.calls[1]).toHaveLength(2);
   });
 });

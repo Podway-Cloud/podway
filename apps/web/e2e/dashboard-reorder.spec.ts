@@ -25,9 +25,14 @@ test("pod cards reorder by dragging anywhere on the card, and the order persists
   // Grab each card by its MIDDLE (the name/status area), not the 24 px grip. Retried: both pods are still
   // starting, so their cards change height mid-drag and a drop can land off target (CI flake, 2026-10-14). A
   // broken drag fails every try, so this cannot hide a real regression.
+  // The save is a fire-and-forget server action (POST /dashboard). Reloading while it is still in flight
+  // aborts it (ECONNRESET) and the order is lost — on a busy CI box that raced and lost twice (#610,
+  // 2026-11-05). Wait for the save to land before the reload; a drop that never saves fails here.
+  let saved: Promise<boolean> | null = null;
   await expect(async () => {
     const order = (await names()).filter((n) => n.startsWith(p));
     if (order[0] === before[1]) return; // already swapped by an earlier try
+    saved = page.waitForResponse((r) => r.request().method() === "POST" && new URL(r.url()).pathname === "/dashboard" && r.ok(), { timeout: 30_000 }).then(() => true, () => false);
     const first = page.getByTestId("pod-card").filter({ has: page.getByRole("button", { name: `Reorder ${before[0]}` }) });
     const second = page.getByTestId("pod-card").filter({ has: page.getByRole("button", { name: `Reorder ${before[1]}` }) });
     const a = (await first.boundingBox())!;
@@ -42,6 +47,7 @@ test("pod cards reorder by dragging anywhere on the card, and the order persists
     await expect(page).toHaveURL(/\/dashboard\/?$/); // the release after a drag did NOT open the pod
     await expect.poll(async () => (await names()).filter((n) => n.startsWith(p)), { timeout: 5_000 }).toEqual([before[1], before[0]]);
   }).toPass({ timeout: 60_000 });
+  expect(await saved, "the drag's save (POST /dashboard) must land before the reload").toBe(true);
   await page.reload();
   await expect.poll(async () => (await names()).filter((n) => n.startsWith(p))).toEqual([before[1], before[0]]);
 

@@ -1,0 +1,101 @@
+---
+title: Glossary
+description: The words this manual uses, in plain English.
+---
+
+## Agent
+
+An AI that does work on its own, step by step. On Podway the agent is Claude Code (from Anthropic) or
+Codex (from OpenAI). This manual often just says "the AI".
+
+## App pod
+
+A pod that runs one ready-made app, such as Ghost or Vaultwarden. Podway installs and maintains it.
+See [Hosting an app](/docs/hosting-an-app).
+
+## Asks list
+
+A list the AI keeps of things only you can do, such as adding a key or making a decision. It names
+new items in its replies. Ask it to show the list at any time.
+
+## Custom domain
+
+Your own web address, such as `app.example.com`, pointed at a pod. See
+[Your app's address](/docs/connectivity/previews#custom-domain).
+
+## Dev server
+
+The program that runs your app while you build it. It shows changes as soon as you save them.
+
+## DNS record
+
+A setting at the company where you bought your domain. It tells the internet where the domain
+points. Podway shows you the exact records to add.
+
+## Environment variable
+
+A named setting, such as `OPENAI_API_KEY`, that a program reads when it starts. Podway gives your
+secrets to the pod this way.
+
+## Home folder
+
+The pod's main folder. Everything in it is kept through restarts, updates and suspends.
+
+## Pod
+
+A private cloud computer for one project. It runs 24/7 and has its own files, database and web
+address.
+
+## Port
+
+A numbered "door" a program listens on for web traffic. A pod's preview link shows port 3000.
+
+## Preview link
+
+The web address of your pod's app, on `podway.site`. Only you can open it, unless you make it public.
+
+## Relay
+
+A small program you run on your own computer, so the pod can reach sites that block cloud servers.
+See [Web access and Relay](/docs/connectivity/web-access-and-relay).
+
+## Remote Control
+
+Anthropic's link between the Claude app and a Claude Code session running elsewhere, such as on
+your pod.
+
+## Repository
+
+A project's code folder, with its full history, usually kept on GitHub.
+
+## Restore point
+
+A daily snapshot of a pod's home folder, kept for 7 days. See
+[Backups and restores](/docs/core-concepts/backups).
+
+## Secret
+
+A password, token or API key the pod needs. You add secrets on the pod's **Secrets** tab, never in
+the chat. See [Secrets](/docs/core-concepts/secrets).
+
+## Skill
+
+A set of tested instructions that teaches the AI one kind of work, such as running an app safely.
+Pods come with skills for the work they were made for.
+
+## Snapshot
+
+A frozen copy of data at one moment, used to go back if something breaks.
+
+## Startup command
+
+A command Podway runs every time the pod starts, so a service comes back after a restart. See
+[Services and databases](/docs/automation/services-and-processes).
+
+## Suspend
+
+Stop a pod but keep all its data. A suspended pod costs $1 a month. **Resume** starts it again.
+
+## Workspace pod
+
+A pod for building and changing software with an AI agent. See [Get started](/docs/getting-started).

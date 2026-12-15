@@ -371,6 +371,53 @@ describe("syncSubscription — the charge orchestration", () => {
   });
 });
 
+describe("PODWAY_BILLING_MOCK_CHARGES — nobody is charged (owner, 2026-12-14)", () => {
+  afterEach(() => {
+    delete process.env.PODWAY_BILLING_MOCK_CHARGES;
+  });
+  function chargeStripe() {
+    const spies = {
+      create: vi.fn(async () => ({ id: "sub_new", items: { data: [] } })),
+      cancel: vi.fn(async () => ({})),
+      list: vi.fn(async () => ({ data: [] })),
+      itemCreate: vi.fn(),
+      pricesList: vi.fn(async ({ lookup_keys }: { lookup_keys: string[] }) => ({
+        data: lookup_keys.map((lk) => ({ lookup_key: lk, id: `price_${lk}` })),
+      })),
+    };
+    const stripe = fakeStripe({
+      customers: { create: async () => ({ id: "cus_new" }) },
+      prices: { list: spies.pricesList, create: vi.fn() },
+      subscriptions: { list: spies.list, create: spies.create, cancel: spies.cancel },
+      subscriptionItems: { create: spies.itemCreate, update: vi.fn(), del: vi.fn() },
+    });
+    return { spies, stripe };
+  }
+
+  it("mock ON: syncSubscription makes no Stripe call and logs the would-be monthly charge", async () => {
+    process.env.PODWAY_BILLING_MOCK_CHARGES = "1";
+    const db = await freshDb();
+    await seedUser(db, "u1");
+    await seedAccount(db, "u1", "cus_1", true);
+    const { spies, stripe } = chargeStripe();
+    const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const r = await new BillingService(db, stripe).syncSubscription("u1", [{ podId: "p1", size: "m", status: "running" }]);
+    expect(r).toEqual({ skipped: "mock-charges", items: 1 });
+    for (const spy of Object.values(spies)) expect(spy).not.toHaveBeenCalled();
+    expect(log).toHaveBeenCalledWith("billing_mock_charge", expect.stringContaining('"ownerId":"u1","monthlyCents":1200'));
+    log.mockRestore();
+  });
+
+  it("mock OFF: syncSubscription still creates the subscription (unchanged)", async () => {
+    const db = await freshDb();
+    await seedUser(db, "u1");
+    await seedAccount(db, "u1", "cus_1", true);
+    const { spies, stripe } = chargeStripe();
+    await new BillingService(db, stripe).syncSubscription("u1", [{ podId: "p1", size: "m", status: "running" }]);
+    expect(spies.create).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("per-app revenue support (app-maker revenue share, 2026-10-09)", () => {
   const prices = { list: async ({ lookup_keys }: { lookup_keys: string[] }) => ({ data: lookup_keys.map((lk) => ({ lookup_key: lk, id: `price_${lk}` })) }), create: vi.fn() };
 
@@ -388,7 +435,7 @@ describe("per-app revenue support (app-maker revenue share, 2026-10-09)", () => 
         }),
       },
     });
-    await new BillingService(db, stripe).syncSubscription("u1", [{ podId: "pod-a", size: "s", status: "running" }]);
+    await new BillingService(db, stripe).syncSubscription("u1", [{ podId: "pod-a", size: "m", status: "running" }]); // a Medium: a Small is the free early-access pod
     const rows = await db.select().from(podEvents).where(eq(podEvents.type, "billing_item"));
     expect(rows.map((r) => ({ pod: r.podId, owner: r.ownerId, meta: r.meta }))).toEqual([{ pod: "pod-a", owner: "u1", meta: { subscriptionItem: "si_0" } }]);
   });

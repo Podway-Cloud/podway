@@ -49,7 +49,8 @@ export function writeReports(
       // `fetch_outcome_rejected` log on every relay hiccup. Recording a transient failure
       // as durable is the exact mistake that once silently killed the relay for a domain
       // the owner had just logged into — so it stops here.
-      if (r.outcome === "timeout") continue;
+      // Same for `error` (the rung's own machinery broke, e.g. a relay with no browser).
+      if (r.outcome === "timeout" || r.outcome === "error") continue;
       appendFileSync(REPORTS_PATH, JSON.stringify({ domain, ...r, at }) + "\n");
     }
   } catch {

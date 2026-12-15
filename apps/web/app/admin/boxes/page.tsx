@@ -1,8 +1,8 @@
 import Link from "next/link";
 import { POD_TIERS, isPodSize, type BoxStats } from "@podway/shared";
 import { requireAdmin } from "@/lib/access";
-import { getPodService } from "@/lib/pod-service";
-import { boxCapacity, soldMbOf } from "@/lib/box-capacity";
+import { getPodService, incusBoxList } from "@/lib/pod-service";
+import { boxCapacity, boxMemTone, soldMbOf } from "@/lib/box-capacity";
 import { listImages } from "@/lib/image-manifest";
 import { imageVersionLabel, sameDigest } from "@/lib/pod-image";
 import DashboardPage from "@/components/dashboard-page";
@@ -18,7 +18,12 @@ export const dynamic = "force-dynamic";
  */
 
 const BOX_USD_PER_MONTH = Number(process.env.PODWAY_BOX_USD_PER_MONTH ?? 160);
-const GATE_GB = Number(process.env.PODWAY_BOX_RAM_GB) || null;
+// Each box's own gate (multi-box-us): BoxStats.name is the box's region; box 1 keeps PODWAY_BOX_RAM_GB.
+// A listed box without its own _RAM_GB has no gate (as the control plane); no Incus list (fake) ⇒ the env.
+const gateGbFor = (box: BoxStats) => {
+  const b = incusBoxList().find((x) => x.region === box.name);
+  return b ? (b.ramGb ?? null) : Number(process.env.PODWAY_BOX_RAM_GB) || null;
+};
 
 function gb(mb: number): string {
   return `${(mb / 1024).toFixed(mb < 10 * 1024 ? 1 : 0)} GB`;
@@ -50,13 +55,14 @@ const SEG = {
 } as const;
 
 async function BoxSection({ box, now }: { box: BoxStats; now: number }) {
+  const GATE_GB = gateGbFor(box);
   const c = boxCapacity(box, GATE_GB);
   const images = await listImages().catch(() => []);
   const versionOf = (d: string | null | undefined) =>
     d ? imageVersionLabel(images.find((i) => sameDigest(i.digest, d))?.version, d) : "—";
   const recs = new Map((await getPodService().listAllPods().catch(() => [])).map((p) => [p.id, p]));
   const diskPct = pct(box.diskUsedMb, box.diskTotalMb);
-  const freeTone = c.freeMb < 12 * 1024 ? "bad" : c.freeMb < 24 * 1024 ? "warn" : undefined;
+  const freeTone = boxMemTone(c.freeMb, box.memPressure);
   const verdictTone = c.verdict === "over" ? "bad" : c.verdict === "tight" ? "warn" : c.verdict === "fits" ? "ok" : undefined;
   const pods = [...box.pods].sort((a, b) => (b.ramUsedMb ?? -1) - (a.ramUsedMb ?? -1));
 
@@ -77,7 +83,12 @@ async function BoxSection({ box, now }: { box: BoxStats; now: number }) {
       )}
 
       <div className="grid grid-cols-2 gap-x-4 gap-y-4 sm:grid-cols-4 sm:gap-x-0">
-        <Stat label="Free RAM" value={gb(c.freeMb)} sub={`of ${gb(box.ramTotalMb)}`} tone={freeTone} />
+        <Stat
+          label="Free RAM"
+          value={gb(c.freeMb)}
+          sub={`of ${gb(box.ramTotalMb)}${box.swapTotalMb ? ` · swap ${gb(box.swapUsedMb ?? 0)} of ${gb(box.swapTotalMb)} used` : ""}${(box.memPressure ?? 0) >= 1 ? ` · waiting on memory ${Math.round(box.memPressure!)}%` : ""}`}
+          tone={freeTone}
+        />
         <Stat
           label="Sold"
           value={gb(c.soldMb)}
@@ -132,7 +143,7 @@ async function BoxSection({ box, now }: { box: BoxStats; now: number }) {
             <tr className="text-left text-[11px] uppercase tracking-wide text-muted-foreground">
               <th className="px-3 py-2 font-medium">Pod</th>
               <th className="px-3 py-2 font-medium">Status</th>
-              <th className="px-3 py-2 text-right font-medium">RAM on box / size</th>
+              <th className="px-3 py-2 text-right font-medium">Held on box / size</th>
               <th className="px-3 py-2 font-medium">
                 <span className="sr-only">Share of size</span>
               </th>
@@ -166,7 +177,7 @@ async function BoxSection({ box, now }: { box: BoxStats; now: number }) {
                   <td className="w-28 px-3 py-2.5">
                     <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-3">
                       <div
-                        className={(p.ramUsedMb ?? 0) > sizeMb * 0.9 ? "h-full bg-warning" : "h-full bg-primary"}
+                        className="h-full bg-primary"
                         style={{ width: `${pct(p.ramUsedMb ?? 0, sizeMb)}%` }}
                       />
                     </div>

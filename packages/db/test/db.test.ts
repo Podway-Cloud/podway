@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from "vitest";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import {
   createTestDb,
   user,
@@ -120,5 +120,16 @@ describe("pod_base_images carries an optional version (release-versioning migrat
     cur = await db.select().from(podBaseImages).where(eq(podBaseImages.status, "current"));
     expect(cur[0].version).toBe("0.1.0");
     expect(cur[0].digest).toBe("older");
+  });
+});
+
+describe("session time zone", () => {
+  // `timestamp` columns default to now() while drizzle writes JS Dates as UTC; a non-UTC session skewed
+  // chat cursors by the zone offset (CI box, 2026-11-04). Run with TZ=Europe/Berlin to see it bite.
+  it("is pinned to UTC, so now() and JS Dates agree", async () => {
+    const t = await createTestDb();
+    close = t.close;
+    const r = await t.db.execute<{ d: number }>(sql`select abs(extract(epoch from (now()::timestamp - ${new Date().toISOString()}::timestamp))) as d`);
+    expect(Number((r as unknown as { rows: { d: number }[] }).rows[0].d)).toBeLessThan(60);
   });
 });

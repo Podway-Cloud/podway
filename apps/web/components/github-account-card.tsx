@@ -147,6 +147,9 @@ export function GithubAccountCard() {
           </span>
           <div className="min-w-0">
             <h2 className="text-[15.5px] font-semibold">GitHub</h2>
+            <p className="mt-0.5 text-[12.5px] text-muted-foreground">
+              Lets your pods copy your code from GitHub and save their work back.
+            </p>
             {login && (
               <p className="mt-0.5 truncate text-[12.5px] text-muted-foreground">
                 Connected as <GithubHandle login={login} /> · reused by every pod
@@ -213,8 +216,8 @@ export function GithubAccountCard() {
           <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3">
             <span className="text-[12px] text-muted-foreground">Disconnecting revokes GitHub from every pod.</span>
             <div className="flex items-center gap-2">
-              <Button variant="outline" size="sm" onClick={connect} disabled={busy || !!device}>
-                {busy ? "Reconnecting…" : "Reconnect"}
+              <Button pending={busy} pendingLabel="Reconnecting…" variant="outline" size="sm" onClick={connect} disabled={busy || !!device}>
+                Reconnect
               </Button>
               <Button
                 variant="outline"
@@ -231,13 +234,13 @@ export function GithubAccountCard() {
       ) : (
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border/60 px-5 py-4">
           <span className="text-[12.5px] text-muted-foreground">
-            Connect once — every pod you launch or add then reuses it, no per-pod sign-in.
+            Needed when an agent should work on a project you already have.
           </span>
           {device ? (
             <Button variant="outline" size="sm" onClick={cancelConnect}>Cancel</Button>
           ) : (
-            <Button variant="outline" size="sm" onClick={connect} disabled={busy}>
-              {busy ? "Connecting…" : "Connect GitHub"}
+            <Button pending={busy} pendingLabel="Connecting…" variant="outline" size="sm" onClick={connect} disabled={busy}>
+              Connect GitHub
             </Button>
           )}
         </div>

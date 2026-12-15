@@ -5,7 +5,7 @@
 // Regenerate: pnpm skills:registry
 import type { SkillEntry, SkillsStats } from "./skills-registry";
 
-export const SKILLS_GENERATED_AT = "2026-09-04";
+export const SKILLS_GENERATED_AT = "2026-10-17";
 export const SKILLS_STATS: SkillsStats = {
   "shipped": 36,
   "vetted": 35,
@@ -60,7 +60,8 @@ export const SKILLS: SkillEntry[] = [
     "guardrails": [],
     "provenance": "recorded",
     "usedBy": [
-      "byo-project"
+      "byo-project",
+      "public-project"
     ],
     "staleLedgerEntry": false
   },
@@ -252,7 +253,8 @@ export const SKILLS: SkillEntry[] = [
     "guardrails": [],
     "provenance": "recorded",
     "usedBy": [
-      "byo-project"
+      "byo-project",
+      "public-project"
     ],
     "staleLedgerEntry": false
   },
@@ -464,7 +466,8 @@ export const SKILLS: SkillEntry[] = [
     "guardrails": [],
     "provenance": "recorded",
     "usedBy": [
-      "byo-project"
+      "byo-project",
+      "public-project"
     ],
     "staleLedgerEntry": false
   },
@@ -540,7 +543,8 @@ export const SKILLS: SkillEntry[] = [
     ],
     "provenance": "recorded",
     "usedBy": [
-      "byo-project"
+      "byo-project",
+      "public-project"
     ],
     "staleLedgerEntry": false
   },
@@ -612,7 +616,8 @@ export const SKILLS: SkillEntry[] = [
     "guardrails": [],
     "provenance": "recorded",
     "usedBy": [
-      "byo-project"
+      "byo-project",
+      "public-project"
     ],
     "staleLedgerEntry": false
   },
@@ -804,7 +809,8 @@ export const SKILLS: SkillEntry[] = [
     "guardrails": [],
     "provenance": "recorded",
     "usedBy": [
-      "byo-project"
+      "byo-project",
+      "public-project"
     ],
     "staleLedgerEntry": false
   },
@@ -830,7 +836,8 @@ export const SKILLS: SkillEntry[] = [
     ],
     "provenance": "recorded",
     "usedBy": [
-      "byo-project"
+      "byo-project",
+      "public-project"
     ],
     "staleLedgerEntry": false
   },
@@ -955,6 +962,7 @@ export const SKILLS: SkillEntry[] = [
     "provenance": "recorded",
     "usedBy": [
       "byo-project",
+      "public-project",
       "web-app (shared)"
     ],
     "staleLedgerEntry": false

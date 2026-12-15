@@ -12,6 +12,7 @@
  *    about to be, `warn` = degraded and worth acting on, `info` = worth knowing in
  *    a report but not worth interrupting anyone.
  */
+import { stuckIssueText, type StuckIssue } from "./agent-unstick.js";
 
 export type IssueSeverity = "critical" | "warn" | "info";
 
@@ -27,17 +28,51 @@ export interface PodIssue {
   fixable: boolean;
   /** Set when the issue belongs to one agent, so its card can own it. */
   agent?: string;
+  /** Raw evidence for a reader with a terminal (doctor, a bug report): e.g. a crash-looping
+   * process's exit code and last log lines, already scrubbed of secrets. Not shown in the cockpit. */
+  evidence?: string;
+  /** When this problem's episode began (epoch ms) — the agent-job notice is deduped on it. */
+  since?: number;
 }
 
 export interface HealthInput {
   sessionAlive: boolean;
-  agents: { id: string; window: number | null; authed: boolean; loginExpired?: boolean; needsReauth?: boolean; stuckGate?: string; contextReset?: boolean; expiresAt?: number | null }[];
+  agents: {
+    id: string;
+    window: number | null;
+    authed: boolean;
+    loginExpired?: boolean;
+    needsReauth?: boolean;
+    stuckGate?: string;
+    /** agent-unstick.ts could not fix it (or it keeps coming back): the owner is emailed by the gateway. */
+    stuckAlert?: { issue: StuckIssue; since: number };
+    contextReset?: boolean;
+    expiresAt?: number | null;
+    /** The classifier's verdict (shared/agent-auth). `needs-login` reaches an agent whose credentials
+     * file is GONE — the case loginExpired/needsReauth never see (6 pods, 2026-11-05). */
+    authState?: { state: string; reason?: string };
+    /** The window exists but the agent exited to a bare shell (PODWAY-AGENT-EXITED in its pane). */
+    exited?: boolean;
+  }[];
+  /** Where the owner signs an agent in again (the pod's cockpit). Absent → the detail names the tab. */
+  cockpitUrl?: string | null;
+  /** First-boot setup is over. A never-signed-in agent before that is onboarding, not a problem. */
+  onboarded?: boolean;
+  /** Last exit code + log lines of each backed-off `startup:<slug>` target (scrubbed). */
+  startupEvidence?: Record<string, { exitCode: number | null; tail: string[] }>;
+  /** Root filesystem `/`. totalMb 0 = unknown. */
+  rootDisk?: { usedMb: number; totalMb: number };
+  /** Agents that did not come back after the last bundle/image switch, even after one restore. */
+  postUpdateDown?: string[];
   /** Targets the watchdog stopped trying to repair. */
   repairGaveUp: string[];
   /** For a given `startup:<slug>` target, the working directory its command `cd`s into that no
    * longer EXISTS. Such a command can never succeed, so the generic "we backed off, retry it"
    * advice is actively wrong — retrying cannot recreate a directory. Absent for healthy commands. */
   startupMissingDir?: Record<string, string>;
+  /** `startup:<slug>` → when its current failing episode began (epoch ms). Survives the job flapping
+   * up for a second; cleared only once it has stayed up 10 minutes. Carried as `issue.since`. */
+  startupFailingSince?: Record<string, number>;
   /** Home volume. totalMb 0 = unknown (don't invent a disk problem). */
   disk: { usedMb: number; totalMb: number };
   /** RAM. availableMb from /proc/meminfo MemAvailable. Optional/absent → no memory
@@ -53,7 +88,17 @@ export interface HealthInput {
   /** Codex is on this pod and signed in, but its RC daemon binary is missing —
    * the pod CANNOT start remote control, however many times you ask it to. */
   codexRuntimeMissing?: boolean;
+  /** Age (ms) of the oldest failed-job notice not yet typed into the agent's session; null = none. */
+  jobAlertHeldMs?: number | null;
+  /** A chat job held back (scheduler `jobHeld`): its age and the one-line reason; null = none. */
+  jobHeld?: { ms: number; why: string } | null;
 }
+
+/** A chat job held this long gets ONE owner-visible line naming the job and what holds it. */
+export const JOB_HELD_MS = 60 * 60_000;
+
+/** A failed scheduled job's notice older than this has not reached the agent — say so out of band. */
+export const JOB_ALERT_HELD_MS = 30 * 60_000;
 
 /** Below this share of free disk the pod is in trouble; most repairs need space. */
 export const DISK_CRITICAL_FREE = 0.05;
@@ -90,6 +135,21 @@ export function computeIssues(input: HealthInput): PodIssue[] {
         severity: "warn",
         title: "Disk is running low",
         detail: "Under 15% free on the pod's home volume.",
+        fixable: true,
+      });
+    }
+  }
+
+  // Root filesystem — packages, logs and caches live here, not on the home volume; a full `/` breaks
+  // apt, the journal and tmp files while the home volume reads fine.
+  if (input.rootDisk && input.rootDisk.totalMb > 0) {
+    const free = (input.rootDisk.totalMb - input.rootDisk.usedMb) / input.rootDisk.totalMb;
+    if (free < DISK_WARN_FREE) {
+      issues.push({
+        id: "root-disk-low",
+        severity: free < DISK_CRITICAL_FREE ? "critical" : "warn",
+        title: "The pod's system disk is almost full",
+        detail: `Under ${free < DISK_CRITICAL_FREE ? 5 : 15}% free on the system disk (/). Package installs and logs start failing — Repair clears package and log caches.`,
         fixable: true,
       });
     }
@@ -138,6 +198,7 @@ export function computeIssues(input: HealthInput): PodIssue[] {
     // an agent (that would make the cockpit render a phantom agent card).
     const startupSlug = target.startsWith("startup:") ? target.slice("startup:".length) : null;
     const missingDir = input.startupMissingDir?.[target];
+    const ev = input.startupEvidence?.[target];
     issues.push({
       id: `repair-gave-up:${target}`,
       severity: "critical",
@@ -159,12 +220,17 @@ export function computeIssues(input: HealthInput): PodIssue[] {
             `Its folder ${missingDir} no longer exists, so it fails every time it starts — retrying won't help. Recreate that folder, or remove the command with 'podway startup remove ${startupSlug}'.`
           : startupSlug === "dev-server"
             ? "It kept failing, so podway backed off — it retries automatically. Recover it now with 'podway dev restart' (or 'podway doctor --fix')."
-            : `It kept failing, so podway backed off — it retries automatically. Recover it now with 'podway startup restart ${startupSlug}' (or 'podway doctor --fix').`
+            : // An agent-added job (alerts option B): doctor does NOT restart it — a restart of a job that
+              // exits at once only produced a fake "fixed". The agent fixes or removes it.
+              `It keeps exiting, so podway backed off — it retries about every 10 minutes. Fix it, then 'podway startup restart ${startupSlug}', or remove it with 'podway startup remove ${startupSlug}'.`
         : "It was restarted several times and kept failing, so Podway backed off. Run 'podway doctor --fix', or suspend and resume the pod from the dashboard.",
-      // The startup/dev cases are recoverable now (doctor --fix restarts them); only the session case
-      // isn't self-fixable from here. A missing folder is NOT fixable by a restart, so don't offer it.
-      fixable: Boolean(startupSlug) && !missingDir,
+      // Only the dev server is doctor-fixable (doctor --fix restarts it). An agent job is the agent's to
+      // fix; a missing folder is not fixable by a restart; the session case isn't self-fixable from here.
+      fixable: startupSlug === "dev-server" && !missingDir,
       ...(target === "session" || startupSlug ? {} : { agent: target }),
+      // Retrying again tells nobody WHY it fails; the last exit code and log lines usually do.
+      ...(ev ? { evidence: [`exit code: ${ev.exitCode ?? "unknown"}`, ...ev.tail].join("\n") } : {}),
+      ...(input.startupFailingSince?.[target] ? { since: input.startupFailingSince[target] } : {}),
     });
   }
 
@@ -180,6 +246,17 @@ export function computeIssues(input: HealthInput): PodIssue[] {
         detail: `${label(a.id)}'s login has expired — it can't work or connect until you reconnect it (Control → Reconnect ${label(a.id)}). Other agents and the pod are unaffected.`,
         fixable: false,
         agent: a.id,
+      });
+    } else if (a.stuckAlert && a.authed) {
+      // Only a signed-in agent can be stuck: one that never signed in is waiting for the owner's sign-in.
+      // id prefix `agent-stuck:` is what the gateway emails on (once per pod and issue per 24 h).
+      issues.push({
+        id: `agent-stuck:${a.id}:${a.stuckAlert.issue}`,
+        severity: "warn",
+        ...stuckIssueText(a.stuckAlert.issue, label(a.id)),
+        fixable: false,
+        agent: a.id,
+        since: a.stuckAlert.since,
       });
     } else if (a.stuckGate) {
       // The menu watchdog found the agent stuck at a gate it can't safely auto-answer (an owner
@@ -230,8 +307,34 @@ export function computeIssues(input: HealthInput): PodIssue[] {
         fixable: false,
         agent: a.id,
       });
+    } else if (a.authState?.state === "needs-login" && (a.authState.reason !== "never" || input.onboarded)) {
+      // No credentials file at all (or a login that exited): loginExpired/needsReauth need a file to
+      // see, so a pod whose sign-in was wiped said nothing (6 pods, 2026-11-05). Codex included.
+      const where = input.cockpitUrl ? ` Sign in again here: ${input.cockpitUrl}` : ` Sign in again from the Control tab.`;
+      issues.push({
+        id: `agent-needs-signin:${a.id}`,
+        severity: "warn",
+        title: `${label(a.id)} needs you to sign in`,
+        detail: `${label(a.id)} is not signed in, so it can't work or connect.${where}`,
+        fixable: false,
+        agent: a.id,
+      });
     }
-    if (a.window !== null) continue;
+    if (a.window !== null) {
+      // The window is there but the agent exited to a bare shell — what doctor saw and /healthz did not
+      // (technical-chinchilla, 2026-11-05). Same id as doctor's, so doctor's --fix result replaces it.
+      if (a.exited && !input.repairGaveUp.includes(a.id)) {
+        issues.push({
+          id: `agent-dead:${a.id}`,
+          severity: "warn",
+          title: `${label(a.id)} stopped running`,
+          detail: `${label(a.id)}'s window is a plain shell now, so anything typed to it goes nowhere. Use Repair to restart it.`,
+          fixable: true,
+          agent: a.id,
+        });
+      }
+      continue;
+    }
     if (input.repairGaveUp.includes(a.id)) continue; // already reported, louder
     issues.push({
       id: `agent-not-running:${a.id}`,
@@ -243,13 +346,24 @@ export function computeIssues(input: HealthInput): PodIssue[] {
     });
   }
 
+  for (const id of input.postUpdateDown ?? []) {
+    issues.push({
+      id: `post-update-down:${id}`,
+      severity: "warn",
+      title: `${label(id)} didn't come back after the update`,
+      detail: `Five minutes after the last update ${label(id)} was still not running or not reachable, and one automatic restore did not help. Use Repair, or open the terminal.`,
+      fixable: true,
+      agent: id,
+    });
+  }
+
   if (input.codexRuntimeMissing) {
     issues.push({
       id: "codex-runtime-missing",
       severity: "warn",
       title: "Codex remote control can’t start on this pod",
       detail:
-        "The daemon Codex pairing needs was never installed here — pods that gained Codex after launch missed it. Update this pod (Settings → Update) and it will install.",
+        "The Codex build that pairing needs (~/.codex/packages/standalone) is missing and Podway could not copy it in. Update this pod (Settings → Update) to install it.",
       fixable: false,
       agent: "codex",
     });
@@ -262,6 +376,33 @@ export function computeIssues(input: HealthInput): PodIssue[] {
       title: "Scheduled jobs aren't running",
       detail: "This pod has jobs configured, but the scheduler isn't alive to run them.",
       fixable: true,
+    });
+  }
+
+  // The scheduler types a failed job's notice only when the agent can take a turn. A question box left
+  // open overnight held a time-critical alert 12 h with nobody told (crypto sail club, 2026-11-30).
+  if ((input.jobAlertHeldMs ?? 0) > JOB_ALERT_HELD_MS) {
+    const min = Math.round(input.jobAlertHeldMs! / 60_000);
+    const ago = min < 90 ? `${min} min` : `${Math.round(min / 60)} h`;
+    issues.push({
+      id: "job-alert-held",
+      severity: "warn",
+      title: "A failed scheduled job hasn't reached the agent",
+      detail: `A scheduled script failed ${ago} ago and the agent hasn't seen it: it is busy, or stopped at a question waiting for your answer. Open the terminal tab; \`podway schedule list\` shows the failure.`,
+      fixable: false,
+    });
+  }
+
+  // A chat job waits (by design) while Claude is at a question — but the owner must learn WHICH job and
+  // WHY, not just "jobs overdue" to ops (podway ops morning brief, 3 h behind an AskUserQuestion, 2026-12-02).
+  if (input.jobHeld && input.jobHeld.ms > JOB_HELD_MS) {
+    const h = Math.round(input.jobHeld.ms / 3_600_000);
+    issues.push({
+      id: "job-held",
+      severity: "warn",
+      title: input.jobHeld.why,
+      detail: `${input.jobHeld.why} — held ${h} h. It runs as soon as Claude can take a turn; answer it in the terminal tab.`,
+      fixable: false,
     });
   }
 

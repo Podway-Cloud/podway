@@ -1,0 +1,69 @@
+---
+title: Hosting an app
+description: What Podway does for an app pod on its own, the first steps in your app, and what an optional AI admin adds.
+---
+
+{/* Sources (checked 2026-11-24): openspec/specs/dashboard "An app pod opens on its running app; Claude is
+    optional"; components/app-first-landing.tsx (first steps, "Private to you until you share it");
+    packages/control-plane/src/app-watch.ts (5-min checks, FAILS_TO_ACT=2, restart, email, disk warning);
+    openspec/specs/control-plane "Automatic app updates" + app-auto-update.ts (weekly, 01:00–02:00 local,
+    SAFE only, emails); environments/_shared/app-admin/app-admin.sh check-upgrade (skip pre-releases, new
+    MAJOR needs the owner, settled after 7 days); components/pod-cockpit.tsx (Watch app, Automatic app
+    updates, Restart app); lib/claude-plan-faq.ts; app pods are cloud only (self-hosting.mdx). */}
+
+An **app pod** runs one ready-made open-source app, such as Ghost, Umami, Baserow or Vaultwarden.
+Podway installs it, keeps it running and keeps it up to date. You don't need a Claude plan or any
+technical skills. The full list is under **Apps** on the [home page](/#apps) and in the dashboard's
+**Create a pod → Apps**.
+
+## First steps in your app
+
+When the pod is ready, its page says so (for example, **Your Ghost is live**) and shows a preview. Then:
+
+1. Choose **Open** with the app's name, such as **Open Ghost**. The first start can take up to a minute.
+2. Create the app's admin account. Some apps show sign-in details on the pod page instead; use those.
+3. Bookmark the link. Only you can open it until you share it.
+
+To let others in, make the app public or put it on your own domain. See
+[Your app's address](/docs/connectivity/previews). Make sure the app has its own login first.
+
+## What Podway does for you
+
+These run on their own, with no AI. The first two are switches on the pod's **Settings** tab, on by
+default.
+
+- **Watch app.** Podway checks the app every 5 minutes. If it fails two checks in a row, Podway
+  restarts it and emails you. You get another email when it is back. Podway also emails you when the
+  pod's disk is getting full.
+- **Automatic app updates.** Once a week, at night (01:00–02:00 your time), Podway checks for a new
+  version. It installs only safe ones: test versions are skipped, a new version must be out for a
+  few days, and a new major version always waits for you. Podway saves a snapshot first. If the new
+  version does not start, Podway puts the old one back with its data. You get an email either way.
+- **Backups.** Every night the pod is copied to separate storage, and every update saves a snapshot
+  first. See [Backups and restores](/docs/core-concepts/backups).
+
+## When the app is down
+
+1. Wait for the email. Podway restarts a stopped app on its own.
+2. Still down? On the **Admin** tab, choose **Restart app**. It restarts only the app. The pod and
+   your data stay as they are.
+3. Still stuck? Email [support@podway.io](mailto:support@podway.io) with the pod's name.
+
+## The optional AI admin
+
+Connect your own Claude Pro or Max plan, or a ChatGPT plan for Codex, and the AI becomes the app's
+admin. On the pod's page, find **Let Claude run it for you** and choose **Connect Claude…** (for
+Codex, use **Enable Codex…** on the **Control** tab). The AI then:
+
+- handles the big upgrades that Podway leaves to you, such as a new major version;
+- looks for the cause when the app goes down, and fixes it if that is safe;
+- can restore a snapshot from before an upgrade;
+- sends you a short weekly report on the app.
+
+Without it, the app still runs, updates and gets backed up. The AI only adds the judgement calls.
+
+## Good to know
+
+- Apps are only on podway.io. A [self-hosted](/docs/self-hosting) install runs workspace pods only.
+- Some apps need more than the smallest size. The create page only offers sizes the app can run on.
+  See [Sizes and billing](/docs/billing).

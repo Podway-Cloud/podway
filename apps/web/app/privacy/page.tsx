@@ -6,7 +6,7 @@ export default function PrivacyPage() {
   return (
     <LegalDoc
       title="Privacy Policy"
-      updated="August 5, 2026"
+      updated="November 23, 2026"
       intro="How Podway collects, uses, and protects your information — written in plain language, and shaped by a product that is deliberately privacy-forward."
     >
       <h2>1. Who we are</h2>
@@ -23,8 +23,8 @@ export default function PrivacyPage() {
       <p>We keep this deliberately small. We collect:</p>
       <ul>
         <li>
-          <strong>Account information</strong> — when you sign in with GitHub: your email address,
-          name, and GitHub account identifier.
+          <strong>Account information</strong> — when you sign in with GitHub or Google: your email
+          address, name, and that account&rsquo;s identifier.
         </li>
         <li>
           <strong>Pod &amp; usage metadata</strong> — pods you launch, their size and lifecycle
@@ -37,8 +37,19 @@ export default function PrivacyPage() {
           volume. We do <strong>not</strong> mine or train on them.
         </li>
         <li>
-          <strong>Secrets</strong> — app secrets you set are stored <strong>encrypted</strong> and
-          are write-only in the UI (never shown again). We never log or display their values.
+          <strong>Secrets</strong> — app secrets you set are stored <strong>encrypted</strong>. As
+          the pod&rsquo;s owner you can reveal or copy a value in the dashboard, and each reveal is
+          logged. We never write their values to our logs.
+        </li>
+        <li>
+          <strong>What you ask the AI employee on our website</strong> — when you describe on our
+          business page how an AI employee should help you, we keep what you wrote and the agreement we
+          wrote back, for 90 days. It helps us improve that page, and if you sign up, your new pod
+          starts from it. Your words are sent to an AI model (through OpenRouter) to write the agreement.
+        </li>
+        <li>
+          <strong>Billing</strong> — if you add a card, Stripe collects and stores the card details. We
+          keep your Stripe customer reference, your credit balance and what each pod is billed.
         </li>
         <li>
           <strong>Support conversations</strong> — messages you send us through the in-app support
@@ -46,9 +57,11 @@ export default function PrivacyPage() {
         </li>
         <li>
           <strong>Product analytics</strong> — with your consent, how you use the app (pages, clicks,
-          performance). Analytics are scrubbed of credential-shaped values, the terminal and secret
-          inputs are excluded from any session recording, and we store the <em>domain only</em> for
-          the fleet&rsquo;s fetch-memory — never a URL, never page content, never who asked.
+          performance), and, with the same consent, Google Ads measurement of which ads lead to a
+          sign-up. Anything that looks like a password or key is removed from what we send, and the
+          terminal and secret inputs are excluded from any session recording. When an AI agent on a pod
+          reads a web page, Podway remembers only whether that website could be reached, by its name
+          (like example.com): never the full address, the page&rsquo;s content, or who asked.
         </li>
       </ul>
 
@@ -80,10 +93,18 @@ export default function PrivacyPage() {
       <h2>6. Sharing &amp; third parties (sub-processors)</h2>
       <p>We don&rsquo;t sell your personal information. We share it only with the providers we need to run the service:</p>
       <ul>
-        <li><strong>Fly.io</strong> — cloud hosting for pods and the app (region: Frankfurt, EU).</li>
-        <li><strong>PostHog</strong> — product analytics and support inbox (United States).</li>
-        <li><strong>Anthropic</strong> and <strong>OpenAI</strong> — the coding agents (Claude / Codex) you run, generally on your own subscription/login.</li>
-        <li><strong>GitHub</strong> — sign-in (OAuth) and, if you connect a repo, cloning it into your pod.</li>
+        <li><a href="https://www.hetzner.com/legal/privacy-policy"><strong>Hetzner</strong></a> — the servers your pods run on, and the nightly backups of your pods&rsquo; files (Falkenstein, Germany).</li>
+        <li><a href="https://fly.io/legal/privacy-policy"><strong>Fly.io</strong></a> — hosting for this website and the Podway app (Frankfurt, Germany).</li>
+        <li><a href="https://neon.com/privacy-policy"><strong>Neon</strong></a> — the app&rsquo;s database: your account, pods and billing records (Frankfurt, Germany).</li>
+        <li><a href="https://posthog.com/privacy"><strong>PostHog</strong></a> — product analytics (with your consent) and the support inbox (United States).</li>
+        <li><a href="https://policies.google.com/privacy"><strong>Google</strong></a> — Google Analytics and Google Ads measurement (their cookies only with your consent, see the <a href="/cookies">Cookie Policy</a>), Google sign-in if you use it, and Google Workspace, which sends our account and billing emails (United States).</li>
+        <li><a href="https://stripe.com/privacy"><strong>Stripe</strong></a> — card payments and billing, if you add a card (United States).</li>
+        <li><a href="https://www.anthropic.com/legal/privacy"><strong>Anthropic</strong></a> and <a href="https://openai.com/policies/privacy-policy"><strong>OpenAI</strong></a> — the coding agents (Claude / Codex) you run, generally on your own subscription/login.</li>
+        <li><a href="https://openrouter.ai/privacy"><strong>OpenRouter</strong></a> — routes the text you type on our business page to an AI model (Anthropic Claude) to write your employment agreement (United States).</li>
+        <li><a href="https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement"><strong>GitHub</strong></a> — sign-in (OAuth) and, if you connect a repo, cloning it into your pod.</li>
+        <li><a href="https://www.cloudflare.com/privacypolicy/"><strong>Cloudflare</strong></a> — only if you connect your Cloudflare account for a custom domain: we add the domain&rsquo;s DNS records there.</li>
+        <li><a href="https://jina.ai/legal/"><strong>Jina AI</strong></a> — when an AI agent on your pod reads a web page with Podway&rsquo;s fetch tool and the direct read fails, the page&rsquo;s address can be sent to Jina&rsquo;s reader service.</li>
+        <li><a href="https://telegram.org/privacy"><strong>Telegram</strong></a> — our internal alerts: we get a message with a new account&rsquo;s name and email.</li>
       </ul>
       <p>
         Each processes data under its own terms and our agreements. When an agent runs on your own
@@ -92,15 +113,19 @@ export default function PrivacyPage() {
 
       <h2>7. International data transfer</h2>
       <p>
-        Pods and the app are hosted in the EU (Frankfurt); some processors (e.g. PostHog) are in the
-        United States, so some data is transferred internationally. Where required, transfers rely on
+        Pods run on servers in Falkenstein, Germany, and the website, app and database are in Frankfurt,
+        Germany. Some processors (e.g. PostHog, Google, Stripe) are in the United States, so some data is
+        transferred internationally. Where required, transfers rely on
         appropriate safeguards such as Standard Contractual Clauses.
       </p>
 
       <h2>8. Data retention</h2>
       <p>
-        We keep account data while your account is active and delete it within 30 days of account
-        deletion. Pod content lives on your pod&rsquo;s volume until you delete the pod. Operational
+        We keep account data while your account is active. To delete your account, email{" "}
+        <a href="mailto:support@podway.io">support@podway.io</a> and we delete it, except data we must
+        keep for legal reasons. Pod content lives on your pod&rsquo;s volume until you delete the pod.
+        Nightly backups of a pod&rsquo;s files can remain after the pod or your account is deleted; email{" "}
+        <a href="mailto:privacy@podway.io">privacy@podway.io</a> to have them removed. Operational
         logs are kept for up to 90 days. Coarse analytics are retained per our analytics
         provider&rsquo;s settings. We may retain limited data longer where we must for legal reasons.
       </p>
@@ -118,15 +143,16 @@ export default function PrivacyPage() {
       <h2>10. Cookies &amp; tracking</h2>
       <p>
         We set strictly-necessary cookies for the app to work (e.g. your session and your cookie
-        choice). Non-essential analytics cookies run <strong>only after you accept</strong> them in
-        the consent banner. Details are in our <a href="/cookies">Cookie Policy</a>.
+        choice). Non-essential cookies, for analytics and advertising, run <strong>only after you
+        accept</strong> them in the consent banner. Details are in our <a href="/cookies">Cookie Policy</a>.
       </p>
 
       <h2>11. Security</h2>
       <p>
         We use encryption in transit, encrypted storage for secrets, access controls, and design the
         product to minimise what we collect (for example, the terminal and secret inputs are excluded
-        from analytics recording, and outbound analytics are scrubbed of credential-shaped values). No
+        from analytics recording, and anything that looks like a password or key is removed from
+        analytics). No
         system is perfectly secure; we cannot guarantee absolute security.
       </p>
 

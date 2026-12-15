@@ -276,3 +276,56 @@ images (so the changelog outlives the image store); prune frees disk, not histor
 - **WHEN** a new image is recorded
 - **THEN** prune SHALL run afterward with the new image protected, keeping the image store tidy
 
+
+### Requirement: App bundles are recorded beside images (fast-ship-loop, in progress)
+
+An app bundle (the pod-agent bundle, the podway scripts, rules, hooks and the agent CLIs) SHALL be
+recorded in `app_bundles` through `POST /api/admin/bundles` (ADMIN_API_TOKEN bearer), with its content ID,
+the SHA-256 of each archive, the agent CLI versions, the git range and an owner summary. Exactly one bundle
+SHALL be current; recording promotes and supersedes the prior one. Bundles and images share ONE version
+sequence (owner, 2026-11-02): a bundle takes the next patch above every version an image or a bundle
+already holds, and `record-image.sh` treats bundle versions (`GET /api/admin/bundles?versions=1`) as taken.
+A bundle SHALL carry Codex ONCE: the `codex-standalone-<v>` part (the RC daemon's build) also backs
+`/usr/local/bin/codex` (cli.list `codex codex-standalone-<v> packages/standalone/current/codex`); there is
+no npm `codex-<v>` part (it wrapped the same binary, ~430 MB twice per pod). A pod on an older bundle drops
+its `codex-<v>` part at gc; a rollback to that release reuses the current `codex` link.
+The content ID is identity. A malformed ID, digest or part name SHALL be
+refused with 400. Delivery to pods (`applyBundle`) is not live yet: see `openspec/changes/fast-ship-loop`.
+
+An image SHALL record the app bundle it carries (`pod_base_images.bundle_id`, posted by `record-image.sh`
+from the id `make-payload.sh` writes); a partial re-record that does not send it SHALL keep it. A pod is
+born on that bundle: provision installs it as `releases/<id>` with `current` pointing at it. When that
+baked bundle is behind the current one (`bundleBehind`, the Quick update's rule — images are built less often
+than bundles), the provisioner SHALL switch the new pod to the current bundle once, right after it is
+running with a healthy pod-agent (2026-11-29: a pod created on the 0.8.128 image while 0.8.136 was current
+missed a shipped fix). The switch is detached: the pod is already `running` and usable, and provisioning
+never waits on it. It is `applyPodBundle` (events `bundle_applied` / `bundle_failed`; a pod-agent that does
+not come back is switched back), holding the bundle claim so no other bundle path switches the pod meanwhile.
+A failure leaves the pod on its image's files, offering the Quick update. Self-host (`local` provider, no
+bundles) is skipped.
+
+#### Scenario: A pod created between an image and a newer bundle
+- **WHEN** a pod is provisioned on image 0.8.128 while bundle 0.8.136 is current
+- **THEN** once it is running it switches to 0.8.136, records `bundle_applied`, and its row's `bundle_id` is that bundle
+
+#### Scenario: The switch fails on a new pod
+- **WHEN** the new pod's pod-agent does not come back on the bundle
+- **THEN** it is switched back, `bundle_failed` is recorded, and the pod stays running on its image's files
+
+#### Scenario: Two bundles after an image
+- **WHEN** two bundles are recorded while image 0.8.77 is the newest release
+- **THEN** they get versions 0.8.78 and 0.8.79, only the second is current, and the next image is 0.8.80
+
+### Requirement: Candidate and retired bundles (2026-11-03)
+
+`POST /api/admin/bundles` with `promote: false` (`record-bundle.sh NO_PROMOTE=1`) SHALL record a bundle as a
+`candidate`: stored and appliable to a named test pod, but not current, so no cockpit offers it and no night
+run applies it. `{ id, retire: true }` (`RETIRE=<id>`) SHALL mark a bundle `retired`: never current, never
+offered, never auto-applied, and never recordable again; retiring the current bundle leaves NO bundle
+current. `POST /api/admin/pods/apply-bundle { ids, bundleId }` (ADMIN_API_TOKEN) SHALL run the cockpit's
+quick-update server path (`startPodBundleUpdate`) for a named, non-retired bundle on `test:*` pods only,
+refusing any other pod.
+
+#### Scenario: A bad bundle on test:2
+- **WHEN** a bundle is recorded as a candidate, applied to test:2, rolls back, and is retired
+- **THEN** no other pod is ever offered or given it, and the current bundle is unchanged

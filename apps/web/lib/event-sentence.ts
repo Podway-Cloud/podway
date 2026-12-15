@@ -35,6 +35,22 @@ export function eventSentence(e: TimelineEventLike): string {
         : m.reason === "idle"
           ? "Running"
           : "Suspended";
+    case "app_restarted":
+      return "App restarted from the cockpit";
+    case "app_opened":
+      return "App opened for the first time";
+    case "agent_first_message":
+      return "First message to the agent";
+    case "app_auto_update":
+      return m.result === "upgraded"
+        ? `App updated automatically ${String(m.from ?? "")} → ${String(m.to ?? "")}`
+        : m.result === "rolled_back"
+          ? `Automatic app update to ${String(m.to ?? "")} failed its health check — rolled back to ${String(m.from ?? "")}`
+          : m.result === "rollback_failed"
+            ? `Automatic app update to ${String(m.to ?? "")} needs attention — the rollback is not healthy`
+            : `Automatic app update to ${String(m.to ?? "")} — result unknown, the Podway team is checking`;
+    case "pod_crashed":
+      return m.restarted ? "Stopped unexpectedly — Podway started it again" : "Stopped unexpectedly — not restarted";
     case "destroyed":
       return "Pod deleted";
     case "updated":
@@ -44,7 +60,12 @@ export function eventSentence(e: TimelineEventLike): string {
     case "update_stage":
       return `Updating: ${String(m.stage ?? "in progress")}`;
     case "update_failed":
-      return `Update failed${m.error ? ` — ${String(m.error)}` : ""}`;
+      // Plain words only (meta.message); the raw provider error (meta.error) is for logs.
+      return `Update failed${m.message ? ` — ${String(m.message)}` : ""}`;
+    case "update_deferred":
+      return "An automatic update did not go through — Podway will try again";
+    case "update_attention":
+      return "Podway emailed you about an update problem";
     case "resize_started":
       return `Resizing${m.size ? ` to ${String(m.size)}` : ""} — the pod restarts`;
     case "resized":
@@ -67,14 +88,28 @@ export function eventSentence(e: TimelineEventLike): string {
         return `Doctor repaired ${fixed.length ? fixed.join(", ") : "an issue"}`;
       }
       const target = typeof m.target === "string" ? m.target : "";
+      if (m.reason === "unstuck:rc-menu") return `${agent(target)} was stuck on the Remote Control menu — Podway closed it`;
+      if (m.reason === "restarted:stalled") return `${agent(target)} froze mid-turn — Podway restarted it`;
+      if (target === "startup:dev-server") return "Your app (dev server) was restarted automatically";
+      if (target.startsWith("startup:")) return `Background job '${target.slice(8)}' was restarted automatically`;
       return target === "session"
         ? "The pod's session was restarted automatically"
         : `${agent(target)} was restarted automatically`;
     }
+    case "uptime_down":
+      return `${String(m.hostname ?? "Your custom domain")} is down${m.problem ? ` — ${String(m.problem)}` : ""}${m.emailed ? " — Podway emailed you" : ""}`;
+    case "uptime_up":
+      return `${String(m.hostname ?? "Your custom domain")} is back up${typeof m.minutes === "number" ? ` after ${m.minutes} min` : ""}`;
+    case "agent_stuck":
+      return `${String(m.title ?? "The agent is stuck")} — Podway told you`;
     case "repair_gave_up":
       return `Automatic repair gave up on ${agent(m.target)}`;
     case "secret_revealed":
       return m.key ? `Viewed ${String(m.key)}` : "Viewed a secret";
+    case "secret_pushed":
+      return `Pushed ${String(m.key ?? "a secret")} to ${String(m.toName ?? m.to ?? "another pod")}${m.replaced ? " (replaced its value)" : ""}`;
+    case "secret_received":
+      return `Received ${String(m.key ?? "a secret")} from ${String(m.fromName ?? m.from ?? "another pod")}${m.replaced ? " (replaced the old value)" : ""}`;
     case "secrets_exported":
       return m.count ? `Exported ${String(m.count)} secret${m.count === 1 ? "" : "s"}` : "Exported secrets";
     case "admin_action": {

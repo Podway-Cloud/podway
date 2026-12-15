@@ -9,6 +9,6 @@ export async function freeSetupNote(next: string): Promise<string | undefined> {
   const app = u.searchParams.get("app");
   if (u.pathname !== "/start" || !app || !/^[a-z0-9-]+$/.test(app)) return undefined;
   const env = await getEnvironmentDetail(app).catch(() => null);
-  if (!env?.minSize || ramGbForSize(env.minSize) > noCardRamGb(u.searchParams.get("ref"))) return undefined;
-  return `You're setting up ${env.title} — free during early access, no card needed.`;
+  if (!env?.minSize || ramGbForSize(env.minSize) > noCardRamGb(u.searchParams.get("ref"), 0, new Date())) return undefined;
+  return `You're setting up ${env.title} — free during early access.`;
 }

@@ -54,14 +54,12 @@
   --warning: #fbbf24;
   /* "Enable / connect" affordance — distinct from --accent (the primary open-a-window blue) and from
      the status colours. Use `text-enable`, `border-enable/50`, `bg-enable/[0.06]`, `hover:bg-enable/10`
-     for Enable / Connect buttons (T3, Codex, sign-in). See .claude/rules/ui-patterns.md. */
+     for Enable / Connect buttons (Codex, sign-in). See .claude/rules/ui-patterns.md. */
   --enable: #38bdf8;
-  /* "An EXTERNAL harness is driving this pod" (T3 Code today). A STATUS colour, not an affordance —
-     it must never equal --enable: the T3 status chip previously reused --enable and so rendered the
-     EXACT same #38bdf8 as the sky-400 "Waiting for you" chip, making the two states distinguishable
-     only by reading their labels (owner report, 2026-08-27). Violet is unused elsewhere in the
-     status palette (success green / warning amber / destructive red / sky "waiting"). */
-  --external: #a78bfa;
+  /* Chart series for network IN and OUT (stats). Data colours, not status colours: teal and pink are
+     used by no state chip, so a network line can never be read as success/warning/enable. */
+  --net-in: #2dd4bf;
+  --net-out: #f472b6;
   /* Subtle surface fills — the 3-step scale (ui-patterns.md). A THEMEABLE alpha overlay: in the
      podway/dark themes it is white-on-dark; a light theme redefines it to black-on-light so every
      "subtle lift" surface re-themes for free (replaces the hardcoded bg-white/[0.0x] utilities that
@@ -104,7 +102,8 @@
   --color-success: var(--success);
   --color-warning: var(--warning);
   --color-enable: var(--enable);
-  --color-external: var(--external);
+  --color-net-in: var(--net-in);
+  --color-net-out: var(--net-out);
   /* Generates bg-surface-1/2/3 (+ hover:) — the themeable replacement for bg-white/[0.0x]. */
   --color-surface-1: var(--surface-1);
   --color-surface-2: var(--surface-2);
@@ -126,6 +125,7 @@
   --border: #24324a;
   --text: #eef2f8;
   --lp-muted: #93a1b8;
+  --lp-border: #24324a; /* --border is re-themed by [data-theme]; marketing prose on the dark body needs a fixed one */
   --lp-accent: #2f6bff;
   --accent-hover: #4d82ff;
   --accent-light: #7aaaf9;
@@ -174,7 +174,8 @@
   --muted-foreground: #a1a1aa;
   --destructive: #f87171; --destructive-foreground: #ffffff;
   --border: #2a2a2e; --input: #2a2a2e; --ring: #2f6bff;
-  --warning: #fbbf24; --success: #34d399; --enable: #38bdf8; --external: #a78bfa;
+  --warning: #fbbf24; --success: #34d399; --enable: #38bdf8;
+  --net-in: #2dd4bf; --net-out: #f472b6;
   --surface-1: rgba(255,255,255,0.02); --surface-2: rgba(255,255,255,0.04); --surface-3: rgba(255,255,255,0.06);
   --link-accent: #7aaaf9; --fill-strong: #101014;
   /* bg-muted / bg-accent surfaces for this theme (base vars now flow through the un-pinned @theme). */
@@ -190,11 +191,12 @@
   --muted-foreground: #6b7280;
   --destructive: #dc2626; --destructive-foreground: #ffffff;
   --border: #e4e4e7; --input: #e4e4e7; --ring: #2563eb;
-  --warning: #d97706; --success: #16a34a; --enable: #0284c7; --external: #7c3aed;
+  --warning: #d97706; --success: #16a34a; --enable: #0284c7;
+  --net-in: #0d9488; --net-out: #db2777;
   --surface-1: rgba(0,0,0,0.02); --surface-2: rgba(0,0,0,0.04); --surface-3: rgba(0,0,0,0.06);
   --link-accent: #2563eb; --fill-strong: #eef1f5;
   /* bg-muted / bg-accent surfaces for light. */
-  --muted: #f1f2f4; --accent: #e8eaed;
+  --muted: #f1f2f4; --accent: #e8eaed; --accent-foreground: #0a0a0a;
 }
 
 /* (Global reset removed — Tailwind's preflight now handles box-sizing/margins.
@@ -1405,6 +1407,75 @@ body {
 }
 
 
+/* "Back to live" while scrolled back into the pod's tmux history (pod-terminal.tsx) */
+.term-live-btn {
+  position: absolute;
+  right: 12px;
+  bottom: 120px;
+  z-index: 60;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--lp-accent);
+  color: #fff;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+/* Sign-in button above the key bar (term-signin-bar.tsx) */
+.term-signin {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-top: 1px solid var(--border);
+  background: rgba(56, 189, 248, 0.06);
+}
+.term-signin-icon {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 auto;
+  color: #7dd3fc;
+}
+.term-signin-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 14px;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.term-signin-primary {
+  flex: 0 0 auto;
+  padding: 8px 16px;
+  border-radius: 8px;
+  background: var(--lp-accent);
+  color: #fff;
+  font-size: 14px;
+  font-weight: 600;
+  text-decoration: none;
+  border: 0;
+  cursor: pointer;
+}
+.term-signin-icon-btn {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+}
+
 /* Terminal selection/copy feedback toast */
 .term-toast {
   position: fixed;
@@ -1581,47 +1652,31 @@ body {
     font-size: 16px !important;
   }
 }
-
-/* Long-form legal pages (/privacy, /terms, /cookies) — readable prose without a plugin. */
-.legal-prose {
-  color: var(--foreground);
-  line-height: 1.7;
-  font-size: 15px;
-}
-.legal-prose h2 {
-  margin-top: 2rem;
-  margin-bottom: 0.5rem;
-  font-size: 1.15rem;
-  font-weight: 600;
-}
-.legal-prose h3 {
-  margin-top: 1.25rem;
-  margin-bottom: 0.35rem;
-  font-size: 1rem;
-  font-weight: 600;
-}
-.legal-prose p,
-.legal-prose ul,
-.legal-prose ol {
-  margin-bottom: 0.85rem;
-  color: var(--muted-foreground);
-}
-.legal-prose ul,
-.legal-prose ol {
-  padding-left: 1.35rem;
-}
-.legal-prose li {
-  margin-bottom: 0.3rem;
-}
-.legal-prose ul { list-style: disc; }
-.legal-prose ol { list-style: decimal; }
-.legal-prose a { color: var(--accent-light); }
-.legal-prose a:hover { text-decoration: underline; }
-.legal-prose strong { color: var(--foreground); font-weight: 600; }
 .legal-prose code {
   font-family: var(--font-mono, monospace);
   font-size: 0.9em;
   background: rgba(255, 255, 255, 0.06);
   padding: 0.1em 0.35em;
   border-radius: 4px;
+}
+
+/* Agents chat: a folded long post fades out at the bottom (components/chat-markdown.tsx Collapsible). */
+.chat-fade {
+  mask-image: linear-gradient(to bottom, #000 55%, transparent);
+}
+
+/* SecretInput masking: a font whose every glyph is a disc (public/fonts, OFL — see its LICENSE.txt).
+   NOT type="password" and NOT -webkit-text-security: iOS Safari treats either as a password field and
+   offers "Use Strong Password" / "Save in Bitwarden" on every pasted secret (owner, 2026-11-22).
+   font-display: block — never flash the secret in a fallback font while the 5 KB font loads. */
+@font-face {
+  font-family: "text-security-disc";
+  src: url("/fonts/text-security-disc.woff2") format("woff2");
+  font-display: block;
+}
+.secret-mask {
+  font-family: "text-security-disc";
+}
+.secret-mask::placeholder {
+  font-family: var(--font-ui);
 }

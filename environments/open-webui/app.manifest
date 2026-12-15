@@ -1,0 +1,14 @@
+# Open WebUI per-app config for the shared app-admin engine (environments/_shared/app-admin).
+APP_PROJECT=open-webui
+APP_SERVICE=open-webui
+APP_IMAGE_VAR=OPEN_WEBUI_IMAGE
+# /health answers {"status":true} once the FastAPI app has finished startup (DB migrations, admin seed).
+APP_HEALTH_URL=http://localhost:3000/health
+# The first start runs migrations and loads the bundled embedding model: give it time.
+APP_HEALTH_RETRIES=120
+# SQLite inside the data volume (like Vaultwarden): a snapshot is a tar of the volume. The model cache
+# volume is NOT snapshotted (re-downloadable, ~1 GB: ten snapshots would fill a Small pod's 12 GB disk).
+DB_TYPE=none
+APP_DATA_VOLUMES="data"
+# WEBUI_SECRET_KEY signs sessions AND is the default key for stored OAuth tokens: a changed key bricks them.
+KEYGUARD_VAR=WEBUI_SECRET_KEY

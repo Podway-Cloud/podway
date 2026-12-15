@@ -1,21 +1,21 @@
 import Link from "next/link";
 import { requireAdmin, listUsersDetailed } from "@/lib/access";
 import DashboardPage from "@/components/dashboard-page";
-import AdminUserRow from "@/components/admin-user-row";
-import { FREE_POD_OFFERS } from "@podway/shared";
 import AdminSigninCell from "@/components/admin-signin-cell";
+import { SortTh, MobileSort } from "@/components/admin-sort";
+import { RowCell, RowCard, ROW } from "@/components/admin-row-link";
+import { listUsers, parseUserQuery, USER_FILTERS, USER_FILTER_LABEL } from "@/lib/admin-user-list";
 
 export const dynamic = "force-dynamic";
+export const metadata = { title: "Users" };
 
 function shortDate(iso: string | null): string {
   if (!iso) return "—";
-  const d = new Date(iso);
-  return d.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
+  return new Date(iso).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
 }
 function ago(iso: string | null): string {
   if (!iso) return "never";
-  const ms = Date.now() - new Date(iso).getTime();
-  const m = Math.floor(ms / 60000);
+  const m = Math.floor((Date.now() - new Date(iso).getTime()) / 60000);
   if (m < 1) return "just now";
   if (m < 60) return `${m}m ago`;
   const h = Math.floor(m / 60);
@@ -23,104 +23,152 @@ function ago(iso: string | null): string {
   const d = Math.floor(h / 24);
   return d < 30 ? `${d}d ago` : shortDate(iso);
 }
-function duration(ms: number | null): string {
-  if (ms == null) return "—";
-  const d = Math.round(ms / 86400000);
-  return d >= 1 ? `${d}d` : `${Math.round(ms / 3600000)}h`;
-}
 
 /**
- * Backoffice users console. Everyone who has signed in, with the signals that
- * matter at alpha: who they are, whether they're approved, when they registered,
- * login recency + count, pods, and plan. Subscription is a placeholder until
- * billing lands. Pending approvals also surface on /admin (Access requests).
+ * Backoffice users console (layout A, owner 2026-11-04): 6 columns, server-side sort + filter chips +
+ * search in the URL, the whole row opens the user, cards on a phone. Ref / free pod / logins / last IP
+ * live on the user page; the free-pod offer counts live on Funnel.
  */
-export const metadata = { title: "Users" };
-
-export default async function UsersPage() {
+export default async function UsersPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ sort?: string; dir?: string; f?: string; q?: string }>;
+}) {
   await requireAdmin();
-  const users = await listUsersDetailed();
-  const approved = users.filter((u) => u.approved).length;
+  const query = parseUserQuery(await searchParams);
+  const all = await listUsersDetailed();
+  const { rows, counts } = listUsers(all, query);
+  const withPod = all.filter((u) => u.podCount > 0).length;
+  const withClaude = all.filter((u) => u.claudeConnected).length;
 
-  const th = "px-3 py-2 text-left text-[11px] font-medium uppercase tracking-wide text-muted-foreground";
+  const link = (patch: Record<string, string>) => {
+    const p = new URLSearchParams();
+    const merged = { sort: query.sort, dir: query.dir, f: query.filter, q: query.q, ...patch };
+    for (const [k, v] of Object.entries(merged)) if (v && !(k === "f" && v === "all")) p.set(k, v);
+    return `/admin/users${p.size ? `?${p}` : ""}`;
+  };
   const td = "px-3 py-2.5 align-middle whitespace-nowrap";
+  const sortProps = { sort: query.sort, dir: query.dir };
 
   return (
-    <DashboardPage title="Users" intro={`${users.length} total · ${approved} approved`} wide>
-      <div className="overflow-x-auto rounded-xl border border-border/60">
-        <table className="w-full border-collapse text-[13px]">
-          <thead className="border-b border-border/60 bg-surface-1">
-            <tr>
-              <th className={th}>User</th>
-              <th className={th}>Sign-in</th>
-              <th className={th}>Ref</th>
-              <th className={th}>Free pod</th>
-              <th className={th}>Registered</th>
-              <th className={th}>Last login</th>
-              <th className={`${th} text-right`}>Logins</th>
-              <th className={`${th} text-right`}>Pods</th>
-              <th className={th}>Card</th>
-              <th className={th}>Last IP</th>
-              <th className={th}></th>
-            </tr>
-          </thead>
-          <tbody>
-            {users.map((u) => (
-              <tr key={u.id} className="border-t border-border/60 hover:bg-surface-3">
-                <td className={td}>
-                  <Link href={`/admin/users/${u.id}`} className="-mx-3 -my-2.5 block px-3 py-2.5 hover:underline">
-                  <div className="font-medium">
-                    {u.name}
-                    {/* Open sign-up approves everyone, so only a revoked account is worth flagging. */}
-                    {!u.approved && (
-                      <span className="ml-2 rounded-md bg-destructive/12 px-1.5 py-0.5 text-[11px] font-semibold text-destructive">revoked</span>
-                    )}
-                  </div>
-                  <div className="text-[11.5px] text-muted-foreground">{u.email}</div>
-                  </Link>
-                </td>
-                <td className={td}>
-                  <AdminSigninCell u={u} />
-                </td>
-                <td className={`${td} font-mono text-[11.5px] text-muted-foreground`}>
-                  <span className="block max-w-[160px] truncate" title={u.ref ?? undefined}>{u.ref ?? "—"}</span>
-                </td>
-                <td className={td}>
-                  {u.freeOffer ? (
-                    <span className="rounded-full border border-success/40 bg-success/10 px-2 py-0.5 text-[10.5px] font-medium text-success" title={u.freeOffer}>
-                      {FREE_POD_OFFERS[u.freeOffer]?.label ?? u.freeOffer}
-                    </span>
-                  ) : (
-                    <span className="text-muted-foreground">—</span>
-                  )}
-                </td>
-                <td className={`${td} text-muted-foreground`}>{shortDate(u.createdAt)}</td>
-                <td className={td}>
-                  <span title={u.lastLoginAt ?? "never"}>{ago(u.lastLoginAt)}</span>
-                  {u.lastLoginAt && (
-                    <span className="ml-1 text-[11px] text-muted-foreground">· {duration(u.lastSessionMs)} session</span>
-                  )}
-                </td>
-                <td className={`${td} text-right tabular-nums`}>{u.loginCount}</td>
-                <td className={`${td} text-right tabular-nums`}>{u.podCount}</td>
-                <td className={`${td} text-muted-foreground`}>{u.hasCard ? "yes" : "—"}</td>
-                <td className={`${td} font-mono text-[11.5px] text-muted-foreground`}>
-                  <span className="block max-w-[120px] truncate" title={u.lastIp ?? undefined}>
-                    {u.lastIp ?? "—"}
-                  </span>
-                </td>
-                <td className={`${td} text-right`}>
-                  <AdminUserRow id={u.id} approved={u.approved} />
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+    <DashboardPage title="Users" intro={`${all.length} users · ${withPod} with a pod · ${withClaude} connected Claude`} wide>
+      <div className="flex flex-wrap items-center gap-2">
+        {/* A plain GET form: search works without JavaScript and lands in the URL like sort. */}
+        <form action="/admin/users" className="min-w-[200px] flex-1 sm:max-w-xs">
+          <input type="hidden" name="sort" value={query.sort} />
+          <input type="hidden" name="dir" value={query.dir} />
+          {query.filter !== "all" && <input type="hidden" name="f" value={query.filter} />}
+          <input
+            name="q"
+            defaultValue={query.q}
+            placeholder="Search name or email…"
+            aria-label="Search users"
+            className="h-8 w-full rounded-md border border-border bg-background px-2.5 text-[13px]"
+          />
+        </form>
+        <nav aria-label="Filter users" className="flex flex-wrap gap-1.5">
+          {USER_FILTERS.map((f) => (
+            <Link
+              key={f}
+              href={link({ f })}
+              aria-current={query.filter === f ? "true" : undefined}
+              className={`rounded-full border px-2.5 py-0.5 text-[12px] ${
+                query.filter === f
+                  ? "border-primary/60 bg-primary/10 text-foreground"
+                  : "border-border text-muted-foreground hover:bg-white/[0.06]"
+              }`}
+            >
+              {USER_FILTER_LABEL[f]} {counts[f]}
+            </Link>
+          ))}
+        </nav>
+        <MobileSort
+          {...sortProps}
+          options={[
+            { value: "registered", label: "Registered" },
+            { value: "lastLogin", label: "Last login" },
+            { value: "pods", label: "Pods" },
+            { value: "user", label: "Name" },
+          ]}
+        />
       </div>
-      <p className="text-[12px] text-muted-foreground">
-        Login count + last IP come from active sessions (sessions before 2026-10-08 stored no IP). Ref is the
-        account&rsquo;s first-touch link. A GitHub sign-in shows the account&rsquo;s age and public repos, in amber when it is new (&lt;30 days) or empty. Click a user for details and their pods. Revoke removes access AND suspends the user&rsquo;s running pods (data kept).
-      </p>
+
+      {rows.length === 0 ? (
+        <p className="text-[13px] text-muted-foreground">No users match.</p>
+      ) : (
+        <>
+          <div className="hidden overflow-x-auto rounded-xl border border-border/60 md:block">
+            <table className="w-full border-collapse text-[13px]" data-testid="users-table">
+              <thead className="border-b border-border/60 bg-white/[0.02]">
+                <tr>
+                  <SortTh col="user" label="User" {...sortProps} />
+                  <SortTh col="signin" label="Sign-in" {...sortProps} />
+                  <SortTh col="registered" label="Registered" defaultDir="desc" {...sortProps} />
+                  <SortTh col="lastLogin" label="Last login" defaultDir="desc" {...sortProps} />
+                  <SortTh col="pods" label="Pods" right defaultDir="desc" {...sortProps} />
+                  <SortTh col="card" label="Card" defaultDir="desc" {...sortProps} />
+                  <th className="w-8">
+                    <span className="sr-only">Open</span>
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map((u) => {
+                  const href = `/admin/users/${u.id}`;
+                  return (
+                    <tr key={u.id} className={ROW}>
+                      <td className={td}>
+                        <RowCell href={href} first>
+                          <div className="font-medium">{u.name || u.email}</div>
+                          <div className="text-[11.5px] text-muted-foreground">{u.email}</div>
+                        </RowCell>
+                      </td>
+                      <td className={td}>
+                        <RowCell href={href}>
+                          <AdminSigninCell u={u} />
+                        </RowCell>
+                      </td>
+                      <td className={`${td} text-muted-foreground`}>
+                        <RowCell href={href}>{shortDate(u.createdAt)}</RowCell>
+                      </td>
+                      <td className={td}>
+                        <RowCell href={href}>
+                          <span title={u.lastLoginAt ?? "never"}>{ago(u.lastLoginAt)}</span>
+                        </RowCell>
+                      </td>
+                      <td className={`${td} text-right tabular-nums`}>
+                        <RowCell href={href}>{u.podCount}</RowCell>
+                      </td>
+                      <td className={`${td} text-muted-foreground`}>
+                        <RowCell href={href}>{u.hasCard ? "yes" : "—"}</RowCell>
+                      </td>
+                      <td className={`${td} w-8 text-right text-muted-foreground`}>
+                        <RowCell href={href}>
+                          <span aria-hidden="true">›</span>
+                        </RowCell>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+
+          <div className="flex flex-col md:hidden" data-testid="users-cards">
+            {rows.map((u) => (
+              <RowCard key={u.id} href={`/admin/users/${u.id}`}>
+                <div className="truncate font-medium">
+                  {u.name || u.email}{" "}
+                  <span className="text-[12px] font-normal text-muted-foreground">· {u.providers.join(", ") || "—"}</span>
+                </div>
+                <div className="truncate text-[12px] text-muted-foreground">
+                  {u.podCount} pod{u.podCount === 1 ? "" : "s"} · last login {ago(u.lastLoginAt)} · joined {shortDate(u.createdAt)}
+                </div>
+              </RowCard>
+            ))}
+          </div>
+        </>
+      )}
     </DashboardPage>
   );
 }

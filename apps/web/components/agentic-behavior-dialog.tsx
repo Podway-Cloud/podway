@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, type ReactNode } from "react";
+import { ChevronLeft, Plus, X } from "lucide-react";
 import {
   Dialog,
   DialogContent,
@@ -11,15 +12,40 @@ import {
   DialogTrigger,
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { DayChips } from "@/components/ui/day-chips";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { cn } from "@/lib/utils";
+import {
+  MAX_STEPS,
+  QUESTION_DELAYS,
+  STEP_CHOICES,
+  WAKE_PRESETS,
+  describeExample,
+  formatDuration,
+  summarizeSchedule,
+  type QuestionsMode,
+  type QuestionsSetting,
+  type WakeSchedule,
+} from "@podway/shared/wake-schedule";
 
 export interface AgenticBehavior {
   /** Don't let the agent stop while work is open. FREE: it refuses a stop, it never starts a turn. */
   hold: boolean;
   /** Nudge the pod when it's idle with work waiting. Each nudge is a BILLED agent turn. */
   wake: boolean;
-  /** Pick a question's "(Recommended)" first options after ~10 min with no reply (pod-agent autopilot.ts). */
+  /** Derived from `questions.mode === "pick"` on save; still stored so an old pod-agent keeps picking. */
   autopick: boolean;
+  /** When "next?" may be sent (pod-agent autopilot.ts follows the same @podway/shared rule). */
+  schedule: WakeSchedule;
+  /** What happens to a question the owner leaves unanswered. */
+  questions: QuestionsSetting;
+}
+
+function questionsLabel(q: QuestionsSetting): string {
+  if (q.mode === "wait") return "wait for me";
+  if (q.mode === "asks") return `asks list after ${formatDuration(q.asksAfterMin)}`;
+  return `pick recommended after ${formatDuration(q.pickAfterMin)}`;
 }
 
 /**
@@ -31,22 +57,21 @@ export interface AgenticBehavior {
  * reads "on" proves nothing; a description that states what the pod is actually doing does.
  */
 export function describeAgenticBehavior(b: AgenticBehavior): ReactNode {
-  // Both states, always, as labelled pairs — never a single summary word. An owner checking whether
-  // this pod is actually being held needs to read the answer, not infer it, and a row that only
-  // reported the interesting case would go quiet in exactly the state worth noticing. "on" is bold so
-  // the switched-on features stand out (owner, 2026-10-12).
+  // Both states, always, as labelled pairs — never a single summary word. "on" is bold so the
+  // switched-on features stand out (owner, 2026-10-12).
   const state = (on: boolean) => (on ? <strong className="font-semibold text-foreground">on</strong> : "off");
   return (
     <>
-      Relentless: {state(b.hold)} · Wake to work: {state(b.wake)} · Always choose recommended: {state(b.autopick)}
+      <span className="block">How much the agent works on its own when you are not there.</span>
+      Relentless: {state(b.hold)} · Wake to work: {state(b.wake)} · Unanswered questions: {questionsLabel(b.questions)}
     </>
   );
 }
 
-
 /** Matches SettingRow's `desc` exactly — one settings design across the cockpit. */
 const HINT = "mt-0.5 text-[12.5px] text-muted-foreground";
 const LABEL = "text-sm font-medium";
+const ROW = "border-t border-border/60 py-3.5 first:border-t-0";
 
 /**
  * Accessible switch, matching the one in claude-settings-dialog rather than introducing a second
@@ -68,7 +93,7 @@ function Toggle({
   disabled?: boolean;
 }) {
   return (
-    <div className="flex items-start justify-between gap-4 py-2.5">
+    <div className="flex items-start justify-between gap-4">
       <label htmlFor={id} className="min-w-0 cursor-pointer">
         <div className={LABEL}>{label}</div>
         {hint && <div className={HINT}>{hint}</div>}
@@ -97,14 +122,258 @@ function Toggle({
   );
 }
 
+/** A minutes picker (radix Select needs string values). Keeps an off-list stored value selectable. */
+function MinutesSelect({
+  value,
+  onChange,
+  choices,
+  label,
+  disabled,
+}: {
+  value: number;
+  onChange: (v: number) => void;
+  choices: number[];
+  label: string;
+  disabled?: boolean;
+}) {
+  const opts = choices.includes(value) ? choices : [...choices, value].sort((a, b) => a - b);
+  return (
+    <Select value={String(value)} onValueChange={(v) => onChange(Number(v))} disabled={disabled}>
+      <SelectTrigger size="sm" className="w-[118px]" aria-label={label}>
+        <SelectValue />
+      </SelectTrigger>
+      <SelectContent className="max-h-72">
+        {opts.map((m) => (
+          <SelectItem key={m} value={String(m)}>
+            {formatDuration(m)}
+          </SelectItem>
+        ))}
+      </SelectContent>
+    </Select>
+  );
+}
+
+const sameSchedule = (a: Omit<WakeSchedule, "tz">, b: Omit<WakeSchedule, "tz">) =>
+  JSON.stringify([a.steps, a.afterLast, a.days, a.quiet]) === JSON.stringify([b.steps, b.afterLast, b.days, b.quiet]);
+
+/** Second screen: steps, days, quiet hours, a live worked example. Edits a copy; Done keeps it, Back drops it. */
+function ScheduleEditor({ value, onChange }: { value: WakeSchedule; onChange: (s: WakeSchedule) => void }) {
+  const s = value;
+  const set = (p: Partial<WakeSchedule>) => onChange({ ...s, ...p });
+  const example = describeExample(s);
+  return (
+    <div className="space-y-5">
+      <section aria-label="Quick picks">
+        <div className="grid gap-2 sm:grid-cols-3">
+          {WAKE_PRESETS.map((p) => {
+            const active = sameSchedule(p.schedule, s);
+            return (
+              <button
+                key={p.id}
+                type="button"
+                aria-pressed={active}
+                onClick={() => set(p.schedule)}
+                className={cn(
+                  "flex h-full flex-col items-start justify-start rounded-lg border px-3 py-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                  active ? "border-primary/60 bg-primary/10" : "border-border hover:bg-white/[0.06]",
+                )}
+              >
+                <div className="text-sm font-medium">{p.label}</div>
+                <div className="mt-0.5 text-[12px] leading-snug text-muted-foreground">{p.blurb}</div>
+              </button>
+            );
+          })}
+        </div>
+      </section>
+
+      <section aria-label="Steps">
+        <div className={LABEL}>Steps</div>
+        <div className={HINT}>Each step waits before the next “next?”. Your next message starts again from step 1.</div>
+        <ol className="mt-2">
+          {s.steps.map((m, i) => (
+            <li key={i} className="flex items-center gap-3 border-t border-border/60 py-2 first:border-t-0">
+              <span className="inline-flex h-6 w-6 flex-none items-center justify-center rounded-full bg-muted text-[12px] font-semibold">
+                {i + 1}
+              </span>
+              <span className="flex-1 text-sm text-muted-foreground">{i === 0 ? "Idle for" : "Then wait"}</span>
+              <MinutesSelect
+                value={m}
+                choices={STEP_CHOICES}
+                label={`Step ${i + 1}`}
+                onChange={(v) => set({ steps: s.steps.map((x, j) => (j === i ? v : x)) })}
+              />
+              <button
+                type="button"
+                aria-label={`Remove step ${i + 1}`}
+                disabled={s.steps.length === 1}
+                onClick={() => set({ steps: s.steps.filter((_, j) => j !== i) })}
+                className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-white/[0.06] hover:text-foreground disabled:opacity-30"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </li>
+          ))}
+        </ol>
+        <div className="mt-1 flex flex-wrap items-center justify-between gap-2">
+          <Button
+            variant="ghost"
+            size="sm"
+            disabled={s.steps.length >= MAX_STEPS}
+            onClick={() => set({ steps: [...s.steps, Math.min(1440, s.steps[s.steps.length - 1]! * 2)] })}
+          >
+            <Plus /> Add step
+          </Button>
+          <div className="flex items-center gap-2 text-sm text-muted-foreground">
+            After last
+            <Select value={s.afterLast} onValueChange={(v) => set({ afterLast: v as WakeSchedule["afterLast"] })}>
+              <SelectTrigger size="sm" className="w-[176px]" aria-label="After the last step">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="repeat">Repeat it</SelectItem>
+                <SelectItem value="stop">Stop until I write</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+        </div>
+      </section>
+
+      <section aria-label="Days" className="flex flex-wrap items-center justify-between gap-2">
+        <div className={LABEL}>Days</div>
+        <DayChips value={s.days} onChange={(days) => set({ days })} aria-label="Days the pod may wake" />
+      </section>
+
+      <section aria-label="Quiet hours" className="space-y-2">
+        <Toggle
+          id="agentic-quiet"
+          checked={s.quiet !== null}
+          onChange={(on) => set({ quiet: on ? { from: "22:00", to: "08:00" } : null })}
+          label="Quiet hours"
+          hint="No “next?” in this time. One that falls due waits until it ends."
+        />
+        {s.quiet && (
+          <div className="flex items-center gap-2 text-sm text-muted-foreground">
+            <Input
+              type="time"
+              aria-label="Quiet from"
+              className="h-8 w-[140px]"
+              value={s.quiet.from}
+              onChange={(e) => e.target.value && set({ quiet: { ...s.quiet!, from: e.target.value } })}
+            />
+            to
+            <Input
+              type="time"
+              aria-label="Quiet until"
+              className="h-8 w-[140px]"
+              value={s.quiet.to}
+              onChange={(e) => e.target.value && set({ quiet: { ...s.quiet!, to: e.target.value } })}
+            />
+          </div>
+        )}
+        <p className={HINT}>Times are in your time zone: {s.tz.replace(/_/g, " ")}.</p>
+      </section>
+
+      <section aria-label="Example" className="rounded-lg bg-muted px-3.5 py-3" data-testid="wake-example">
+        <div className="text-[13px] font-medium">{example.title}</div>
+        <p className="mt-0.5 text-[12.5px] text-muted-foreground">{example.body}</p>
+        <p className="mt-1.5 text-[12px] text-muted-foreground">
+          It pauses after two wakes that changed nothing, until you write.
+        </p>
+      </section>
+    </div>
+  );
+}
+
+const MODES: { mode: QuestionsMode; label: string }[] = [
+  { mode: "wait", label: "Wait for me" },
+  { mode: "asks", label: "Move to my asks list" },
+  { mode: "pick", label: "Pick the recommended option" },
+];
+
+/** ONE setting for a question nobody answers (replaces the asks-list half of Wake to work + "Always choose recommended"). */
+function QuestionsPicker({ value, onChange, disabled }: { value: QuestionsSetting; onChange: (q: QuestionsSetting) => void; disabled?: boolean }) {
+  const set = (p: Partial<QuestionsSetting>) => onChange({ ...value, ...p });
+  const asksAfter = (
+    <MinutesSelect
+      value={value.asksAfterMin}
+      choices={QUESTION_DELAYS}
+      label="Move to asks list after"
+      disabled={disabled}
+      onChange={(asksAfterMin) => set({ asksAfterMin })}
+    />
+  );
+  return (
+    <div role="radiogroup" aria-label="Unanswered questions" className="mt-2 space-y-1.5">
+      {MODES.map(({ mode, label }) => {
+        const on = value.mode === mode;
+        return (
+          <div
+            key={mode}
+            className={cn("rounded-lg border px-3 py-2", on ? "border-primary/60 bg-primary/[0.06]" : "border-border")}
+          >
+            <button
+              type="button"
+              role="radio"
+              aria-checked={on}
+              disabled={disabled}
+              onClick={() => set({ mode })}
+              className="flex w-full items-center gap-2.5 text-left text-sm font-medium focus-visible:outline-none"
+            >
+              <span
+                aria-hidden
+                className={cn(
+                  "inline-flex h-4 w-4 flex-none items-center justify-center rounded-full border",
+                  on ? "border-primary" : "border-muted-foreground/60",
+                )}
+              >
+                {on && <span className="h-2 w-2 rounded-full bg-primary" />}
+              </span>
+              {label}
+            </button>
+            {on && mode === "asks" && (
+              <div className="mt-2 flex flex-wrap items-center gap-2 pl-6 text-[12.5px] text-muted-foreground">
+                After {asksAfter} the pod adds it to your asks list and keeps working.
+              </div>
+            )}
+            {on && mode === "pick" && (
+              <div className="mt-2 space-y-2 pl-6 text-[12.5px] text-muted-foreground">
+                <div className="flex flex-wrap items-center gap-2">
+                  After
+                  <MinutesSelect
+                    value={value.pickAfterMin}
+                    choices={QUESTION_DELAYS}
+                    label="Pick recommended after"
+                    disabled={disabled}
+                    onChange={(pickAfterMin) => set({ pickAfterMin })}
+                  />
+                  the pod picks the option Claude marked “(Recommended)”.
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  If there is none, it moves to your asks list after {asksAfter}
+                </div>
+              </div>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+const browserTz = () => {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  } catch {
+    return "UTC";
+  }
+};
+
 /**
- * "Agentic behavior" — one settings row, two switches behind a dialog.
+ * "Agentic behavior" — one settings row, a dialog with a second screen for the wake schedule.
  *
- * They are TWO switches because the halves cost differently, and one modal is where that can
- * actually be said: holding a stop is free, waking an idle pod spends a billed agent turn. A single
- * toggle would hide a bill behind what reads as a behaviour setting. They are behind ONE row because
- * this is an infrequent, consequential choice, and two toggles in the settings list would make it
- * look like two everyday ones.
+ * Relentless and Wake to work stay SEPARATE switches because the halves cost differently: holding a
+ * stop is free, waking an idle pod spends a billed agent turn. Unanswered questions are ONE setting
+ * (owner, 2026-12-03): wait / asks list / pick recommended-else-asks.
  */
 export function AgenticBehaviorDialog({
   value,
@@ -117,24 +386,31 @@ export function AgenticBehaviorDialog({
 }) {
   const [open, setOpen] = useState(false);
   const [draft, setDraft] = useState<AgenticBehavior>(value);
+  const [view, setView] = useState<"main" | "schedule">("main");
+  const [schedDraft, setSchedDraft] = useState<WakeSchedule>(value.schedule);
   const [saving, setSaving] = useState(false);
 
   function onOpenChange(next: boolean) {
     // Re-seed from the live value on every open: a dialog that reopens showing an abandoned draft
-    // tells the owner their pod is configured a way it is not.
-    if (next) setDraft(value);
+    // tells the owner their pod is configured a way it is not. Times are the owner's CURRENT zone.
+    if (next) {
+      setDraft({ ...value, schedule: { ...value.schedule, tz: browserTz() } });
+      setView("main");
+    }
     setOpen(next);
   }
 
   async function save() {
     setSaving(true);
     try {
-      await onSave(draft);
+      await onSave({ ...draft, autopick: draft.questions.mode === "pick" });
       setOpen(false);
     } finally {
       setSaving(false);
     }
   }
+
+  const [when, steps] = summarizeSchedule(draft.schedule);
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -143,77 +419,127 @@ export function AgenticBehaviorDialog({
           Change…
         </Button>
       </DialogTrigger>
-      <DialogContent className="sm:max-w-[520px]">
-        <DialogHeader>
-          <DialogTitle>Agentic behavior</DialogTitle>
-          <DialogDescription>
-            How much this pod does on its own while you&apos;re away.
-          </DialogDescription>
-        </DialogHeader>
+      <DialogContent className="sm:max-w-[560px]">
+        {view === "schedule" ? (
+          <>
+            <DialogHeader className="text-left">
+              <DialogTitle className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  aria-label="Back"
+                  onClick={() => setView("main")}
+                  className="-ml-1.5 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-white/[0.06] hover:text-foreground"
+                >
+                  <ChevronLeft className="h-4 w-4" />
+                </button>
+                Wake schedule
+              </DialogTitle>
+              <DialogDescription>When the pod sends “next?” while it is idle.</DialogDescription>
+            </DialogHeader>
+            <ScheduleEditor value={schedDraft} onChange={setSchedDraft} />
+            <DialogFooter>
+              <Button variant="ghost" size="sm" onClick={() => setView("main")}>
+                Back
+              </Button>
+              <Button
+                size="sm"
+                onClick={() => {
+                  setDraft((d) => ({ ...d, schedule: schedDraft }));
+                  setView("main");
+                }}
+              >
+                Done
+              </Button>
+            </DialogFooter>
+          </>
+        ) : (
+          <>
+            <DialogHeader>
+              <DialogTitle>Agentic behavior</DialogTitle>
+              <DialogDescription>How much this pod does on its own while you&apos;re away.</DialogDescription>
+            </DialogHeader>
 
-        <div className="py-1">
-          <Toggle
-            id="agentic-hold"
-            checked={draft.hold}
-            onChange={(hold) => setDraft((d) => ({ ...d, hold }))}
-            label="Relentless"
-            hint="Won't stop while there is work to do"
-            disabled={saving}
-          />
-          <Toggle
-            id="agentic-wake"
-            checked={draft.wake}
-            onChange={(wake) => setDraft((d) => ({ ...d, wake }))}
-            label="Wake to work"
-            hint="After 20 idle minutes, the pod sends “next?” — at most 8 times a day. Never while it waits for you; it pauses after two wakes that changed nothing, until you write."
-            disabled={saving}
-          />
-          <Toggle
-            id="agentic-autopick"
-            checked={draft.autopick}
-            onChange={(autopick) => setDraft((d) => ({ ...d, autopick }))}
-            label="Always choose recommended"
-            hint="If you don't answer a question within 10 minutes, the pod picks the option Claude marked “(Recommended)”."
-            disabled={saving}
-          />
-          {draft.autopick && (
-            <div
-              role="note"
-              className="mt-1 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-[12.5px] text-warning"
-            >
-              Claude will act on its own suggestions without you. Questions about pushing, deploying, deleting,
-              spending or publishing are never auto-answered — but read your pod&apos;s history now and then.
+            <div>
+              <div className={ROW}>
+                <Toggle
+                  id="agentic-hold"
+                  checked={draft.hold}
+                  onChange={(hold) => setDraft((d) => ({ ...d, hold }))}
+                  label="Relentless"
+                  hint="Won't stop while there is work to do"
+                  disabled={saving}
+                />
+              </div>
+
+              <div className={ROW}>
+                <Toggle
+                  id="agentic-wake"
+                  checked={draft.wake}
+                  onChange={(wake) => setDraft((d) => ({ ...d, wake }))}
+                  label="Wake to work"
+                  hint="When the pod is idle, it sends “next?” so work continues."
+                  disabled={saving}
+                />
+                <div className="mt-2 flex flex-wrap items-center justify-between gap-3">
+                  <div className="min-w-0 text-[12.5px]" data-testid="wake-summary">
+                    <div className="font-medium text-foreground">{when}</div>
+                    <div className="text-muted-foreground">{steps}</div>
+                  </div>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={saving}
+                    onClick={() => {
+                      setSchedDraft(draft.schedule);
+                      setView("schedule");
+                    }}
+                  >
+                    Edit schedule…
+                  </Button>
+                </div>
+                {/* Waking a pod that is not held gets exactly one piece of work: it wakes, does that,
+                    and stops. A note, not a hard dependency: legitimate, just rarely intended. */}
+                {draft.wake && !draft.hold && (
+                  <div
+                    role="note"
+                    className="mt-2 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-[12.5px] text-warning"
+                  >
+                    The pod will wake, do one thing, then stop. Turn on Relentless so it keeps working.
+                  </div>
+                )}
+              </div>
+
+              <div className={ROW}>
+                <div className={LABEL}>Unanswered questions</div>
+                <div className={HINT}>When the pod asks you something and you don&apos;t reply.</div>
+                <QuestionsPicker
+                  value={draft.questions}
+                  onChange={(questions) => setDraft((d) => ({ ...d, questions }))}
+                  disabled={saving}
+                />
+                {draft.questions.mode === "pick" && (
+                  <div
+                    role="note"
+                    className="mt-2 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-[12.5px] text-warning"
+                  >
+                    Claude will act on its own suggestions without you. Questions about pushing, deploying, deleting,
+                    spending or publishing are never auto-answered — they go to your asks list.
+                  </div>
+                )}
+              </div>
             </div>
-          )}
 
-          {/* Only shown for the combination that surprises people. Waking a pod that is not held
-              gets you exactly one piece of work: it wakes, does that, and stops — so the wake bought
-              almost nothing. Said as a concrete sequence rather than a judgement, because the first
-              attempt ("free to stop again straight away… make it stay") assumed the reader already
-              knew the mechanism, and the owner rightly could not tell what it meant.
-              A note, not a hard dependency: it is a legitimate choice, just rarely the intended one. */}
-          {draft.wake && !draft.hold && (
-            <div
-              role="note"
-              className="mt-1 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-[12.5px] text-warning"
-            >
-              The pod will wake, do one thing, then stop. Turn on Relentless so it keeps working.
-            </div>
-          )}
-        </div>
-
-        <DialogFooter>
-          <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)} disabled={saving}>
-            Cancel
-          </Button>
-          {/* DEFAULT (blue), matching claude-settings-dialog's Save — the sibling this dialog already
-              borrowed its Toggle from. A dialog's primary confirm is blue across the app; `outline`
-              is for a row-level mutating action (Update, Add agent, Reconnect). ui-patterns.md only
-              described the row case, so following it literally made this the odd one out. */}
-          <Button size="sm" onClick={save} disabled={saving}>
-            {saving ? "Saving…" : "Save"}
-          </Button>
-        </DialogFooter>
+            <DialogFooter>
+              <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)} disabled={saving}>
+                Cancel
+              </Button>
+              {/* DEFAULT (blue): a dialog's primary confirm is blue across the app (ui-patterns.md). */}
+              <Button pending={saving} pendingLabel="Saving…" size="sm" onClick={save} disabled={saving}>
+                Save
+              </Button>
+            </DialogFooter>
+          </>
+        )}
       </DialogContent>
     </Dialog>
   );

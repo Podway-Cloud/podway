@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { Terminal, ILink } from "@xterm/xterm";
-import { registerMultiRowLinkProvider } from "../lib/term-links";
+import { registerMultiRowLinkProvider, tapTarget, MarkedLinks } from "../lib/term-links";
 
 /** Minimal fake Terminal: a buffer of plain-text rows + cols. `wrapped` marks
  *  rows xterm would flag as soft-wrap continuations of the row above. */
@@ -41,7 +41,7 @@ function fakeTerm(rows: string[], cols: number, wrapped: Set<number> = new Set()
     provider.provideLinks(row1, (l) => (out = l));
     return out;
   };
-  return { linksAt, open };
+  return { linksAt, open, term };
 }
 
 const COLS = 80;
@@ -112,10 +112,84 @@ describe("registerMultiRowLinkProvider", () => {
     expect(url).toBeTruthy();
   });
 
+  // The Claude Code 2.1.x sign-in box on a phone (ogo.co.il dev, 2026-10-22): 43 cols, EVERY row
+  // indented 2 spaces. The continuation test rejected the leading spaces, so only row 1
+  // ("…/authorize?") linked → "Missing client_id parameter".
+  const CLAUDE_URL =
+    "https://claude.com/cai/oauth/authorize?code=true&client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e&response_type=code&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback&scope=user%3Ainference&code_challenge=mWMfPoJuC40KMQ_H-5iQZM2jj19Ge12MBXTyZFZHsi8&code_challenge_method=S256&state=-W72gnFI2VOrXkjbi6ECy6lOar056bZMdt3hEQI03gQ";
+  const chunk = (s: string, n: number) => s.match(new RegExp(`.{1,${n}}`, "g"))!;
+  const phoneRows = chunk(CLAUDE_URL, 39).map((r) => "  " + r);
+
+  it("joins the INDENTED Claude sign-in URL (phone, 43 cols) from any row", () => {
+    const rows = ["   Browser didn't open? Use the(c to", "   url below to sign in        copy)", "", ...phoneRows, "", "  Paste code here if prompted >"];
+    const { linksAt } = fakeTerm(rows, 43);
+    for (let i = 0; i < phoneRows.length; i++) {
+      const links = linksAt(4 + i);
+      expect(links, `row ${4 + i}`).toBeDefined();
+      expect(links![0].text).toBe(CLAUDE_URL);
+      expect(links![0].range.start).toEqual({ x: 3, y: 4 });
+      expect(links![0].range.end.y).toBe(3 + phoneRows.length);
+    }
+  });
+
+  it("offers NO link for a URL cut off by a scroll arrow (↓) — a truncated URL opens a wrong page", () => {
+    const cut = [...phoneRows.slice(0, 2), phoneRows[2].slice(0, 41) + "↓"];
+    const { linksAt } = fakeTerm(["", ...cut, ""], 43);
+    for (const row1 of [2, 3, 4]) expect(linksAt(row1), `row ${row1}`).toBeUndefined();
+  });
+
   it("activates with the complete URL", () => {
     const { linksAt, open } = fakeTerm([R1, R2, R3], COLS);
     const links = linksAt(2);
     links![0].activate({ button: 0 } as MouseEvent, links![0].text);
     expect(open).toHaveBeenCalledWith(FULL);
+  });
+
+  describe("tapTarget (one tap on a phone opens the link)", () => {
+    const rows = ["", ...phoneRows, ""];
+    it("a tap on ANY row of the indented URL opens the FULL URL", () => {
+      const { term } = fakeTerm(rows, 43);
+      for (let i = 0; i < phoneRows.length; i++) expect(tapTarget(term, 10, 1 + i, []), `row ${1 + i}`).toBe(CLAUDE_URL);
+    });
+    it("a tap beside the URL (the indent, a blank row) opens nothing", () => {
+      const { term } = fakeTerm(rows, 43);
+      expect(tapTarget(term, 0, 1, [])).toBeNull();
+      expect(tapTarget(term, 10, 0, [])).toBeNull();
+    });
+    it("a box cut off by ↓ opens the full MARKED (OSC 8) URL the visible piece belongs to", () => {
+      const cut = [...phoneRows.slice(0, 2), phoneRows[2].slice(0, 41) + "↓"];
+      const { term } = fakeTerm(["", ...cut, ""], 43);
+      expect(tapTarget(term, 10, 2, ["https://other.example/x", CLAUDE_URL])).toBe(CLAUDE_URL);
+      // Unknown piece and no marked link → nothing (never a truncated URL).
+      expect(tapTarget(term, 10, 2, [])).toBeNull();
+    });
+  });
+
+  describe("MarkedLinks (OSC 8 positions, for a tap on a label)", () => {
+    it("finds the url under a cell of its label, across rows; nothing outside", () => {
+      const m = new MarkedLinks();
+      m.record(";https://a.example/full", 4, 10); // open at (4,10)
+      m.record(";", 6, 11); // label wrapped to the next row, closed before (6,11)
+      expect(m.at(4, 10)).toBe("https://a.example/full");
+      expect(m.at(40, 10)).toBe("https://a.example/full");
+      expect(m.at(5, 11)).toBe("https://a.example/full");
+      expect(m.at(6, 11)).toBeNull();
+      expect(m.at(3, 10)).toBeNull();
+      expect(m.urls()).toEqual(["https://a.example/full"]);
+    });
+    it("the newest link drawn at a cell wins (a TUI redraw)", () => {
+      const m = new MarkedLinks();
+      m.record(";https://old.example", 0, 1);
+      m.record(";", 5, 1);
+      m.record(";https://new.example", 0, 1);
+      m.record(";", 5, 1);
+      expect(m.at(2, 1)).toBe("https://new.example");
+    });
+    it("ignores non-http targets", () => {
+      const m = new MarkedLinks();
+      m.record(";file:///etc/passwd", 0, 1);
+      m.record(";", 5, 1);
+      expect(m.at(2, 1)).toBeNull();
+    });
   });
 });

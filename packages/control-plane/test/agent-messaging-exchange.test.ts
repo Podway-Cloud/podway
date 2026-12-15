@@ -77,7 +77,7 @@ describe("agent-messaging drain + routing", () => {
       }
       if (script.includes("list-windows")) return "0"; // one window
       if (script.includes("INBOX=")) return "SUBMIT:1"; // the delivery script submitted a turn
-      if (script.includes("capture-pane")) return "ready\n❯ "; // an idle, ready pane
+      if (script.includes("capture-pane")) return "────────────\n❯ \n────────────\n  ? for shortcuts"; // an idle, ready agent frame
       return "";
     };
 
@@ -170,7 +170,8 @@ describe("agent-messaging drain + routing", () => {
     await bare.provisionPending();
     await expect(bare.reconcile(rec.id)).resolves.toBeTruthy();
     await t2.close();
-  });
+    // Its own createTestDb (every migration) takes 6-8 s; a busy CI box ran past the 5 s default (2026-11-05).
+  }, 30_000);
 });
 
 describe("drainOutbox (the exec drain)", () => {

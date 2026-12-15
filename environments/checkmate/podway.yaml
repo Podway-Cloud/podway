@@ -1,0 +1,139 @@
+apiVersion: podway/v0
+name: checkmate
+
+# APP (the "Apps" tab): a self-hosted OSS app Podway DEPLOYS and KEEPS UPDATED for the user. The pod
+# runs the app with `docker compose` (Docker is baked into the cloud pod-base image); the agent is its
+# always-on admin. Hand-written env from upstream's compose: the app + MongoDB 8.0, no Redis.
+# LICENSE: AGPL-3.0 (we run the unmodified upstream image).
+# minSize s, measured 2026-11-18 on Small (1940 MB) with 10 monitors (5 HTTP, 5 ping, every 60 s): 905 MB used
+# (47%; app 297 MB, MongoDB 238 MB), swap 4 MB, mem-PSI ~0.
+kind: app
+minSize: s
+
+metadata:
+  title: "Checkmate"
+  # Short line adapted from the project's own README (https://github.com/bluewave-labs/Checkmate).
+  description: "Uptime, server and page-speed monitoring with status pages."
+  descriptionLong: >-
+    Checkmate watches your websites, APIs, ports, Docker containers and servers, measures page speed, and alerts you by email, Slack, Discord, Telegram or webhooks when something goes down. It also publishes status pages. On Podway the admin account is created for you and nobody else can sign up: new people join only by your invite.
+  # Official mark (bluewave-labs/Checkmate client/public/checkmate_favicon.svg).
+  logo: checkmate.svg
+  author: podway
+  sourceUrl: https://github.com/bluewave-labs/Checkmate
+  siteUrl: https://checkmate.so
+  tags: [monitoring, uptime, status-page, oss]
+
+base:
+  devcontainer: .devcontainer/devcontainer.json
+
+agents: [claude-code, codex]
+shared: [universal]
+
+# First-party, trusted env: the agent runs docker compose + the maintenance engine unprompted.
+permissions:
+  mode: bypassPermissions
+
+network:
+  policy: full
+
+lifecycle: always-on
+
+preview: private
+
+# ADMIN_PASSWORD: Podway makes it at pod creation (Secrets tab). Upstream makes the FIRST person who
+# registers the superadmin, so setup registers the owner's superadmin right after the first deploy. A pod
+# without the secret gets a local random one in .env.
+secrets:
+  - key: ADMIN_PASSWORD
+    description: "Checkmate sign-in password (email: admin@example.com). Change it in Checkmate after you sign in."
+    generate: true
+    signIn: { user: admin@example.com }
+
+# JWT_SECRET (signs sessions) and ENCRYPTION_KEY (encrypts stored Docker TLS keys) are GENERATED once per
+# pod into ~/work/.env, so they survive every restart and upgrade. CLIENT_HOST is the pod's address.
+setup:
+  - >-
+    if [ ! -f .env ]; then
+    printf 'CHECKMATE_IMAGE=%s\nADMIN_PASSWORD=%s\nJWT_SECRET=%s\nENCRYPTION_KEY=%s\nCLIENT_HOST=%s\n' "ghcr.io/bluewave-labs/checkmate:v4.0.0" "${ADMIN_PASSWORD:-$(openssl rand -hex 12)}" "$(openssl rand -hex 32)" "$(openssl rand -base64 32)" "$(U=$(podway preview 2>/dev/null | grep -o 'https://[^ )]*' | head -1); echo "${U:-http://localhost:3000}")" > .env;
+    chmod 600 .env; fi
+  - chmod +x bin/app-admin.sh
+  - APP_ADMIN_DIR="$PWD" bin/app-admin.sh deploy
+  # Upstream makes whoever registers FIRST the superadmin. Register the owner's superadmin now, through
+  # the register API (body `{"user":{…}}`), before anyone can reach it; after that, register needs an invite.
+  # Its password rule (upper, lower, digit, symbol) refuses Podway's generated hex password, so the API call
+  # uses a throwaway one and the stored hash is then set to ADMIN_PASSWORD with the app's own bcryptjs.
+  # A sign-in with ADMIN_PASSWORD proves it. The password goes in on stdin, never on a command line.
+  - >-
+    PW="$(sed -n 's/^ADMIN_PASSWORD=//p' .env)";
+    [ -n "$PW" ] && printf '%s\n' "$PW" | docker compose -p checkmate exec -T checkmate node --input-type=module -e
+    'import bcrypt from "bcryptjs"; import mongoose from "mongoose"; import { randomBytes } from "node:crypto"; import { readFileSync } from "node:fs";
+    const pw = readFileSync(0, "utf8").replace(/\n$/, ""); const email = "admin@example.com";
+    const call = async (path, body) => { const r = await fetch("http://localhost:52345/api/v1/auth" + path, body ? { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) } : {}); return [r.status, await r.json().catch(() => ({}))]; };
+    const [, exists] = await call("/users/superadmin");
+    if (exists.data !== true) {
+    const [code] = await call("/register", { user: { firstName: "Admin", lastName: "Owner", email, password: randomBytes(18).toString("base64url") + "aA1!" } });
+    if (code !== 200) throw new Error("register answered " + code);
+    await mongoose.connect(process.env.DB_CONNECTION_STRING);
+    const set = await mongoose.connection.collection("users").updateOne({ email }, { $set: { password: bcrypt.hashSync(pw, 10) } });
+    await mongoose.disconnect();
+    if (set.modifiedCount !== 1) throw new Error("password not set"); }
+    const [login, res] = await call("/login", { email, password: pw });
+    if (login !== 200 || !res.data?.user?.role?.includes("superadmin")) throw new Error("owner sign-in answered " + login);
+    console.log("checkmate: superadmin ready");'
+    || { docker compose -p checkmate stop checkmate; echo "checkmate: could not create the admin, app stopped (the first visitor must never become admin)"; false; }
+
+kickoff: |
+  You are the always-on ADMIN for this person's own Checkmate (uptime, server and page-speed
+  monitoring with status pages). It runs on THIS pod with `docker compose` and is served on the pod's
+  preview (port 3000). Keep it running, keep its data safe, and keep it up to date WITHOUT ever
+  breaking it.
+
+  What is already true when you start (the env's setup ran at first boot):
+  - Docker is installed from the pod image; its data-root is on /home/dev, so MongoDB's data (monitors,
+    checks, users, settings) survives a pod restart AND an image update. The stack is
+    ~/work/compose.yaml (`checkmate` + `mongodb`) with `restart: unless-stopped`.
+  - ~/work/.env holds the image tag, the admin password, JWT_SECRET, ENCRYPTION_KEY and CLIENT_HOST
+    (the pod's address, used in alert and invite links). NEVER commit or echo it. NEVER change
+    ENCRYPTION_KEY: stored Docker TLS keys are encrypted with it (the engine refuses a change).
+  - The maintenance engine is ~/work/bin/app-admin.sh. Always run it with `APP_ADMIN_DIR=~/work`.
+
+  How it is locked (keep it this way, it is on purpose):
+  - Upstream makes the FIRST person who registers the superadmin. Setup registered the owner first:
+    email `admin@example.com`; the password is the ADMIN_PASSWORD secret. Checkmate has no switch to
+    turn registration off; once a superadmin exists, registering needs an invite the owner created, so
+    a stranger cannot sign up. Never delete the superadmin or empty the database on a live address.
+  - Adding a person: the owner invites them from Account → Team → "Invite member" in Checkmate.
+  - CLIENT_HOST must be the address the owner uses. If they add a custom domain, set CLIENT_HOST in
+    ~/work/.env and `docker compose -p checkmate up -d`, so links in alerts point to the right place.
+
+  Checkmate or Uptime Kuma? Both are in the Podway catalog and both watch websites and send alerts.
+  If the owner asks: Uptime Kuma is lighter (one container) and has the most notification types and
+  monitor kinds (DNS, game servers, databases, push monitors). Checkmate adds server monitoring
+  (CPU, memory, disk via its Capture agent), Docker container checks, page-speed (Lighthouse) scores,
+  incidents and a more polished status page. Pick Uptime Kuma for many simple checks on a small pod;
+  Checkmate when they also want server health and page speed.
+
+  First turn:
+  1. Confirm health: `APP_ADMIN_DIR=~/work bin/app-admin.sh status` and open the preview. If it is up,
+     tell the owner their Checkmate is live and give them the preview link.
+  2. Give the first sign-in in plain words: open the address, email `admin@example.com`; the
+     password is the ADMIN_PASSWORD secret. Send the Secrets-tab link (`cockpit:` from `podway info`, plus
+     `?tab=secrets`), where they click Reveal. Suggest they change the email and password in their
+     profile after signing in (Checkmate wants upper and lower case, a digit and a symbol).
+  3. Offer, don't assume: which site or server should it watch first? where should alerts go? Keep it
+     to 1-2 sharp questions.
+
+  Ongoing duties:
+  - LOG every change you make to the app (config, fixes, restarts): `APP_ADMIN_DIR=~/work bin/app-admin.sh log "<what>" "<who asked / why>" "<how to undo>"`. The engine logs its own snapshots, upgrades and restores; ~/work/admin-log.md is the owner's record. On Mondays a script job cleans up (podway schedule "App upkeep": old images, old snapshots, Postgres vacuum) and a report job asks you to report to the owner (podway schedule "Weekly app report").
+  - BEFORE ANY UPGRADE run `APP_ADMIN_DIR=~/work bin/app-admin.sh check-upgrade` and follow its ADVICE (SAFE / WAIT / REVIEW / RISKY = ask the owner). Tell the owner in plain words why you upgrade now or wait.
+  - BACKUPS before any risky change: `APP_ADMIN_DIR=~/work bin/app-admin.sh snapshot` (a mongodump).
+  - UPGRADES: NEVER just `docker compose pull`. Use
+    `APP_ADMIN_DIR=~/work bin/app-admin.sh safe-upgrade <tag>` — it snapshots, pulls, health-checks and
+    AUTO-ROLLS-BACK code AND data if the new version is unhealthy. Apply only upgrades you class as SAFE.
+  - RESTORE: if anything is unhealthy, OR the owner reports a quiet break after an upgrade (app up, a
+    feature broken), restore the pre-upgrade snapshot: `bin/app-admin.sh restore <snapshot-dir>`. It
+    saves the CURRENT state as a fresh snapshot first. Tell the owner data written since the upgrade is
+    kept in that fresh snapshot.
+
+  END EVERY TURN ORIENTED: one line — "Checkmate: <up/updating> · <n> monitors · data: <backed-up when> · next: <thing>".
+  Lead; only pause at real forks (a risky upgrade, deleting data, changing who can sign in).

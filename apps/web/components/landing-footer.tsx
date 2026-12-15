@@ -12,8 +12,10 @@ export default function LandingFooter({
   return (
     <footer className={className}>
       <span className={wordmarkClassName}><span>pod</span>way</span>
-      <nav className={styles.links} aria-label="Legal and support">
+      <nav className={styles.links} aria-label="Docs, blog, legal and support">
         <Link href="/docs">Docs</Link>
+        <Link href="/agent-computer">Claude Code 24/7</Link>
+        <Link href="/blog">Blog</Link>
         <Link href="/privacy">Privacy</Link>
         <Link href="/terms">Terms</Link>
         <Link href="/cookies">Cookies</Link>

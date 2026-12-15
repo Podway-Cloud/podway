@@ -30,12 +30,15 @@ FROM node:22-slim AS env-templates
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 RUN npm install -g pnpm@10
+# Record the dev user's pnpm store in every template's node_modules: installed with root's store, `pnpm add`
+# on a pod failed ERR_PNPM_UNEXPECTED_STORE ("linked from the store at /root/…"), 2026-10-16.
+ENV npm_config_store_dir=/home/dev/.local/share/pnpm/store
 # nextjs-starter: create-next-app + install. onlyBuiltDependencies pre-approves
 # the native builds (sharp/unrs-resolver) so pnpm v10 doesn't stall on them.
 # (create-next-app validates cwd writability — run from inside the target dir)
 WORKDIR /opt/env-templates
 # next.config.ts ships with allowedDevOrigins so the dev server, reached through
-# the Podway preview proxy (a *.preview.podway.cloud host, cross-origin to
+# the Podway preview proxy (a *.podway.site host, cross-origin to
 # localhost:3000), doesn't have Next block its dev/HMR assets — which otherwise
 # stops the client bundle from hydrating (page renders but nothing is interactive).
 # Baked in so no pod has to rediscover this; the wildcard covers every pod host.
@@ -43,7 +46,13 @@ RUN npx --yes create-next-app@latest nextjs-starter \
       --typescript --tailwind --eslint --app --use-pnpm --yes \
     && cd nextjs-starter \
     && printf 'onlyBuiltDependencies:\n  - sharp\n  - unrs-resolver\n' > pnpm-workspace.yaml \
-    && printf 'import type { NextConfig } from "next";\n\nconst nextConfig: NextConfig = {\n  // Reached through the Podway preview proxy (a *.preview.podway.cloud host),\n  // cross-origin to localhost:3000. Next blocks cross-origin dev/HMR assets by\n  // default, which stops the client bundle from hydrating. Allow the preview host.\n  allowedDevOrigins: ["*.podway.site", "*.preview.podway.cloud"],\n};\n\nexport default nextConfig;\n' > next.config.ts \
+    # PATCH the generated next.config.ts, never replace it: create-next-app (2026-10) wires Tailwind THROUGH
+    # this file (a turbopack rule, @tailwindcss/turbopack; no postcss config), and replacing it dropped
+    # Tailwind — "@apply unknown", "Can't resolve 'tw-animate-css'", v0.8.62 failed to build. We only add
+    # the Podway preview hosts (cross-origin to localhost:3000, or the dev bundle won't hydrate), and
+    # fail loudly if the file's shape changes again.
+    && sed -i 's|const nextConfig: NextConfig = {|const nextConfig: NextConfig = {\n  // Podway preview hosts are cross-origin to localhost:3000; allow them so the dev bundle hydrates.\n  allowedDevOrigins: ["*.podway.site"],|' next.config.ts \
+    && grep -q allowedDevOrigins next.config.ts \
     && pnpm install \
     && CI=1 npx --yes shadcn@latest init -d -y \
     && CI=1 npx --yes shadcn@latest add button card input label badge table dialog select dropdown-menu -y -o \
@@ -71,7 +80,12 @@ RUN npx --yes create-next-app@latest doc-qa \
     && cd doc-qa \
     && test ! -d app && test -d src/app \
     && printf 'onlyBuiltDependencies:\n  - sharp\n  - unrs-resolver\n' > pnpm-workspace.yaml \
-    && printf 'import type { NextConfig } from "next";\n\nconst nextConfig: NextConfig = {\n  // Reached through the Podway preview proxy (a *.preview.podway.cloud host),\n  // cross-origin to localhost:3000. Next blocks cross-origin dev/HMR assets by\n  // default, which stops the client bundle from hydrating. Allow the preview host.\n  allowedDevOrigins: ["*.podway.site", "*.preview.podway.cloud"],\n};\n\nexport default nextConfig;\n' > next.config.ts \
+    # Patch, never replace, next.config.ts: it carries create-next-app's Tailwind setup (see nextjs-starter).
+    && sed -i 's|const nextConfig: NextConfig = {|const nextConfig: NextConfig = {\n  // Podway preview hosts are cross-origin to localhost:3000; allow them so the dev bundle hydrates.\n  allowedDevOrigins: ["*.podway.site"],|' next.config.ts \
+    && grep -q allowedDevOrigins next.config.ts \
+    # The chat overlay was written before create-next-app turned on cacheComponents (+ partialPrefetching, which
+    # needs it); its routes declare `runtime`, which that mode forbids. Turn both off for doc-qa only.
+    && sed -i -e 's/cacheComponents: true/cacheComponents: false/' -e 's/partialPrefetching: true/partialPrefetching: false/' next.config.ts \
     && pnpm add ai @ai-sdk/react @ai-sdk/anthropic pg \
     && pnpm add -D @types/pg
 # Overlay the prebuilt chat (source lives in the repo, reviewed like any code) onto
@@ -222,6 +236,19 @@ RUN pip3 install --break-system-packages --no-cache-dir 'playwright==1.61.0' \
     && chown -R 1000:1000 /opt/ms-playwright && chmod -R u+rwX,go+rX /opt/ms-playwright \
     && rm -rf /var/lib/apt/lists/*
 
+# "Sign in through your pod" (agent-credentials: remote sign-in) — for owners whose network blocks
+# claude.ai. pod-agent starts these ON DEMAND only: a real Google Chrome (Google's sign-in refuses
+# Playwright's automation-flavoured Chromium) on an Xvfb screen, shared on loopback by x11vnc. NOT
+# Debian's novnc/websockify (~600 MB of Python): the viewer is noVNC in the browser and pod-agent
+# bridges RFB itself. Chrome stable ships amd64 only. Keep in lockstep with provision-pod-base.sh.
+# Fonts: a normal desktop set so pages render as on a real machine (Playwright's --with-deps already
+# brings liberation + colour emoji + CJK; fonts-noto-core is the new ~43 MB: Latin/Greek/Cyrillic/...).
+RUN apt-get update && apt-get install -y --no-install-recommends xvfb x11vnc fonts-liberation fonts-noto-core fonts-noto-color-emoji \
+    && if [ "$(dpkg --print-architecture)" = amd64 ]; then \
+         curl -fsSL -o /tmp/chrome.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb \
+         && apt-get install -y --no-install-recommends /tmp/chrome.deb && rm -f /tmp/chrome.deb; fi \
+    && rm -rf /var/lib/apt/lists/*
+
 # Transparent egress allowlist proxy (enabled per-env by init.sh).
 COPY --from=egress-build /podway-egress /usr/local/bin/podway-egress
 
@@ -252,7 +279,7 @@ RUN curl -fsSL https://deb.nodesource.com/setup_24.x | bash - \
 # Claude Code is PINNED (like openspec/pnpm) so "version X did Y" stays a
 # sentence we can say; updates ride a reviewed image bump, not build timing.
 # Bump the pin deliberately when cutting a new image (npm view … version).
-RUN npm install -g @anthropic-ai/claude-code@2.1.296 @openai/codex@0.162.1 pnpm@10 \
+RUN npm install -g @anthropic-ai/claude-code@2.1.347 @openai/codex@0.177.4 pnpm@10 \
     @fission-ai/openspec@1.12.0 \
     && rm -rf /home/dev/.npm /root/.npm \
     && openspec --version   # fail the build if the openspec bin isn't on PATH
@@ -264,7 +291,7 @@ RUN npm install -g @anthropic-ai/claude-code@2.1.296 @openai/codex@0.162.1 pnpm@
 # first boot. ~189MB. HOME/CODEX_HOME are pointed at the staging dir so the installer's
 # PATH edits don't touch the real /home/dev. Pin to match the npm codex.
 RUN mkdir -p /opt/podway/codex-standalone \
-    && CODEX_HOME=/opt/podway/codex-standalone HOME=/opt/podway/codex-standalone CODEX_VERSION=0.162.1 \
+    && CODEX_HOME=/opt/podway/codex-standalone HOME=/opt/podway/codex-standalone CODEX_VERSION=0.177.4 \
        sh -c 'curl -fsSL https://chatgpt.com/codex/install.sh | sh' \
     && test -x /opt/podway/codex-standalone/packages/standalone/current/codex \
     && rm -f /opt/podway/codex-standalone/.bashrc /opt/podway/codex-standalone/.profile \
@@ -301,6 +328,14 @@ RUN chmod +x /opt/podway/hooks/relentless-sessionstart.py
 # 2026-09-06) had no text signature at all, so no phrasing rule could ever have caught it.
 COPY packages/provider/pod-base/hooks/loose-ends.py /opt/podway/hooks/loose-ends.py
 RUN chmod +x /opt/podway/hooks/loose-ends.py
+# Inbox watch (asyncRewake): wakes an IDLE Claude on a new pod message / chat post without typing.
+COPY packages/provider/pod-base/hooks/inbox-watch.py /opt/podway/hooks/inbox-watch.py
+RUN chmod +x /opt/podway/hooks/inbox-watch.py
+# Bash guard (PreToolUse): steers `rm -r` / `pkill -f` to the undoable/pod-aware podway rm / kill.
+COPY packages/provider/pod-base/hooks/bash-guard.py /opt/podway/hooks/bash-guard.py
+RUN chmod +x /opt/podway/hooks/bash-guard.py
+COPY packages/provider/pod-base/hooks/secret-ask.py /opt/podway/hooks/secret-ask.py
+RUN chmod +x /opt/podway/hooks/secret-ask.py
 RUN chmod +x /usr/local/bin/podway-init
 
 # The provider injects /etc/podway/pod-spec.json and /etc/podway/claude/* at create.

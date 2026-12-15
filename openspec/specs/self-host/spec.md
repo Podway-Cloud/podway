@@ -28,6 +28,13 @@ billing). All ownership-scoped operations use the fixed local owner id.
   banner, and SHALL NOT show or enforce an account slot budget (the only limit is the host's
   hardware); admin backoffice routes remain inaccessible to the non-admin local owner
 
+#### Scenario: No custom-domain uptime checks
+
+- **WHEN** the OSS edition runs
+- **THEN** the custom-domain uptime watch SHALL NOT run (self-host has no custom-domain service, and the
+  gateway skips it under `PODWAY_EDITION=oss`); the cockpit Uptime row, which lives under a live custom
+  domain, never renders
+
 ### Requirement: Pods run as local Docker containers
 
 The OSS edition SHALL launch pods as containers on a Docker host via a `SandboxProvider`
@@ -51,14 +58,14 @@ addressed as `ssh://user@host`.
 
 ### Requirement: Docker-in-image app-pods are Incus/cloud only; self-host app-pods are deferred
 
-An app-pod (`kind: app`, e.g. the n8n environment) deploys its stack with `docker compose` from a
+An app-pod (`kind: app`, e.g. the Baserow environment) deploys its stack with `docker compose` from a
 Docker engine baked into the pod-BASE image. That capability SHALL be built into the Incus/cloud
 pod-base image ONLY. The OSS/self-host pod-base image (the OCI Dockerfile) SHALL intentionally OMIT
 Docker: a self-host pod already IS a Docker container (the `local` provider's `docker run`), and
 running Docker inside it is docker-in-docker under an unprivileged nesting model, which fails. This is
 a deliberate edition divergence (edition-parity rule 5), not a parity gap to close by adding Docker to
 the self-host image. Until an alternative delivery mechanism exists for self-host, `kind: app`
-environments (n8n and any that follow) are DEFERRED there: the environment's `setup` step depends on a
+environments (Baserow and the rest of the Apps catalog) are DEFERRED there: the environment's `setup` step depends on a
 `docker` binary the self-host pod does not have, so it cannot complete.
 
 #### Scenario: Self-host omits Docker from its pod image by design
@@ -69,7 +76,7 @@ environments (n8n and any that follow) are DEFERRED there: the environment's `se
 
 #### Scenario: An app-pod's setup cannot complete on self-host
 
-- **WHEN** a `kind: app` environment (e.g. n8n) is launched on the self-host edition
+- **WHEN** a `kind: app` environment (e.g. Baserow) is launched on the self-host edition
 - **THEN** its `docker compose`-dependent setup SHALL fail for lack of a Docker engine in the pod,
   reflecting that app-pods are not yet a supported self-host capability
 
@@ -271,6 +278,12 @@ over the shared pod network — rather than by publishing a distinct host port p
 - **THEN** it SHALL be the pod's public HTTPS URL for that mode, never `127.0.0.1:<port>` or the
   Docker host's loopback
 
+#### Scenario: Self-host previews never carry the Podway badge
+
+- **WHEN** a self-host pod's preview is served
+- **THEN** no "Made with Podway" badge is added (the self-host gateway has no badge port, and there is
+  no Podway plan to default it from); the pod Settings badge row is absent
+
 ### Requirement: Automatic HTTPS in public modes, gated to valid hostnames
 
 In the `ip` and `domain` modes the proxy SHALL obtain and serve TLS certificates automatically for
@@ -308,33 +321,6 @@ exact ports to open. It SHALL finish by printing the real working URL(s) and any
 - **THEN** the final output SHALL print the dashboard URL for the active mode (e.g. the sslip.io or
   domain URL in public modes, `localhost:8080` in local mode) rather than only a private
   `hostname -I` address
-
-### Requirement: The T3 Code backend URL is edition-correct
-
-The pairing token and backend URL that connect the T3 Code app to a pod SHALL be derived from the same
-public address the pod's preview actually uses for the running edition — cloud's preview host for a
-cloud pod, and the self-host published address (`LocalProvider.publishedAddress`) for an OSS/`local`
-pod — never assuming the cloud `PODWAY_PREVIEW_BASE` on self-host. When the running edition cannot
-expose a URL a remote device can reach (e.g. a plain loopback `local` pod with no public deployment
-mode), the platform SHALL refuse to enable T3 Code with an honest message rather than mint a pairing
-token against an unreachable URL.
-
-#### Scenario: Self-host uses its published address
-
-- **WHEN** an OSS/`local` pod in a public-reachable deployment mode enables T3 Code control
-- **THEN** the backend URL and pairing token are built from the self-host published address, and the
-  T3 app can reach the pod at that URL
-
-#### Scenario: Honest refusal when no reachable URL exists
-
-- **WHEN** a pod's edition/deployment cannot produce a URL reachable from a remote device
-- **THEN** enabling T3 Code is refused with a clear explanation, and no pairing token is minted
-  against an unreachable address
-
-#### Scenario: Cloud is unaffected
-
-- **WHEN** a cloud pod enables T3 Code control
-- **THEN** the backend URL is built from the cloud preview host as before
 
 ### Requirement: Self-host presents build identity for updates
 

@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, writeFileSync, existsSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { cloneRepo, parseGithubRemote } from "../src/gh-auth.js";
+import { cloneRepo, onRepoCloned, parseGithubRemote } from "../src/gh-auth.js";
 
 describe("parseGithubRemote — owner/repo from ~/work's origin", () => {
   it("parses https + ssh remotes, with or without .git", () => {
@@ -55,7 +55,7 @@ describe("cloneRepo (Phase C: add-GitHub → clone into ~/work)", () => {
 
     const r = await cloneRepo("owner/repo", { workDir: work, urlFor });
 
-    expect(r).toEqual({ ok: true, dest: work });
+    expect(r).toEqual({ ok: true, dest: work, replaced: false });
     expect(readFileSync(join(work, "README.md"), "utf8")).toBe("# hello\n");
     expect(existsSync(join(work, ".env.example"))).toBe(true); // dotfile copied
     expect(existsSync(join(work, "src", "index.ts"))).toBe(true); // nested tree copied
@@ -91,12 +91,15 @@ describe("cloneRepo (Phase C: add-GitHub → clone into ~/work)", () => {
     writeFileSync(join(work, "old.txt"), "stale\n");
     mkdirSync(join(work, "olddir"));
     writeFileSync(join(work, "olddir", "nested.txt"), "also stale\n");
+    // A PLAIN node_modules dir (not the template bind mount) is the old project's deps.
+    mkdirSync(join(work, "node_modules", "old-dep"), { recursive: true });
 
     const r = await cloneRepo("owner/repo", { workDir: work, urlFor, force: true });
 
-    expect(r).toEqual({ ok: true, dest: work });
+    expect(r).toEqual({ ok: true, dest: work, replaced: true });
     expect(existsSync(join(work, "old.txt"))).toBe(false); // old top-level file gone
     expect(existsSync(join(work, "olddir"))).toBe(false); // old subtree gone
+    expect(existsSync(join(work, "node_modules"))).toBe(false); // old plain deps gone
     expect(readFileSync(join(work, "README.md"), "utf8")).toBe("# hello\n"); // repo landed
     expect(existsSync(join(work, ".git"))).toBe(true);
     expect(existsSync(join(work, ".podway-clone"))).toBe(false);
@@ -119,5 +122,30 @@ describe("cloneRepo (Phase C: add-GitHub → clone into ~/work)", () => {
     // The clone-first ordering means the wipe never ran — existing work survives.
     expect(readFileSync(join(work, "precious.txt"), "utf8")).toBe("do not lose\n");
     expect(existsSync(join(work, ".podway-clone"))).toBe(false); // no half-clone left behind
+  });
+});
+
+describe("onRepoCloned — a repo switch restarts the agent so it drops the old context", () => {
+  const fakeDeps = () => {
+    const calls: string[] = [];
+    return {
+      calls,
+      deps: {
+        restartAgent: async () => void calls.push("restart"),
+        typeNote: async (text: string) => void calls.push(`note:${text}`),
+      },
+    };
+  };
+
+  it("a clone that REPLACED a non-empty ~/work restarts the agent, then tells it", async () => {
+    const { calls, deps } = fakeDeps();
+    expect(await onRepoCloned("owner/new", true, deps)).toBe(true);
+    expect(calls).toEqual(["restart", "note:~/work is now owner/new; the previous project's context is stale."]);
+  });
+
+  it("a clone into an empty ~/work leaves the agent alone", async () => {
+    const { calls, deps } = fakeDeps();
+    expect(await onRepoCloned("owner/new", false, deps)).toBe(false);
+    expect(calls).toEqual([]);
   });
 });

@@ -8,6 +8,7 @@ export * from "./resolve.js";
 export * from "./protocol.js";
 export * from "./relay.js";
 export * from "./tiers.js";
+export * from "./boxes.js";
 // NB: packages/relay keeps its OWN copy of this (it's a standalone published npm package that must
 // not depend on @podway/shared). This copy is for in-monorepo users (the gateway). Keep them in sync.
 export * from "./heartbeat.js";
@@ -26,3 +27,5 @@ export {
 } from "./fetch-verify.js";
 export * from "./custom-domain.js";
 export * from "./agent-auth.js";
+export * from "./codex-callback.js";
+export * from "./locale.js";

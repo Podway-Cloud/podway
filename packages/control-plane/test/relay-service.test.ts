@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { createTestDb } from "@podway/db";
 import { FetchMemory } from "../src/fetch-memory.js";
-import { RelayService, RELAY_CODE_TTL_MS, RELAY_STALE_MS, RELAY_TOKEN_TTL_MS } from "../src/relay-service.js";
+import { RelayService, RELAY_CODE_TTL_MS, RELAY_HEALTH_STALE_MS, RELAY_STALE_MS, RELAY_TOKEN_TTL_MS } from "../src/relay-service.js";
 
 let relay: RelayService;
 let mem: FetchMemory;
@@ -64,6 +64,19 @@ describe("relay reconnect tokens", () => {
     expect(await relay.validateReconnectToken(token, past)).toBeNull();
   });
 
+  it("slides the expiry on use, so an always-on relay is never un-paired by age", async () => {
+    const now = 1_000_000;
+    const token = await relay.issueReconnectToken("owner-a", now);
+    // Reconnect every ~20 days for ~3 TTLs: each use renews the window.
+    let t = now;
+    for (let i = 0; i < 5; i++) {
+      t += RELAY_TOKEN_TTL_MS * 0.66;
+      expect(await relay.validateReconnectToken(token, t)).toBe("owner-a");
+    }
+    // Left unused past one full TTL, it still expires.
+    expect(await relay.validateReconnectToken(token, t + RELAY_TOKEN_TTL_MS + 1)).toBeNull();
+  });
+
   it("revoke drops all of an owner's tokens (relay reset)", async () => {
     const t1 = await relay.issueReconnectToken("owner-a");
     const t2 = await relay.issueReconnectToken("owner-a");
@@ -82,6 +95,7 @@ describe("relay connection state", () => {
       loginDomains: ["reddit.com"],
       dropCount: 0,
       lastDroppedAt: null,
+      relayHealth: null,
     });
 
     // Gateway crashed without deleting the row: a stale heartbeat reads as gone.
@@ -153,6 +167,32 @@ describe("relay connection state", () => {
     await relay.markConnected("owner-stale", [], t0 - RELAY_STALE_MS - 1);
     const live = await relay.listConnections(t0);
     expect(live.map((c) => c.ownerId)).toEqual(["owner-fresh"]);
+  });
+});
+
+describe("relay health reports", () => {
+  const report = { type: "relay-health", version: "0.2.8", rssMb: 270, uptimeSec: 3600, restarts: 3, lastExitReason: "no gateway link" };
+
+  it("stores the latest sanitized report and shows it on the owner and admin views", async () => {
+    const t0 = 7_000_000;
+    await relay.markConnected("owner-a", [], t0);
+    await relay.recordHealth("owner-a", report, t0);
+    const expected = { version: "0.2.8", rssMb: 270, uptimeSec: 3600, restarts: 3, lastExitReason: "no gateway link", at: new Date(t0).toISOString() };
+    expect((await relay.isConnected("owner-a", t0 + 1000)).relayHealth).toEqual(expected);
+    expect((await relay.listConnections(t0 + 1000))[0]!.relayHealth).toEqual(expected);
+    // A newer report replaces it.
+    await relay.recordHealth("owner-a", { ...report, rssMb: 90 }, t0 + 60_000);
+    expect((await relay.isConnected("owner-a", t0 + 61_000)).relayHealth?.rssMb).toBe(90);
+  });
+
+  it("ignores a malformed frame and hides a stale report (an older relay that sends none)", async () => {
+    const t0 = 7_000_000;
+    await relay.markConnected("owner-a", [], t0);
+    await relay.recordHealth("owner-a", { version: "<x>", rssMb: 1 }, t0);
+    expect((await relay.isConnected("owner-a", t0)).relayHealth).toBeNull();
+    await relay.recordHealth("owner-a", report, t0);
+    await relay.heartbeat("owner-a", t0 + RELAY_HEALTH_STALE_MS);
+    expect((await relay.isConnected("owner-a", t0 + RELAY_HEALTH_STALE_MS + 1)).relayHealth).toBeNull();
   });
 });
 

@@ -59,8 +59,8 @@ export default function PodErrorActions({
     <div className="flex flex-col gap-3">
       <div className="flex flex-wrap gap-2.5">
         {canRetry && (
-          <Button size="sm" disabled={pending} onClick={retry}>
-            {pending ? "Working…" : "Try again"}
+          <Button pending={pending} pendingLabel="Working…" size="sm" disabled={pending} onClick={retry}>
+            Try again
           </Button>
         )}
         <Button variant="outline" size="sm" disabled={pending} onClick={() => void remove()}>

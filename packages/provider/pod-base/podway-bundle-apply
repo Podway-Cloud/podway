@@ -1,0 +1,312 @@
+#!/usr/bin/env bash
+# podway-bundle-apply — switch this pod to an app bundle, or back (fast-ship-loop D3/D3a/D4).
+#
+# An app bundle is the part of the pod that changes often and needs no OS change: the pod-agent
+# bundle, the podway CLIs, the runtime rules + hooks, and the agent CLIs. It lives in releases:
+#
+#   /usr/local/lib/podway/releases/<id>/   one bundle (pod-agent/, bin/, opt/, cli/, VERSION)
+#   /usr/local/lib/podway/current          -> releases/<id>   (switched in ONE rename)
+#   /usr/local/lib/podway/previous         the id to roll back to
+#   /usr/local/lib/podway/cli/<name>-<v>/  agent CLI parts, stored once, shared by releases
+#
+# The stable paths the image and the agent use (/usr/local/bin/podway, …/pod-agent/main.js,
+# /opt/podway/runtime-rules.md, /usr/local/bin/claude, …) become symlinks into `current`, so a switch
+# moves every one of them at once and a rollback moves them all back.
+#
+# A pod on an image from before bundles has real files there. The first install saves those files as
+# the release "image" first, so even that first switch can be rolled back.
+#
+#   podway-bundle-apply parts               the CLI parts this pod already has (one per line)
+#   podway-bundle-apply install <dir>       <dir>: core.tar.gz, parts/*.tar.gz, SHA256SUMS
+#   podway-bundle-apply rollback            switch back to the previous release
+#   podway-bundle-apply gc                  delete releases + CLI parts the current does not use; the previous release (and its
+#                                           parts) stays for rollback only for its window (see cmd_gc). pod-agent runs it every 6 h.
+#   podway-bundle-apply status              print the current release id
+#
+# Runs as root. PODWAY_ROOT prefixes every path (tests). Exit: 0 ok, 1 refused/failed (nothing switched).
+set -euo pipefail
+
+R="${PODWAY_ROOT:-}"
+LIB="$R/usr/local/lib/podway"
+REL="$LIB/releases"
+PARTS="$LIB/cli"
+CUR="$LIB/current"
+# Where applyBundle stages a delivery (/var/tmp/podway-bundle/<id>).
+STAGE="$R/var/tmp/podway-bundle"
+# Free space needed (on the root disk, where the parts unpack): the UNPACKED size of the CLI parts this pod
+# does not have yet, read from each archive (gzip -l), plus 100 MB of slack. Each archive is deleted as soon
+# as it is unpacked, so an archive staged on the same disk counts against the need only until then. A flat
+# 2 GB refused a 272 KB bundle (2026-11-02); "3x the archives + 200 MB" refused 0.8.142 on a pod with room
+# for it (2026-11-30). PODWAY_BUNDLE_MIN_FREE_MB overrides it; PODWAY_BUNDLE_FREE_MB fakes the measurement.
+MIN_FREE_MB="${PODWAY_BUNDLE_MIN_FREE_MB:-}"
+# gc keeps the previous release (and its CLI parts, ~1.3 GB) as a rollback target only while the current one is
+# younger than KEEP_PREV_H hours AND the root disk has GC_FLOOR_MB free; past either, a rollback has nothing to
+# go back to and says so. Never within GRACE_MIN of a switch: applyBundle's own health check may still roll back.
+KEEP_PREV_H="${PODWAY_BUNDLE_KEEP_PREVIOUS_H:-24}"
+GC_FLOOR_MB="${PODWAY_BUNDLE_GC_FLOOR_MB:-1536}"
+GRACE_MIN=10
+
+die() { echo "podway-bundle-apply: $*" >&2; exit 1; }
+
+# The stable paths: "<path the pod uses>|<path inside a release>".
+stable_links() {
+  local b
+  echo "$R/usr/local/lib/podway/pod-agent/main.js|pod-agent/main.js"
+  for b in podway podway-doctor podway-refresh podway-agent-restart podway-init refresh-common.sh podway-bundle-apply; do
+    echo "$R/usr/local/bin/$b|bin/$b"
+  done
+  echo "$R/opt/podway/runtime-rules.md|opt/runtime-rules.md"
+  echo "$R/opt/podway/hooks|opt/hooks"
+  echo "$R/usr/local/bin/claude|cli/claude"
+  echo "$R/usr/local/bin/codex|cli/codex"
+  echo "$R/opt/podway/codex-standalone|cli/codex-standalone"
+}
+
+# Point the stable path at current/<rel> (idempotent). Atomic per path: a temp link renamed over it.
+link_stable() { # <stable> <rel>
+  local s="$1" t="$CUR/$2"
+  mkdir -p "$(dirname "$s")"
+  # A real DIRECTORY (the image's hooks/) cannot be renamed over; its content is already saved in
+  # releases/image, so remove it. A real file is replaced by the rename itself.
+  [ -d "$s" ] && [ ! -L "$s" ] && rm -rf "$s"
+  ln -sfn "$t" "$s.bundle-new"
+  mv -Tf "$s.bundle-new" "$s"
+}
+
+# First install on a pre-bundle image: copy what the image ships into releases/image, so the switch
+# to the new bundle has something to roll back to. Real files are COPIED (the image keeps working
+# until the switch); the codex-standalone DIR is MOVED into a CLI part (it is ~190 MB).
+snapshot_image() {
+  local d="$REL/image" pair s rel
+  [ -e "$d" ] && return 0
+  mkdir -p "$d.tmp" "$PARTS"
+  while IFS='|' read -r s rel; do
+    case "$rel" in
+      cli/claude|cli/codex)
+        # The npm-global CLI the image installed: keep a link to its real executable.
+        local found=""
+        for p in "$R/usr/local/bin/${rel#cli/}" "$R/usr/bin/${rel#cli/}"; do
+          [ -e "$p" ] && { found="$(readlink -f "$p")"; break; }
+        done
+        [ -n "$found" ] && { mkdir -p "$d.tmp/cli"; ln -sfn "$found" "$d.tmp/$rel"; }
+        ;;
+      cli/codex-standalone)
+        if [ -d "$s" ] && [ ! -L "$s" ]; then
+          mv "$s" "$PARTS/codex-standalone-image"
+          mkdir -p "$d.tmp/cli"
+          ln -sfn "$PARTS/codex-standalone-image" "$d.tmp/$rel"
+          # Keep the old path working until `current` exists (set below, before any switch).
+          ln -sfn "$PARTS/codex-standalone-image" "$s"
+        fi
+        ;;
+      *)
+        if [ -e "$s" ] && [ ! -L "$s" ]; then
+          mkdir -p "$(dirname "$d.tmp/$rel")"
+          cp -a "$s" "$d.tmp/$rel"
+        fi
+        ;;
+    esac
+  done < <(stable_links)
+  echo image > "$d.tmp/VERSION"
+  mv "$d.tmp" "$d"
+}
+
+# Point `current` at releases/<id> in one rename; remember what it was.
+switch_to() { # <id>
+  local id="$1" prev=""
+  [ -d "$REL/$id" ] || die "no release $id"
+  [ -L "$CUR" ] && prev="$(basename "$(readlink "$CUR")")"
+  ln -sfn "releases/$id" "$CUR.new"
+  mv -Tf "$CUR.new" "$CUR"
+  [ -n "$prev" ] && [ "$prev" != "$id" ] && echo "$prev" > "$LIB/previous"
+  return 0
+}
+
+# A release's node-pty/ws come from the image (built against the image's Node), next to main.js.
+wire_release() { # <release dir>
+  local d="$1" line name part
+  if [ -d "$d/pod-agent" ] && [ -d "$R/usr/local/lib/podway/pod-agent/node_modules" ]; then
+    ln -sfn "$R/usr/local/lib/podway/pod-agent/node_modules" "$d/pod-agent/node_modules"
+  fi
+  # cli.list: "<link name> <part dir> <path in part>", e.g. "claude claude-code-2.1.316 node_modules/.bin/claude".
+  mkdir -p "$d/cli"
+  if [ -f "$d/cli.list" ]; then
+    while read -r name part line; do
+      [ -n "$name" ] || continue
+      [ -d "$PARTS/$part" ] || die "release needs CLI part $part, which is not on this pod"
+      ln -sfn "$PARTS/$part${line:+/$line}" "$d/cli/$name"
+    done < "$d/cli.list"
+  fi
+  # A bundle that brings no CLI of a kind KEEPS the one the pod runs now (a pod-agent-only bundle must not
+  # take claude/codex away): inherit the current release's links for every CLI this release lacks.
+  if [ -L "$CUR" ] && [ -d "$CUR/cli" ]; then
+    local l
+    for l in "$CUR"/cli/*; do
+      [ -L "$l" ] || continue
+      [ -e "$d/cli/$(basename "$l")" ] || [ -L "$d/cli/$(basename "$l")" ] || cp -P "$l" "$d/cli/$(basename "$l")"
+    done
+  fi
+}
+
+# Unpacked size of a .tar.gz in bytes (the gzip trailer; parts are far below its 4 GB wrap).
+unpacked_bytes() { gzip -l "$1" | awk 'NR==2{print $2}'; }
+
+# Delete CLI parts that neither the current release, a stable path, nor the incoming bundle uses. `extra`:
+# part names to keep besides those. gc runs this after a switch; install runs it BEFORE unpacking, which is
+# safe: the current release's parts (what a rollback returns to) are never touched.
+prune_parts() { # [part name to keep]...   PRUNE_KEEP_REL: also keep the parts this release links to
+  local cur used p n keep l s r
+  cur="$(basename "$(readlink "$CUR" 2>/dev/null)" 2>/dev/null || true)"
+  rm -rf "$PARTS"/*.tmp  # what a refused install left behind
+  used="$({ for r in "$cur" "${PRUNE_KEEP_REL:-}"; do [ -n "$r" ] && [ -d "$REL/$r/cli" ] && for l in "$REL/$r"/cli/*; do readlink "$l"; done; done
+    while IFS='|' read -r s _; do readlink -f "$s" 2>/dev/null || true; done < <(stable_links); } 2>/dev/null)"
+  for p in "$PARTS"/*/; do
+    [ -d "$p" ] || continue
+    p="${p%/}"; n="$(basename "$p")"
+    for keep in "$@"; do [ "$keep" = "$n" ] && continue 2; done
+    printf '%s\n' "$used" | grep -q "^$p\(/\|$\)" || rm -rf "$p"
+  done
+}
+
+# One apply at a time (install / rollback / gc). Under it, anything a half-done apply left is stale.
+take_lock() {
+  mkdir -p "$LIB"
+  exec 9>"$LIB/.apply.lock"
+  flock -w 600 9 || die "another bundle apply is still running"
+}
+
+# What an earlier apply that was cut off (a box overload restarted incusd mid-apply, 2026-12-01) left on the
+# root disk: half-unpacked CLI parts (cli/*.tmp, ~500 MB), an unpacked core, and older staging dirs (~370 MB).
+# Freed BEFORE the free-space check, so an interrupted apply's own leftovers never refuse its retry.
+clean_stale() { # <this delivery's dir>
+  local keep d
+  keep="$(readlink -f "$1")"
+  rm -rf "$PARTS"/*.tmp "$REL/.incoming"
+  for d in "$STAGE"/*/; do
+    [ -d "$d" ] || continue
+    [ "$(readlink -f "$d")" = "$keep" ] || rm -rf "${d%/}"
+  done
+}
+
+cmd_install() {
+  local dir="${1:?usage: install <dir>}" id f free_mb name
+  take_lock
+  clean_stale "$dir"
+  [ -f "$dir/core.tar.gz" ] && [ -f "$dir/SHA256SUMS" ] || die "$dir has no core.tar.gz + SHA256SUMS"
+  # Integrity: a partial or wrong push stops here, before anything on the pod changes.
+  (cd "$dir" && sha256sum --quiet -c SHA256SUMS) || die "checksum mismatch in $dir"
+  # The core is small: unpack it first (not switched to yet) to learn which CLI parts the release names.
+  mkdir -p "$REL" "$PARTS"
+  rm -rf "$REL/.incoming"; mkdir -p "$REL/.incoming"
+  tar -xzf "$dir/core.tar.gz" -C "$REL/.incoming"
+  # Parts to unpack, biggest archive first (the peak is reached unpacking the last, with its archive on disk).
+  local todo=() keep=()
+  [ -f "$REL/.incoming/cli.list" ] && while read -r _ name _; do [ -n "$name" ] && keep+=("$name"); done < "$REL/.incoming/cli.list"
+  while read -r f; do
+    [ -n "$f" ] || continue
+    name="$(basename "$f" .tar.gz)"; keep+=("$name")
+    [ -d "$PARTS/$name" ] || todo+=("$f")
+  done < <(ls -S "$dir"/parts/*.tar.gz 2>/dev/null || true)
+  # Room first: parts no release we keep uses go now (never the current release's — rollback needs them).
+  [ -L "$CUR" ] && prune_parts "${keep[@]}"
+  local need_mb="$MIN_FREE_MB"
+  if [ -z "$need_mb" ]; then
+    local same=0 run=0 peak=0 b
+    [ "$(stat -c %d "$dir")" = "$(stat -c %d "$(dirname "$LIB")")" ] && same=1
+    for f in "${todo[@]}"; do
+      b="$(unpacked_bytes "$f")"; run=$(( run + b )); [ "$run" -gt "$peak" ] && peak=$run
+      [ "$same" = 1 ] && run=$(( run - $(stat -c %s "$f") ))
+    done
+    need_mb=$(( (peak + 1048575) / 1048576 + 100 ))
+  fi
+  free_mb="${PODWAY_BUNDLE_FREE_MB:-$(df -Pm "$(dirname "$LIB")" | awk 'NR==2{print $4}')}"
+  [ "${free_mb:-0}" -ge "$need_mb" ] || die "only ${free_mb} MB free on the root disk, need ${need_mb} MB"
+
+  [ -L "$CUR" ] || snapshot_image
+  # Parts first: a release may only be switched to once every CLI it names is on disk. Each archive goes as
+  # soon as it is unpacked (checked above), so they never all sit on the disk next to what they unpack to.
+  for f in "${todo[@]}"; do
+    name="$(basename "$f" .tar.gz)"
+    rm -rf "$PARTS/$name.tmp"; mkdir -p "$PARTS/$name.tmp"
+    tar -xzf "$f" -C "$PARTS/$name.tmp"
+    mv -T "$PARTS/$name.tmp" "$PARTS/$name"
+    rm -f "$f"
+  done
+  id="$(cat "$REL/.incoming/VERSION")"
+  [ -n "$id" ] && [ "$id" != image ] || die "bundle has no VERSION"
+  wire_release "$REL/.incoming"
+  rm -rf "$REL/$id"; mv -T "$REL/.incoming" "$REL/$id"
+
+  # Before the first switch, `current` must exist so the stable links never dangle: the image release.
+  [ -L "$CUR" ] || switch_to image
+  local s rel
+  while IFS='|' read -r s rel; do
+    # Only paths the new release has (an older release without, say, codex-standalone keeps its file).
+    [ -e "$REL/$id/$rel" ] || [ -L "$REL/$id/$rel" ] || continue
+    link_stable "$s" "$rel"
+  done < <(stable_links)
+  # Remember the rollback target from BEFORE this install: if this bundle is rejected, `rollback` must
+  # leave `previous` as it was, not pointing at the bundle that just failed (seen on a real pod).
+  if [ -f "$LIB/previous" ]; then cp "$LIB/previous" "$LIB/previous.before"; else rm -f "$LIB/previous.before"; fi
+  switch_to "$id"
+  echo "switched to $id"
+}
+
+cmd_rollback() {
+  local prev bad
+  take_lock
+  prev="$(cat "$LIB/previous" 2>/dev/null)" || die "no previous release to roll back to"
+  bad="$(basename "$(readlink "$CUR")")"
+  # A part the previous release links to can be gone (an install frees parts the new release does not use,
+  # and a pod-base older than the gc window never kept them): keep running the newer CLI for those instead of
+  # losing claude/codex. Past the window gc drops `previous` itself, and this refuses above, changing nothing.
+  local l n
+  for l in "$REL/$prev"/cli/*; do
+    [ -L "$l" ] && [ ! -e "$l" ] || continue
+    n="$(basename "$l")"
+    [ -e "$REL/$bad/cli/$n" ] && cp -Pf "$REL/$bad/cli/$n" "$l"
+  done
+  switch_to "$prev"
+  # The rejected release is not a rollback target: restore the one from before it, and delete it.
+  if [ -f "$LIB/previous.before" ]; then mv -f "$LIB/previous.before" "$LIB/previous"; else rm -f "$LIB/previous"; fi
+  [ "$bad" != "$prev" ] && [ "$bad" != image ] && rm -rf "${REL:?}/$bad"
+  echo "rolled back to $prev"
+}
+
+cmd_gc() {
+  local keep_cur keep_prev d age_min free_mb
+  take_lock
+  keep_cur="$(basename "$(readlink "$CUR" 2>/dev/null)" 2>/dev/null || true)"
+  keep_prev="$(cat "$LIB/previous" 2>/dev/null || true)"
+  rm -rf "$REL/.incoming"  # what a refused install left behind
+  # Staging dirs an apply cut off after its switch left (~400 MB each, 2026-12-01). Only old ones: a
+  # delivery may be downloading into its dir right now, before install takes the lock.
+  [ -d "$STAGE" ] && find "$STAGE" -mindepth 1 -maxdepth 1 -mmin +360 -exec rm -rf {} + 2>/dev/null || true
+  # The rollback window: `current`'s own mtime is the switch time (switch_to renames a fresh link into place).
+  if [ -n "$keep_prev" ] && [ -L "$CUR" ]; then
+    age_min=$(( ( $(date +%s) - $(stat -c %Y "$CUR") ) / 60 ))
+    free_mb="${PODWAY_BUNDLE_FREE_MB:-$(df -Pm "$(dirname "$LIB")" | awk 'NR==2{print $4}')}"
+    if [ "$age_min" -ge "$GRACE_MIN" ] && { [ "$age_min" -ge $(( KEEP_PREV_H * 60 )) ] || [ "${free_mb:-0}" -lt "$GC_FLOOR_MB" ]; }; then
+      echo "dropping rollback target $keep_prev (current is ${age_min} min old, ${free_mb} MB free)"
+      rm -f "$LIB/previous" "$LIB/previous.before"
+      keep_prev=""
+    fi
+  fi
+  for d in "$REL"/*/; do
+    [ -d "$d" ] || continue
+    d="$(basename "$d")"
+    [ "$d" = "$keep_cur" ] || [ "$d" = "$keep_prev" ] || rm -rf "${REL:?}/$d"
+  done
+  # A part survives if the current release, the previous one while it is kept, or a stable path (a bundle
+  # built without CLIs leaves the image's codex-standalone link in place) links into it.
+  PRUNE_KEEP_REL="$keep_prev" prune_parts
+}
+
+case "${1:-}" in
+  parts) [ -d "$PARTS" ] && find "$PARTS" -mindepth 1 -maxdepth 1 -type d ! -name '*.tmp' -printf '%f\n' | sort; true ;;
+  install) shift; cmd_install "$@" ;;
+  rollback) cmd_rollback ;;
+  gc) cmd_gc ;;
+  status) [ -L "$CUR" ] && cat "$CUR/VERSION" || echo none ;;
+  *) die "usage: parts | install <dir> | rollback | gc | status" ;;
+esac

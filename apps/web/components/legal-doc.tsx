@@ -1,9 +1,13 @@
 import Link from "next/link";
+import LandingFooter from "@/components/landing-footer";
+import styles from "@/components/blog.module.css";
+import landing from "@/app/landing-agent.module.css";
+import { LANDING_THEME_SCRIPT } from "@/app/landing-theme";
+import BlogHeader from "@/app/blog/blog-header";
 
 /**
- * Shared shell for the long-form legal pages (/privacy, /terms, /cookies): back-to-home,
- * title, last-updated, intro, the prose container, and a contact footer. The pages supply
- * their own section content.
+ * Shared shell for the long-form legal pages (/privacy, /terms, /cookies). Same shell, type and
+ * light/dark theme as the blog (landing header + footer, blog prose); the pages supply their sections.
  */
 export default function LegalDoc({
   title,
@@ -17,26 +21,30 @@ export default function LegalDoc({
   children: React.ReactNode;
 }) {
   return (
-    <main className="mx-auto max-w-3xl px-4 py-12">
-      <Link href="/" className="text-[13px] font-medium text-[var(--accent-light)] hover:underline">
-        ← Podway
-      </Link>
-      <h1 className="mt-4 text-2xl font-semibold tracking-tight">{title}</h1>
-      <p className="mt-1 text-[13px] text-muted-foreground">Last updated: {updated}</p>
-      {intro && <p className="mt-3 text-[14px] leading-relaxed text-muted-foreground">{intro}</p>}
+    // suppressHydrationWarning: the inline script may set data-theme="dark" before React hydrates.
+    <main className={`${landing.landing} ${styles.page}`} data-landing-root suppressHydrationWarning>
+      <script dangerouslySetInnerHTML={{ __html: LANDING_THEME_SCRIPT }} />
+      <BlogHeader />
+      <div className={styles.index}>
+        <Link href="/" className={styles.back}>
+          ← Podway
+        </Link>
+        <h1 className={styles.title}>{title}</h1>
+        <p className={styles.meta}>Last updated: {updated}</p>
+        <article className={styles.prose}>
+          {intro && <p>{intro}</p>}
+          {children}
+        </article>
 
-      <article className="legal-prose mt-8">{children}</article>
-
-      <footer className="mt-12 border-t border-border/60 pt-4 text-[12.5px] text-muted-foreground">
-        Questions? Email{" "}
-        <a href="mailto:privacy@podway.io" className="text-[var(--accent-light)] hover:underline">
-          privacy@podway.io
-        </a>
-        . See also our{" "}
-        <Link href="/privacy" className="text-[var(--accent-light)] hover:underline">Privacy Policy</Link>,{" "}
-        <Link href="/terms" className="text-[var(--accent-light)] hover:underline">Terms</Link>, and{" "}
-        <Link href="/cookies" className="text-[var(--accent-light)] hover:underline">Cookie Policy</Link>.
-      </footer>
+        <p className={`${styles.prose} ${styles.more}`}>
+          <span>
+            Questions? Email <a href="mailto:privacy@podway.io">privacy@podway.io</a>. See also our{" "}
+            <Link href="/privacy">Privacy Policy</Link>, <Link href="/terms">Terms</Link>, and{" "}
+            <Link href="/cookies">Cookie Policy</Link>.
+          </span>
+        </p>
+      </div>
+      <LandingFooter className={`${landing.shell} ${landing.footer}`} wordmarkClassName={landing.wordmark} />
     </main>
   );
 }

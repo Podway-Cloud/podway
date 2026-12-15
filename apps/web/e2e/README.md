@@ -24,15 +24,15 @@ Test env flags (all gated, never in production):
 - `PODWAY_DB=pg` + `DATABASE_URL` → the ephemeral Postgres (via `createAppDb`).
 - `PODWAY_TEST_LOGIN=1` → email+password sign-in (`login()` helper).
 - `PODWAY_FAKE_PROVIDER=1` → in-memory pods (no Fly).
-- `ADMIN_EMAILS` / `PREAPPROVE_EMAILS` → decide approval for the seeded test users.
+- `ADMIN_EMAILS` → which seeded test user is an admin.
 
 ## Coverage
 
-- `access.spec.ts` — anon→signin, landing CTA, unapproved→pending, approved→
-  dashboard, admin gating.
+- `access.spec.ts` — anon→signin, landing CTA, a brand-new account→dashboard + first pod,
+  admin gating.
 - `lifecycle.spec.ts` — launch→ready→dashboard, sleep/wake, delete (removing
   state → gone).
-- `admin.spec.ts` — pending signup shows in admin, approve unblocks the user.
+- `admin.spec.ts` — non-admins are denied the backoffice; /admin opens Users; the admin nav.
 
 **Not yet covered:** the live terminal (browser → gateway → pod-agent). That
 needs the gateway + a real pod-agent running in the harness (multi-process); the

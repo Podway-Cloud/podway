@@ -117,3 +117,34 @@ describe("windowed", () => {
     expect(out.length).toBeLessThanOrEqual(2);
   });
 });
+
+describe("3h and 8h windows (stats-ux, 2026-11-17)", () => {
+  // A minute-resolution ring covering 10 hours.
+  const now = T;
+  const ring = Array.from({ length: 600 }, (_, i) => s(now - (599 - i) * MINUTE, { cpuPct: i % 100 }));
+
+  it("3h serves the last 3 hours at full (1-minute) resolution", () => {
+    const out = windowed(ring, 3 * HOUR, now);
+    expect(out).toHaveLength(181); // 3h of minutes, inclusive of the window edge
+    expect(out[0].t).toBe(now - 3 * HOUR);
+    expect(tierFor(3 * HOUR).bucketMs).toBe(MINUTE);
+  });
+
+  it("8h serves the last 8 hours at full resolution — 481 points, not a coarser fold", () => {
+    const out = windowed(ring, 8 * HOUR, now);
+    expect(out).toHaveLength(481);
+    expect(out.every((x) => x.t >= now - 8 * HOUR)).toBe(true);
+    expect(tierFor(8 * HOUR).bucketMs).toBe(MINUTE);
+  });
+});
+
+describe("per-core CPU in the rollup", () => {
+  it("folds each core to its PEAK, and an old-agent bucket stays core-less", () => {
+    const out = rollup(
+      [s(0, { cpuCores: [10, 80] }), s(1000, { cpuCores: [60, 20] }), s(2000)],
+      HOUR,
+    );
+    expect(out[0].cpuCores).toEqual([60, 80]);
+    expect(rollup([s(0), s(1000)], HOUR)[0].cpuCores).toBeUndefined();
+  });
+});

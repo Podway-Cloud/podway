@@ -13,7 +13,11 @@ export default defineConfig({
     // property the PTY tests actually needed (not a shared process).
     poolOptions: { forks: { singleFork: false } },
     fileParallelism: false,
-    testTimeout: 15000,
-    hookTimeout: 15000,
+    // A private, always-alive tmux server for the run (see the file for the race it removes).
+    globalSetup: ["./test/tmux-global-setup.ts"],
+    // CI runners sit at a low CPU weight beside live pod VMs and can stall for seconds; the real-PTY
+    // tests wait on conditions, so a longer ceiling there costs nothing when they pass.
+    testTimeout: process.env.CI ? 60_000 : 15_000,
+    hookTimeout: process.env.CI ? 60_000 : 15_000,
   },
 });

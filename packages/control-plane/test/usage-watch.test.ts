@@ -19,15 +19,15 @@ function run(w: UsageWatch, pod: string, opts: { minutes: number; share: number;
 }
 
 describe("abuse usage watch", () => {
-  it("flags sustained near-full CPU after 2h — once, not every sample", () => {
-    const a = run(new UsageWatch(), "p1", { minutes: 180, share: 0.97, vcpus: 2, gbPerHour: 0.1 });
+  it("flags > 80% of its vCPUs for 30 min — once, not every sample", () => {
+    const a = run(new UsageWatch(), "p1", { minutes: 180, share: 0.85, vcpus: 8, gbPerHour: 0.1 });
     expect(a.filter((x) => x.kind === "cpu")).toHaveLength(1);
-    expect(a[0]!.detail).toMatch(/CPU at 97% of 2 vCPU for 2h/);
+    expect(a[0]!.detail).toMatch(/CPU at 85% of 8 vCPU for 30 min/);
   });
 
   it("does not flag a busy-but-normal pod (60% CPU) or a short burst", () => {
     expect(run(new UsageWatch(), "p2", { minutes: 180, share: 0.6, vcpus: 2, gbPerHour: 0.1 })).toHaveLength(0);
-    expect(run(new UsageWatch(), "p3", { minutes: 90, share: 1, vcpus: 1, gbPerHour: 0.1 })).toHaveLength(0);
+    expect(run(new UsageWatch(), "p3", { minutes: 25, share: 1, vcpus: 1, gbPerHour: 0.1 })).toHaveLength(0);
   });
 
   it("flags heavy egress (> 5 GB in an hour)", () => {

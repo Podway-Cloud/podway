@@ -9,6 +9,7 @@ import {
   resolveResources,
   ramGbForSize,
   ACCOUNT_RAM_GB,
+  noCardRamGb,
   sanitizeRef,
   type PodSize,
   type AgentCli,
@@ -27,9 +28,23 @@ import {
   MSG_RATE_WINDOW_MS,
   type PodRef,
 } from "./agent-messages.js";
-import { drainOutbox, drainJsonl, confirmDrain, deliverMessages, pushFleetRoster, type OutboxLine } from "./agent-messaging.js";
+import { drainOutbox, drainJsonl, confirmDrain, exec as podExec, deliverMessages, remindOpenMessages, REMIND_EVERY_MS, pushFleetRoster, type OutboxLine } from "./agent-messaging.js";
+import { AgentsChat, agentAlias, chatMemberLabel, nameMembers, memberKey, parseMember, resolveAgentRef, type ChatFleetPod } from "./agents-chat.js";
+import { nameCharter } from "./agents-chat-work.js";
+import { CHAT_OUTBOX, deliverChatWake, formatChatDigestTurn, podHasChatCli, pushChatDigest, pushChatFiles } from "./agents-chat-pod.js";
 import { REPORTS_OUTBOX, type PodReports } from "./pod-reports.js";
-import { classifyEvent } from "./incidents.js";
+import { classifyEvent, updateFailureMessage } from "./incidents.js";
+import {
+  advance as advanceOp,
+  currentStepKey,
+  finish as finishOp,
+  newOperation,
+  overdueStep,
+  stepForProviderStage,
+  type OperationKind,
+  type OperationOutcome,
+  type StepState,
+} from "@podway/shared/pod-operation";
 import {
   pickClaudeSettings,
   validateClaudeSettings,
@@ -37,9 +52,11 @@ import {
   type ClaudeSettings,
 } from "./claude-settings.js";
 import { formatWarnDigest } from "./warn-digest.js";
+import { OPS_ALERT_EVERY_MS } from "./ops-alert.js";
 import { parseAppHealth } from "./app-watch.js";
 import { createLogger, type Logger } from "@podway/shared/log";
-import { legacyAgentAuthState, type AgentAuthState, type PodAgentState, type PodIssue } from "@podway/shared";
+import { agentJobOf, legacyAgentAuthState, type AgentAuthState, type PodAgentState, type PodIssue } from "@podway/shared";
+import { agentJobNotices } from "./agent-job-notice.js";
 import { freePodId } from "./billing.js";
 import type {
   PodInfo,
@@ -53,6 +70,8 @@ import type {
   CloneResult,
   GhDeviceStart,
   GhDevicePoll,
+  BundleDelivery,
+  BundleApplyResult,
 } from "@podway/provider";
 import { buildInitFiles } from "@podway/provider";
 import { requestHandoff, writeResizeNote, writeT3HandoffNote, T3_HANDOFF_REQUEST } from "./handoff.js";
@@ -67,17 +86,25 @@ import {
   type PodRecord,
   type PodStatus,
   type FleetHealthRow,
+  type FleetPodSignal,
   type PodLiveSignals,
+  type UpdateHold,
 } from "./types.js";
 import { generateSlug } from "./slug.js";
 import { AdmissionGate } from "./admission.js";
 import { usageForPod, type PodUsage } from "./metrics.js";
 import { UsageWatch, type UsageAlert } from "./usage-watch.js";
+import { normalizeSchedule, normalizeQuestions } from "@podway/shared/wake-schedule";
 
 /** Min gap between config-drift auto-refresh ATTEMPTS on one pod, so a persistently-failing refresh
  * doesn't exec on every reconcile sweep. A successful refresh updates config_hash and stops retrying
  * outright; this only bounds the failure case. */
 const CONFIG_DRIFT_BACKOFF_MS = 10 * 60_000;
+/** How long the drift sweep reuses a resolved `.claude` layer. The env tree is baked into the gateway
+ * image, so in prod it only changes with a deploy (new process, empty cache); the TTL only bounds how
+ * long a hand-edited env (local dev) goes unseen. Re-reading 30-60 files + YAML per running pod per
+ * sweep was ~10-15% of the gateway's CPU (profile 2026-12-04). */
+const CONFIG_PAYLOAD_TTL_MS = 10 * 60_000;
 
 
 /** In-pod reader for the agent's newest activity — used for images that don't report `lastActivityMs`
@@ -102,6 +129,25 @@ const AGENT_ACTIVITY_SCRIPT = [
 /** Max pods the bulk "update idle pods" action recreates AT ONCE — the rest queue behind them so a
  * large fleet updates in waves instead of hammering the box with N simultaneous Incus recreates. */
 const BULK_UPDATE_CONCURRENCY = 3;
+/** Resume of a suspended pod whose own box is full (it cannot move boxes; owner copy, 13 Dec). */
+const BOX_FULL_RESUME =
+  "This server is full right now; we're moving pods to a new server — try again later or contact support.";
+
+/** The file an agent creates when it is ready for a waiting update. Plain `touch`, so a pod on ANY image
+ * can answer (the pods that need the update run the OLD image, which has no new command). */
+export const UPDATE_READY_FILE = "/home/dev/.podway/update-ready";
+/** Typed once into a busy pod's agent when an update is waiting (owner, 2026-10-18: always-busy pods
+ * never went idle at night, so they never updated). It queues behind the agent's current turn. */
+// One line on purpose: it is typed into the agent's chat as ONE message. It names /tmp because an update
+// rebuilds the pod and erases everything outside ~ — the first version did not say so, and the afisha
+// crawler's agent lost its uncommitted work in /tmp (2026-10-19).
+export const UPDATE_READY_REQUEST =
+  "Podway: an update for this pod is waiting. The update rebuilds the pod and erases EVERYTHING outside your " +
+  "home folder (~), including /tmp and any worktrees or scratch files there. Only ~ is kept. At your next safe " +
+  "point: (1) move or copy every file you still need from outside ~ into ~ (for example ~/work), and commit open " +
+  "work in git; (2) write your handoff note; (3) only then run: mkdir -p ~/.podway && touch ~/.podway/update-ready " +
+  "— If your owner is talking with you right now, wait until they have been quiet for about 30 minutes first. " +
+  "The pod restarts for about a minute, and this conversation resumes after it. No reply needed.";
 /**
  * The GLOBAL ceiling on machine recreates, across every caller and every owner.
  *
@@ -112,7 +158,26 @@ const BULK_UPDATE_CONCURRENCY = 3;
 /** Repairs that PAGE on failure: those that leave a pod stuck in a state it cannot leave itself. */
 const ALERTING_REPAIRS = new Set(["reinject_secrets", "push_secrets_after_agent_auth", "reconcile_config_drift"]);
 
-const GLOBAL_RECREATE_LIMIT = Number(process.env.PODWAY_MAX_CONCURRENT_RECREATES ?? 4);
+/** 2026-12-01: at 4 (and bundle switches ungated) the night run put 8 recreates on the box at once; load
+ * 16 → 343, incusd timed out and was restarted, every pod unreachable for 15 min. */
+const GLOBAL_RECREATE_LIMIT = 2;
+/** The box-health gate before each AUTOMATIC recreate / bundle switch (night run, sweeps, same-night retry). */
+const AUTO_RECREATE_GAP_MS = 60_000;
+/** Below this host MemAvailable the box is too tight for a recreate. A calibration knob, so env-tunable. */
+const BOX_MIN_AVAIL_MB = Number(process.env.PODWAY_UPDATE_MIN_AVAIL_MB ?? 8 * 1024);
+/** incusd answering slower than this = busy. */
+const BOX_SLOW_API_MS = 5_000;
+/** Still unhealthy after this long → the remaining automatic updates are deferred for AUTO_PAUSE_MS. */
+const BOX_HEALTH_MAX_WAIT_MS = 20 * 60_000;
+// ponytail: a flat 3 h "rest of tonight"; per-owner local nights if owners spread across many timezones.
+const AUTO_PAUSE_MS = 3 * 3600_000;
+/** The hung-update sweep tries a pod at most once a minute (stacked sweeps woke one pod every few seconds). */
+const HUNG_RETRY_MS = 60_000;
+const HUNG_WAKE_ATTEMPTS = 3;
+/** A frozen pod is force-restarted at most once per this window. */
+const FROZEN_RESTART_EVERY_MS = 2 * 3600_000;
+/** This many pods frozen at once = the box (incusd) is sick, not the guests: leave it to the box watchdog. */
+const FROZEN_BOX_SUSPECT = 3;
 /** Consecutive dashboard-probe failures before a pod is skipped rather than waited on. */
 const BREAKER_TRIP = 3;
 /** First backoff after tripping; doubles per further failure, capped by BREAKER_MAX_MS. */
@@ -141,10 +206,48 @@ export interface SweepTimingSummary {
  * can't confirm it's idle live, so require a much longer demonstrated inactivity than the normal dwell
  * before auto-updating it — a conservative "clearly abandoned" bar (owner decision, 2026-08-26). */
 const UNKNOWN_STATUS_IDLE_MS = 4 * 60 * 60 * 1000;
+/** An agent "waiting" on its owner this long, with no activity, is abandoned — not a live conversation.
+ * "Keep it" (customer, 2026-10-17) sat "waiting" for days and never auto-updated, so its app stayed down. */
+export const STALE_WAITING_MS = 24 * 60 * 60 * 1000;
+/** Why the night run may update a pod: affirmatively idle, a question unanswered for STALE_WAITING_MS, or
+ * no agent status but inactive for UNKNOWN_STATUS_IDLE_MS. Recorded as a `night_update_reason` event. */
+export type IdleUpdateReason = "idle" | "stale_question" | "inactive_unknown_status";
+/** Why a behind pod was NOT updated by an idle update — plain words, shown to the owner as-is. */
+export type UpdateSkipReason = "busy" | "waiting for you" | "a job holds updates" | "T3 drives it" | "auto-update off" | "not running";
+/** Skips that end on their own: such a pod is marked "update when idle" and the gateway updates it later. */
+const UPDATE_WHEN_IDLE_REASONS: ReadonlySet<UpdateSkipReason> = new Set(["busy", "waiting for you", "a job holds updates"]);
+/** A pending "update when idle" gives up after a day (the owner can still press Update). */
+export const UPDATE_WHEN_IDLE_TTL_MS = 24 * 60 * 60 * 1000;
+/** One pod the bulk update would start now (`kind`: full = image recreate, quick = bundle switch). */
+export interface BulkPlanPod {
+  id: string;
+  name: string;
+  kind: "full" | "quick";
+  idleMs: number;
+  digest: string | null;
+}
+export interface BulkSkip {
+  id: string;
+  name: string;
+  reason: UpdateSkipReason;
+}
 
 /** Stable hash of the config layer we deliver to a pod — the `/etc/podway/claude/*` files (sorted by
  * path so order can't perturb it) plus the permissions slice. Drift-detection compares this: it
  * changes iff the delivered bytes change. Returns null when there's nothing to deliver. */
+/** The pod-spec `relentless` block: the old switches (an old pod-agent reads only these) + the owner's
+ * schedule/question setting when one was saved (absent = the pod-agent keeps the old behaviour). */
+export function relentlessSpec(rec: PodRecord): { hold: boolean; wake: boolean; autopick: boolean; schedule?: unknown; questions?: unknown } {
+  const st = rec.relentlessSettings ?? {};
+  return {
+    hold: rec.relentlessHold,
+    wake: rec.relentlessWake,
+    autopick: rec.relentlessAutopick ?? false,
+    ...(st.schedule ? { schedule: st.schedule } : {}),
+    ...(st.questions ? { questions: st.questions } : {}),
+  };
+}
+
 function configLayerHash(
   claudeFiles: { guest_path: string; raw_value: string }[] | undefined,
   permissions: unknown,
@@ -160,6 +263,17 @@ export const LIST_RECONCILE_BUDGET_MS = 800;
 
 /** A running VM whose agent has not answered this long is treated as frozen (watchUnresponsive). */
 export const UNRESPONSIVE_MS = 10 * 60_000;
+/** Crash restarts per pod per hour before the gateway stops restarting it and only alerts. */
+export const CRASH_RESTARTS_PER_HOUR = 3;
+export type UpdateIssue = "update-keeps-failing" | "update-left-pod-off";
+/** An automatic update run (not the owner's click): failures are quiet `update_deferred` events. */
+interface AutoRun {
+  attempt: number;
+}
+const UNTOUCHED_MSG = "The update did not start. Your pod still runs the old version.";
+
+/** Pause before destroy() retries a failed teardown once. */
+export const DESTROY_RETRY_MS = 3_000;
 
 export interface PodServiceConfig {
   /** Directory holding first-party environments (each a subdir with podway.yaml). */
@@ -169,15 +283,32 @@ export interface PodServiceConfig {
   /** Optional per-pod app-secret vault (BotFather token, API keys). When present,
    * set secrets are injected into the pod as env vars on wake and on set/clear. */
   secretVault?: SecretVault;
+  /** The current app bundle when `pod` (on its new image) is behind it, else null. An image update applies it
+   * right after the recreate, so one Update ends fully current. Wired by web + gateway; absent = image only. */
+  latestBundleFor?: (pod: PodRecord) => Promise<BundleDelivery | null>;
   /** Called once when a pod's VM runs but its agent has not answered for UNRESPONSIVE_MS (a frozen
-   * guest), and again with `recovered` when it answers. The gateway sends an ops alert. */
-  onPodUnresponsive?: (pod: PodRecord, info: { minutes: number; recovered: boolean }) => Promise<void>;
+   * guest), and again with `recovered` (and how long it was frozen) when it answers. `autoRestart` = this
+   * provider force-restarts frozen pods (onPodFrozen follows), so the gateway alerts ops only without it. */
+  onPodUnresponsive?: (pod: PodRecord, info: { minutes: number; recovered: boolean; autoRestart: boolean }) => Promise<void>;
+  /** A frozen pod was force-restarted (`restarted`), still does not answer 10 min after that restart
+   * (`still-frozen`, at most once per pod per 24 h), or Podway did NOT restart it (`not-restarted`: the box
+   * looks sick, or it was restarted under 2 h ago; once per freeze). The gateway alerts ops on the last two
+   * only (ops-alert-noise: a restart that worked is not news); on still-frozen it emails the owner. */
+  onPodFrozen?: (pod: PodRecord, info: { stage: "restarted" | "still-frozen" | "not-restarted"; reason?: string }) => Promise<void>;
+  /** A running pod's machine stopped on its own (a crash, the box's OOM killer). `restarted` = started again. */
+  onPodCrashed?: (pod: PodRecord, info: { restarted: boolean; restartsLastHour: number }) => Promise<void>;
   /** Abuse watch: host-measured CPU/egress looks like mining or spam (usage-watch.ts). Alert-only. */
   onPodUsageAlert?: (pod: PodRecord, alert: UsageAlert) => Promise<void>;
   /** Total pod RAM (GB) the box may be PROMISED (PODWAY_BOX_RAM_GB). Unset ⇒ no box gate (self-host).
    * Account budgets alone let the box be promised 124 GB of 128 (2026-09-28): guests fill their RAM
    * with page cache over hours, so an over-promised box ends in the OOM killer. */
   boxRamGb?: number;
+  /** Per-box overcommit ceilings by provider name (multi-box-us). Wins over `boxRamGb` for that box; a box
+   * with neither has no gate. Each box's gate counts only the pods ON that box. */
+  boxRamGbByProvider?: Record<string, number>;
+  /** Boxes a new pod may land on, in preference order (PODWAY_NEW_POD_BOXES); the first with room wins.
+   * An account that already has pods tries its own box first, then this order. Unset ⇒ the default. */
+  newPodBoxes?: string[];
   logger?: Logger;
   /** Additional named providers ('incus', …) beside the constructor's default.
    * A pod's record.provider picks which one hosts it (infra-strategy.md M1). */
@@ -192,6 +323,9 @@ export interface PodServiceConfig {
   /** Owner-scoped message routing between a user's own pods (agent-messaging). Optional:
    * without it `podway msg` sends simply sit undrained — degraded, never broken. */
   agentMessages?: AgentMessages;
+  /** Agents chat (agents-chat): channels for the owner's agents. Optional: without it `podway chat`
+   * posts sit undrained — degraded, never broken. */
+  agentsChat?: AgentsChat;
   /** Platform bug reports (pod-bug-reports): drained from each pod's reports outbox on reconcile. */
   podReports?: PodReports;
   /** Called when a CRITICAL unplanned incident is recorded — for admin alerting (the
@@ -201,11 +335,28 @@ export interface PodServiceConfig {
   /** Claude read signed-out (expired/rejected) BEFORE its expiry date — send the "expired" login
    * notice now (login-expiry-reminders). Idempotent on the receiving side. */
   onClaudeSignedOut?: (pod: PodRecord) => Promise<void>;
+  /** The agent is stuck in a way the pod could not fix (an `agent-stuck:` health issue) — email the owner.
+   * Called at most once per pod and issue per 24 h. Absent (self-host without mail) → the cockpit issue alone. */
+  onAgentStuck?: (pod: PodRecord, issue: { id: string; title: string; detail: string }) => Promise<void>;
+  /** An update problem Podway could not fix itself: an AUTOMATIC update failed 3 nights in a row
+   * ("update-keeps-failing"), or a failed update left the pod off ("update-left-pod-off"). `oldVersion`: the
+   * pod still runs its previous version. At most once per pod and issue per 24 h. Absent → the event alone. */
+  onUpdateNeedsOwner?: (pod: PodRecord, info: { issue: UpdateIssue; oldVersion: boolean }) => Promise<void>;
+  /** How long after a failed restart to look again before emailing "left off" (default 10 min; tests 0). */
+  leftOffRecheckMs?: number;
+  /** Wait after an automatic batch before its one same-night retry of pods that were never stopped. Default 10 min. */
+  autoUpdateRetryDelayMs?: number;
+  /** Box-health gate timings (tests shrink them). Defaults: 60 s between automatic starts, poll every 30 s,
+   * give up after 20 min. */
+  autoGate?: { gapMs?: number; pollMs?: number; maxWaitMs?: number };
   /** After a pod is deleted (owner or admin): clean up what hangs off it, e.g. its custom domains.
    *  Best-effort — a failure is logged, never resurrects the pod. */
   onPodDestroyed?: (pod: PodRecord) => Promise<void>;
   /** Claude's login expiry moved forward (a reconnect landed) — tell the pod an earlier reminder is resolved. */
   onClaudeRenewed?: (pod: PodRecord, oldExpiresAt: string, newExpiresAt: string) => Promise<void>;
+  /** A pod pushed one of its secrets to another of the owner's pods (`podway secrets push`). Key name and
+   * pod names only — never the value. The gateway sends an ops alert; absent (self-host) = no alert. */
+  onSecretPushed?: (info: { from: PodRecord; to: PodRecord; key: string; replaced: boolean }) => Promise<void>;
 }
 
 /** A declared secret plus whether the owner has set a value (never the value). */
@@ -227,6 +378,9 @@ export interface SecretStatus {
  * injected by the provisioner for init.sh's first-boot clone, and HIDDEN from the
  * dashboard's secret list (it's not a user-facing app secret). */
 export const GH_CLONE_TOKEN_KEY = "PODWAY_GH_CLONE_TOKEN";
+/** The landing agreement a visitor signed before sign-up (landing-agreement spec), appended to the new
+ * pod's kickoff at first provision. Base64 so the vault's one-line secrets.env stays valid. */
+export const KICKOFF_BRIEF_KEY = "PODWAY_KICKOFF_BRIEF";
 /** Reserved secret names carrying the BYO agent API key in api-key mode. Stored in the
  * vault (past the ToS env denylist), injected like any secret, and mapped onto the real
  * key var for the agent process by boot.ts. Hidden from the user's secret list. Must
@@ -266,8 +420,24 @@ const UPDATE_STALE_MS = 8 * 60 * 1000;
  * net for a batch whose process died, not a timeout on waiting.
  */
 const QUEUE_STALE_MS = 90 * 60 * 1000;
+/** `podway secrets push` queue on the pod's persistent home volume (drained by the reconcile poll). */
+export const SECRET_PUSH_OUTBOX = "/home/dev/.podway/secret-push-outbox.jsonl";
+/** Pushes a source pod may make per minute. */
+export const SECRET_PUSH_PER_MIN = 3;
+/** Where the server writes each push's outcome ({id, ok, message}) for the waiting CLI. */
+export const SECRET_PUSH_RESULTS = "/home/dev/.podway/secret-push-results.jsonl";
+/** Problems Podway fixed by itself: no ops alert each time (ops-alert-noise), one line in the daily digest. */
+function autoFixedTitle(e: Pick<PodEvent, "type" | "meta">): string | null {
+  if (e.type === "pod_auto_restarted") return "froze; Podway restarted it";
+  if (e.type === "pod_crashed" && e.meta?.restarted === true) return "stopped on its own; Podway started it again";
+  return null;
+}
+
+const podLabel = (p: { id: string; name?: string | null }) => (p.name ? `${p.name} (${p.id})` : p.id);
+
 const RESERVED_SECRET_KEYS = new Set([
   GH_CLONE_TOKEN_KEY,
+  KICKOFF_BRIEF_KEY,
   CLAUDE_OAUTH_TOKEN_SECRET,
   ...Object.values(AGENT_API_KEY_SECRET),
 ]);
@@ -286,6 +456,14 @@ function withAuthState<T extends { id: string; authed: boolean; loginExpired?: b
     ...a,
     authState: a.authState ?? legacyAgentAuthState(a, agentAuth as never, t3Control, now),
   }));
+}
+
+/** Hide agents the pod's record no longer lists (and their issues) — the unsigned Claude a set-up
+ * switch to Codex leaves running pod-side would otherwise read "not connected" forever. A null/empty
+ * list (legacy rows) hides nothing. */
+function listedOnly<H extends { agents: { id: string }[]; issues: { agent?: string }[] }>(h: H, listed: readonly string[] | null | undefined): H {
+  if (!listed?.length) return h;
+  return { ...h, agents: h.agents.filter((a) => listed.includes(a.id)), issues: h.issues.filter((i) => !i.agent || listed.includes(i.agent)) };
 }
 
 export interface LaunchOptions {
@@ -314,12 +492,19 @@ export interface LaunchOptions {
   githubToken?: string;
   /** Auth mode for this pod (api-key-pod-mode.md). Absent ⇒ the environment's default. */
   agentAuth?: AgentAuth;
+  /** Extra first-run instructions for the agent (the landing agreement the owner signed), appended to
+   * the environment's kickoff. Stored as a reserved encrypted pod-secret, never on the pod row. */
+  brief?: string;
   /** The BYO API key for api-key mode, resolved by the caller. Stored as the reserved
    * PODWAY_AGENT_* secret (past the ToS denylist), injected, never on the pod row. */
   agentApiKey?: string;
-  /** Per-account RAM budget (GB) to enforce (default ACCOUNT_RAM_GB). The caller
+  /** Per-account RAM budget (GB) to enforce (default: the no-card budget of a new account — 0 past the
+   * card cutoff). The caller
    * (web) passes Infinity to exempt admins. See accountRamUsage. */
   ramCap?: number;
+  /** Pin the pod to one box (provider name, e.g. "incus-phx") instead of placement — ADMIN ONLY: the web
+   * passes it only for admins (to put test pods on a new box). Unknown box ⇒ refused. The box gate still applies. */
+  box?: string;
   /** Attribution source active for this launch (deeplink-onboarding) — the caller (web) resolves
    * this to an explicit `/start?ref=` from a fresh visit this session, else the account's
    * first-touch ref. Re-sanitized here (never trust the caller); invalid/oversized ⇒ null. */
@@ -369,12 +554,36 @@ function isBehind(p: { imageDigest: string | null }, pin: string): boolean {
   return !!p.imageDigest && short(p.imageDigest) !== short(pin);
 }
 
+/** The cgroup an OOM kill of the pod-agent itself lands in (oom-cgroup.ts cgroupLabel). */
+const AGENT_OOM_VICTIM = "podway-agent.service";
+
+/** "waking" only settles to running/suspended via reconcile; a running pod still onboarding (no
+ * session URL yet) pulls its auth state — a self-host must also pull the PRE-login sign-in URL,
+ * which the gateway would otherwise have pushed. Stops once sessionUrl is set. */
+function needsReconcile(rec: PodRecord): boolean {
+  return rec.status === "waking" || (rec.status === "running" && rec.sessionUrl === null);
+}
+
 export class PodService {
+  /** Pods with a bundle update claimed in THIS process (see claimBundleUpdate). */
+  private readonly bundleClaims = new Set<string>();
   private readonly log: Logger;
   /** Optional: without it the fleet simply does not learn, and every pod climbs the
    * ladder alone — degraded, never broken. */
   private readonly fetchMemory?: FetchMemory;
   private readonly agentMessages?: AgentMessages;
+  private readonly agentsChat?: AgentsChat;
+  /** Per pod: the chat state last pushed, so channel files are rewritten only on change. */
+  private readonly chatPushed = new Map<string, string>();
+  /** Per pod: the agents' status from the reconcile's health read (busy → renew leases, busy→idle → digest). */
+  private readonly chatHealth = new Map<string, { agentStatus?: string | null; codexStatus?: string | null }>();
+  /** Per pod: does its CLI have `podway chat`? Re-asked when its release changes, or every 30 min (a bundle
+   * applied out of band may not update the row). */
+  private readonly chatCli = new Map<string, { key: string; ok: boolean; at: number }>();
+  /** Recent `podway secrets push` attempts per source pod (epoch ms), for the per-minute cap. */
+  private readonly secretPushTimes = new Map<string, number[]>();
+  /** Member keys seen working since their last digest — a digest goes out on the busy → idle edge. */
+  private readonly chatSawBusy = new Set<string>();
   /** Per-(pod:type) last-alerted time, so a repeating critical incident pages once per
    * window rather than on every reconcile. In-memory (a gateway restart resets it). */
   private readonly incidentAlertedAt = new Map<string, number>();
@@ -382,6 +591,12 @@ export class PodService {
    * backed off instead of exec'd on every reconcile sweep. In-memory (a gateway restart resets it,
    * which just means one immediate retry — harmless because the delivery is idempotent). */
   private readonly configDriftAttempt = new Map<string, number>();
+  /** Resolved config layer per (env, relentless hold) — the only pod inputs the `.claude` files and
+   * permissions depend on. See CONFIG_PAYLOAD_TTL_MS. A new PodService starts empty. */
+  private readonly configPayloadCache = new Map<
+    string,
+    { at: number; payload: Awaited<ReturnType<PodService["resolveConfigPayload"]>> }
+  >();
 
   constructor(
     private readonly provider: SandboxProvider,
@@ -391,6 +606,7 @@ export class PodService {
     this.log = config.logger ?? createLogger("control-plane");
     this.fetchMemory = config.fetchMemory;
     this.agentMessages = config.agentMessages;
+    this.agentsChat = config.agentsChat;
   }
 
   private defaultName(): string {
@@ -410,6 +626,41 @@ export class PodService {
     if (p) return p;
     this.log.warn("unknown_provider_fallback", { provider: n });
     return this.provider;
+  }
+
+  /** The box (provider name) a pod's recorded provider resolves to — same fallback as providerFor, so with
+   * one box every pod is on it. */
+  private boxOf(name: string | null | undefined): string {
+    const n = name ?? this.defaultName();
+    return n !== this.defaultName() && this.config.providers?.[n] ? n : this.defaultName();
+  }
+
+  private boxCap(box: string): number | undefined {
+    return this.config.boxRamGbByProvider?.[box] ?? (box === this.defaultName() ? this.config.boxRamGb : undefined);
+  }
+
+  /** RAM (GB) promised on a box: its provisioning, running and waking pods. */
+  private async boxPromisedGb(box: string): Promise<number> {
+    const active = await this.store.listByStatus(["running", "waking", "provisioning"]);
+    return active.filter((p) => this.boxOf(p.provider) === box).reduce((n, p) => n + ramGbForSize(p.size), 0);
+  }
+
+  /** Where a new pod lands. ONE rule: the first box with room among [the box of the account's newest pod
+   * (a user's pods live together, existing users stay on box 1), then the `newPodBoxes` order]. A new
+   * account has no home box, so it just walks the order. No box with room ⇒ the first candidate
+   * (assertRamFits then refuses). One box ⇒ always the default. */
+  private async placeNewPod(ownerId: string, size: PodSize): Promise<string> {
+    const addGb = ramGbForSize(size);
+    if (!Object.keys(this.config.providers ?? {}).some((n) => n !== this.defaultName())) return this.defaultName();
+    const mine = (await this.store.listByOwner(ownerId)).filter((p) => p.status !== "gone" && p.status !== "destroying");
+    const home = mine.length ? [this.boxOf(mine.reduce((a, b) => (b.createdAt > a.createdAt ? b : a)).provider)] : [];
+    const order = [...home, ...(this.config.newPodBoxes?.length ? this.config.newPodBoxes : [this.defaultName()]).map((b) => this.boxOf(b))];
+    for (const box of order) {
+      const cap = this.boxCap(box);
+      const ramOk = cap === undefined || !Number.isFinite(cap) || (await this.boxPromisedGb(box)) + addGb <= cap;
+      if (ramOk) return box;
+    }
+    return order[0]!;
   }
 
   /** providerFor by pod id (one store read) — for id-only internal paths. */
@@ -493,7 +744,12 @@ export class PodService {
     // RAM budget: this pod's RAM must fit in the account's remaining allowance.
     // Checked BEFORE any write, so an over-budget launch has no side effects. Admins pass
     // ramCap: Infinity (never trips). Suspend a pod to free RAM (see accountRamUsage).
-    await this.assertRamFits(ownerId, ramGbForSize(size), opts.ramCap ?? ACCOUNT_RAM_GB);
+    // No cap from the caller ⇒ gate by default (owner, 2026-12-13): the shared no-card rule for a brand-new
+    // account (0 past the card cutoff), never the old free budget. The web passes its real cap.
+    if (opts.box && opts.box !== this.defaultName() && !this.config.providers?.[opts.box])
+      throw new ControlError(`unknown box: ${opts.box}`, "invalid");
+    const box = opts.box ?? (await this.placeNewPod(ownerId, size));
+    await this.assertRamFits(ownerId, ramGbForSize(size), opts.ramCap ?? noCardRamGb(null, 0, new Date()), 0, box);
 
     // Agent(s) the user picked (multi-agent-plan.md slice 3). Constrain to what the
     // env declares (never trust the client to widen the roster); empty ⇒ null, which
@@ -541,6 +797,8 @@ export class PodService {
       relentlessWake: false,
       relentlessAutopick: false,
       appWatch: true,
+      appAutoUpdate: true,
+      appUpdateCheckedAt: null,
       updatingSince: null,
       updateQueuedSince: null,
       updateStage: null,
@@ -549,7 +807,7 @@ export class PodService {
       t3Since: null,
       t3Stage: null,
       t3Connected: false,
-      provider: this.defaultName(),
+      provider: box,
       size,
       diskGb: POD_TIERS[size].diskGb,
       // Self-host explicit sizing: carried on the row so provisionPending can apply it (and it
@@ -584,6 +842,9 @@ export class PodService {
     // reserved key is hidden from the dashboard's secret list.
     if (opts.githubRepo?.trim() && opts.githubToken && this.config.secretVault) {
       await this.config.secretVault.set(id, GH_CLONE_TOKEN_KEY, opts.githubToken);
+    }
+    if (opts.brief?.trim() && this.config.secretVault) {
+      await this.config.secretVault.set(id, KICKOFF_BRIEF_KEY, Buffer.from(opts.brief.trim(), "utf8").toString("base64"));
     }
 
     // api-key mode: store the BYO key as the reserved PODWAY_AGENT_* secret (per the
@@ -671,10 +932,12 @@ export class PodService {
           .catch(() => undefined);
         return; // no retry, no destroy — the machine (if any) is left intact
       }
-      const resolved = await resolveWithConfig(envDir);
+      const base = await resolveWithConfig(envDir);
       const secrets = this.config.secretVault
         ? await this.config.secretVault.retrieveAll(rec.id).catch(() => undefined)
         : undefined;
+      const brief = secrets?.[KICKOFF_BRIEF_KEY] ? Buffer.from(secrets[KICKOFF_BRIEF_KEY], "base64").toString("utf8") : "";
+      const resolved = brief ? { ...base, kickoff: [base.kickoff, brief].filter(Boolean).join("\n\n") } : base;
       const alwaysOn = rec.lifecycle === "always-on";
       const info = await prov.createPod({
         id: rec.id,
@@ -737,6 +1000,10 @@ export class PodService {
         provisionError: null,
       });
       if (status === "running") await this.emit(rec, "running", { reason: "provisioned" });
+      // A new pod boots on the app bundle baked into its image, which lags the current bundle between image
+      // builds (democratic-tick, 2026-11-29: created on the 0.8.128 image while bundle 0.8.136 was current,
+      // so it missed a shipped fix). Switch it once — detached, so provisioning never waits on it.
+      if (status === "running") void this.bundleNewPod(rec.id);
       this.log.info("pod_provisioned", {
         id: rec.id,
         status,
@@ -780,7 +1047,7 @@ export class PodService {
    * every other read here. Callers must gate on requireAdmin(); the naming is the
    * warning. No reconcile: the fleet view must never touch pods just to render.
    */
-  private fleetHealthCache: { at: number; rows: FleetHealthRow[] } | null = null;
+  private fleetHealthCache: { at: number; rows: FleetHealthRow[]; signals: Record<string, FleetPodSignal> } | null = null;
 
   async listAllPods(): Promise<PodRecord[]> {
     return this.store.list();
@@ -803,7 +1070,18 @@ export class PodService {
     const maxAge = opts.maxAgeMs ?? 30_000;
     const cached = this.fleetHealthCache;
     if (cached && Date.now() - cached.at < maxAge) return cached.rows;
+    return (await this.sweepFleetHealth()).rows;
+  }
 
+  /** ADMIN-SCOPED: each running pod's live CPU/disk + signed-in agents, from the SAME cached sweep as
+   * adminFleetHealth (one /healthz per pod, not a second pass). A pod that did not answer is absent. */
+  async adminFleetSignals(opts: { maxAgeMs?: number } = {}): Promise<Record<string, FleetPodSignal>> {
+    const cached = this.fleetHealthCache;
+    if (cached && Date.now() - cached.at < (opts.maxAgeMs ?? 30_000)) return cached.signals;
+    return (await this.sweepFleetHealth()).signals;
+  }
+
+  private async sweepFleetHealth(): Promise<{ rows: FleetHealthRow[]; signals: Record<string, FleetPodSignal> }> {
     const pods = (await this.store.list()).filter((p) => p.status === "running");
     const rows: FleetHealthRow[] = [];
     // A worker POOL, not a batched barrier — same fix, same reason as gatherLiveSignals: a batch
@@ -861,8 +1139,17 @@ export class PodService {
     }
     const order = { critical: 0, warn: 1 } as const;
     rows.sort((a, b) => order[a.worst] - order[b.worst] || a.id.localeCompare(b.id));
-    this.fleetHealthCache = { at: Date.now(), rows };
-    return rows;
+    const signals: Record<string, FleetPodSignal> = {};
+    for (const r of probes) {
+      if (!r.reachable || !r.health) continue;
+      const authed = (id: string) => {
+        const a = r.health!.agents.find((x) => x.id === id);
+        return a ? a.authed && !a.loginExpired && !a.needsReauth : null;
+      };
+      signals[r.pod.id] = { usage: r.health.usage ?? null, claude: authed("claude-code"), codex: authed("codex") };
+    }
+    this.fleetHealthCache = { at: Date.now(), rows, signals };
+    return { rows, signals };
   }
 
   /**
@@ -1088,7 +1375,7 @@ export class PodService {
   async markUpdateQueue(ids: string[]): Promise<void> {
     const at = new Date().toISOString();
     for (const id of ids) {
-      await this.store.update(id, { updateQueuedSince: at }).catch((e) => {
+      await this.store.update(id, { updateQueuedSince: at, updateWhenIdleSince: null }).catch((e) => {
         this.log.warn("mark_update_queued_failed", { podId: id, err: String(e) });
       });
     }
@@ -1166,6 +1453,30 @@ export class PodService {
       await this.markAdminAction(rec, "run doctor and apply safe repairs");
     }
     return report;
+  }
+
+  /** ADMIN-SCOPED: respawn the pod's primary agent in its window (the pod-agent's `/agent/restart`, the
+   * same endpoint `podway-agent-restart` calls). The conversation resumes via the boot command's
+   * --continue. Audited. Returns what the pod reported, never assumes success. */
+  async adminRestartAgent(id: string): Promise<{ ok: boolean; error?: string }> {
+    const rec = await this.ownedByAnyone(id);
+    if (rec.status !== "running") throw new ControlError("the pod must be running to restart its agent", "invalid");
+    const r = await this.providerFor(rec.provider).exec(id, [
+      "bash",
+      "-lc",
+      "curl -fsS -m 30 -X POST -H 'content-type: application/json' --data '{}' http://127.0.0.1:8080/agent/restart",
+    ]);
+    let out: { ok: boolean; error?: string } = { ok: false, error: "the pod agent did not answer" };
+    if (r.exitCode === 0 && r.stdout.trim()) {
+      try {
+        const parsed = JSON.parse(r.stdout) as { ok?: unknown; error?: unknown };
+        if (typeof parsed.ok === "boolean") out = { ok: parsed.ok, ...(typeof parsed.error === "string" ? { error: parsed.error } : {}) };
+      } catch {
+        // Unparsable body: report the honest failure above.
+      }
+    }
+    await this.markAdminAction(rec, "restart the agent");
+    return out;
   }
 
   /** Resolve a pod by id with NO ownership check (admin path). Throws not_found. */
@@ -1281,18 +1592,18 @@ export class PodService {
     addGb: number,
     cap: number,
     excludeGb = 0,
+    boxName?: string | null,
+    boxFullMessage = "Podway is at capacity right now. Try a smaller size, or try again later.",
   ): Promise<void> {
     // The box limit applies to everyone, admins included — the hardware does not know who you are.
-    const boxCap = this.config.boxRamGb;
+    // Each box is gated on its own pods (multi-box-us); with one box every pod is on it.
+    const box = this.boxOf(boxName);
+    const boxCap = this.boxCap(box);
     if (boxCap !== undefined && Number.isFinite(boxCap)) {
-      // ponytail: one box, so every active pod counts; per-box sums when there is a second box.
-      const active = await this.store.listByStatus(["running", "waking", "provisioning"]);
-      const boxTotal = active.reduce((n, p) => n + ramGbForSize(p.size), 0) - excludeGb + addGb;
+      const boxTotal = (await this.boxPromisedGb(box)) - excludeGb + addGb;
       if (boxTotal > boxCap) {
-        this.log.warn("box_capacity_refused", { ownerId, addGb, boxTotal, boxCap });
-        throw new ControlError(
-          "Podway is at capacity right now. Try a smaller size, or try again later.",
-          "capacity_limit",
+        this.log.warn("box_capacity_refused", { ownerId, addGb, boxTotal, boxCap, box });
+        throw new ControlError(boxFullMessage, "capacity_limit",
         );
       }
     }
@@ -1380,23 +1691,41 @@ export class PodService {
     // the dashboard already said running. Reconcile it here too. Also reconcile a
     // running pod still onboarding (logged in, no session URL yet) so the cockpit
     // page captures the greeter's remote-control URL and advances to "Ready".
-    if (
-      rec.status === "waking" ||
-      // Any running pod still onboarding (no session URL yet) — pull its auth state each poll. Was
-      // gated on `authedAt !== null` (post-login only), but a self-host must also pull the PRE-login
-      // sign-in URL, which the gateway would otherwise have pushed. Stops once sessionUrl is set.
-      (rec.status === "running" && rec.sessionUrl === null)
-    ) {
-      return this.reconcile(rec.id).catch(() => rec);
-    }
+    if (needsReconcile(rec)) return this.reconcileOnce(rec.id).catch(() => rec);
     return rec;
+  }
+
+  /**
+   * getPod for the gateway's HOT PATHS (every preview request, every terminal connect): the DB
+   * record, never a live provider check. getPod reconciles an onboarding pod (no session URL yet —
+   * most app pods), and on a far box (Phoenix from Frankfurt) that cost several ~150 ms round trips
+   * per request: 7-12 s per preview (2026-12-13). Here the same reconcile runs in the background,
+   * one per pod at a time, and the caller answers from what the DB says now.
+   */
+  async podStatus(ownerId: string, id: string): Promise<PodRecord> {
+    const rec = await this.owned(ownerId, id);
+    if (needsReconcile(rec)) this.reconcileOnce(rec.id).catch(() => undefined);
+    return rec;
+  }
+
+  /** One reconcile per pod in flight, however many callers ask for it. */
+  private readonly reconcileInflight = new Map<string, Promise<PodRecord>>();
+  private reconcileOnce(id: string): Promise<PodRecord> {
+    let p = this.reconcileInflight.get(id);
+    if (!p) {
+      p = this.reconcile(id).finally(() => this.reconcileInflight.delete(id));
+      this.reconcileInflight.set(id, p);
+    }
+    return p;
   }
 
   async wake(ownerId: string, id: string, opts: { ramCap?: number } = {}): Promise<PodRecord> {
     const rec = await this.owned(ownerId, id);
+    if (rec.maintenanceKind === "move") throw new ControlError("This pod is moving to another server. It will be back in a few minutes.", "invalid");
     // Resuming a suspended pod reclaims its RAM — it must still fit the budget. The pod
     // is suspended (0 in the tally now), so we just add its size back. Admins pass Infinity.
-    await this.assertRamFits(ownerId, ramGbForSize(rec.size), opts.ramCap ?? ACCOUNT_RAM_GB);
+    // A suspended pod resumes on its OWN box (its disk lives there) — no fallback; a full box says so plainly.
+    await this.assertRamFits(ownerId, ramGbForSize(rec.size), opts.ramCap ?? ACCOUNT_RAM_GB, 0, rec.provider, BOX_FULL_RESUME);
     await this.providerFor(rec.provider).wake(id);
     // The machine is starting but the pod-agent isn't reachable yet — hold
     // "waking" rather than lying "running". reconcile flips it once it answers.
@@ -1516,7 +1845,10 @@ export class PodService {
     if (rec.status !== "running" && rec.status !== "suspended") {
       throw new ControlError(`pod ${id} can't be resized while ${rec.status}`, "invalid");
     }
-    if (rec.size === size) return; // no-op: never restart a pod for nothing
+    // No-op only when nothing changes: same size AND the disk already has that size's amount. "Grow disk"
+    // sends the SAME size to bring an older, smaller disk up to the tier (ogo.co.il prod stayed at 40 GB
+    // after the owner clicked it, 2026-10-20) — resizePod grows the disk to max(current, tier).
+    if (rec.size === size && (rec.diskGb ?? 0) >= POD_TIERS[size].diskGb) return;
     // A running pod counts against the budget at its CURRENT size; resizing it swaps that
     // RAM for the new size's — so a resize UP must still fit. A suspended pod counts as 0
     // now, so its RAM is re-checked when it resumes, not here.
@@ -1526,12 +1858,13 @@ export class PodService {
         ramGbForSize(size),
         opts.ramCap ?? ACCOUNT_RAM_GB,
         ramGbForSize(rec.size),
+        rec.provider,
       );
     }
     await this.store.update(id, {
       updatingSince: new Date().toISOString(),
-      updateStage: "stopping",
       maintenanceKind: "resize",
+      ...this.opStartPatch("resize", rec.status === "running" ? "handoff" : "resize"),
     });
     await this.emit(rec, "resize_started", { size });
     void this.resizePod(ownerId, id, size, { alreadyMarked: true }).catch(async (e) => {
@@ -1564,8 +1897,8 @@ export class PodService {
     if (!opts.alreadyMarked) {
       await this.store.update(id, {
         updatingSince: new Date().toISOString(),
-        updateStage: "stopping",
         maintenanceKind: "resize",
+        ...this.opStartPatch("resize", rec.status === "running" ? "handoff" : "resize"),
       });
       await this.emit(rec, "resize_started", { size, diskGb });
     }
@@ -1575,9 +1908,9 @@ export class PodService {
     // when it was suspended). Both are best-effort and time-boxed; neither can fail the
     // resize. The handoff wait is covered by the "Resizing…" progress the cockpit renders.
     if (rec.status === "running") {
-      await this.store.update(id, { updateStage: "handoff" }).catch(() => undefined);
       const provider = this.providerFor(rec.provider);
-      await requestHandoff({ provider, podId: id, log: this.log });
+      const handoff = await requestHandoff({ provider, podId: id, log: this.log });
+      await this.opStep(id, "handoff", handoff.outcome === "written" ? "done" : "skipped", handoff.reason);
       // …and leave a note so the resumed agent learns its NEW resources (disk = the pod's
       // real diskGb, since a resize-down keeps the larger disk).
       await writeResizeNote({
@@ -1595,8 +1928,12 @@ export class PodService {
       // A resize recreates the machine exactly like an update does, so it shares the ceiling —
       // gating only updates would let a wave of resizes saturate the box unnoticed.
       const info = await this.recreateGate.run(`resize:${id}`, () =>
-        this.providerFor(rec.provider).resize(id, resources),
+        this.providerFor(rec.provider).resize(id, resources, (stage) => {
+          const key = stepForProviderStage(stage);
+          if (key) void this.opStep(id, key, "active");
+        }),
       );
+      await this.opDrain(id);
       const updated = await this.store.update(id, {
         size,
         diskGb,
@@ -1605,13 +1942,16 @@ export class PodService {
         updateStage: null,
         maintenanceKind: null,
       });
+      await this.opFinish(id, "ok");
       await this.emit(rec, "resized", { size, diskGb });
       return updated;
     } catch (e) {
       // Clear the flag on failure or the pod is stuck reading "Resizing" forever.
+      await this.opDrain(id);
       await this.store
         .update(id, { updatingSince: null, updateStage: null, maintenanceKind: null })
         .catch(() => undefined);
+      await this.opFinish(id, "failed", (e as Error)?.message ?? String(e));
       await this.emit(rec, "resize_failed", { error: (e as Error)?.message ?? String(e) });
       throw e;
     }
@@ -1789,6 +2129,25 @@ export class PodService {
     return updated;
   }
 
+  /**
+   * Switch a pod that is still in first-time set-up to another agent, without deleting it (the Connect
+   * step's "ChatGPT (Codex)"; 3 owners deleted a working pod only to change the AI account, 2026-10-31).
+   * Adds the agent like addAgent (same env/running/provider rules), then makes it the pod's ONLY listed
+   * agent, so set-up, the cockpit and the next rebuild all treat it as the primary. Refused once anything
+   * signed in — a connected agent is never dropped. ponytail: the unsigned Claude window keeps running
+   * pod-side until the next update rebuilds the pod from the new agent list.
+   */
+  async switchAgent(ownerId: string, id: string, agent: string): Promise<PodRecord> {
+    const rec = await this.owned(ownerId, id);
+    if (rec.authedAt || rec.sessionUrl) {
+      throw new ControlError("this pod is already connected; add the agent instead", "invalid");
+    }
+    if (rec.agents?.[0] === agent && rec.agents.length === 1) return rec;
+    await this.addAgent(ownerId, id, agent);
+    // authUrl cleared: it held the OLD agent's sign-in link, which is never the new agent's code.
+    return this.store.update(id, { agents: [agent as AgentCli], authUrl: null });
+  }
+
   /** Turn the pod's recent watchdog repairs into pod events, once each. */
   /**
    * Drain what a pod learned about fetching, and push back the fleet's plan.
@@ -1841,6 +2200,89 @@ export class PodService {
     if (lines.length === 0) return;
     await reports.ingest(rec.id, rec.ownerId, lines);
     await confirmDrain(prov, rec.id, REPORTS_OUTBOX);
+  }
+
+  /**
+   * `podway secrets push` (pod-secrets): drain the pod's push outbox and copy each named secret from THIS
+   * pod's vault into another pod of the same owner, vault → vault. The source is the drained pod (`rec`),
+   * never a field of the line, and the line carries a key NAME only — the value never leaves the server.
+   * Each outcome goes back to the source as a podway message (`secretpush_<id>`), which the CLI waits for.
+   * Needs agentMessages (the result channel) and the vault: web's PodService has neither drain, so only the
+   * gateway (cloud) and `podway serve` (self-host) handle pushes.
+   */
+  private async exchangeSecretPushes(rec: PodRecord, prov: SandboxProvider): Promise<void> {
+    if (!this.agentMessages || !this.config.secretVault) return;
+    const lines = await drainJsonl(prov, rec.id, SECRET_PUSH_OUTBOX).catch(() => [] as Record<string, unknown>[]);
+    if (lines.length === 0) return;
+    let allHandled = true;
+    for (const l of lines) {
+      try {
+        await this.pushSecretFromPod(rec, prov, l);
+      } catch (e) {
+        allHandled = false; // transient (DB): keep the batch, retry next pass; the result id dedupes
+        this.log.warn("secret_push_failed", { podId: rec.id, err: (e as Error).message });
+      }
+    }
+    if (allHandled) await confirmDrain(prov, rec.id, SECRET_PUSH_OUTBOX).catch(() => undefined);
+  }
+
+  /** One push line from `src`'s outbox. Every outcome is written to the pod's results file (the waiting CLI
+   * reads it — a busy agent defers inbox delivery, so the CLI cannot wait on the inbox) AND routed as a
+   * podway message, for when the CLI stopped waiting. */
+  private async pushSecretFromPod(src: PodRecord, prov: SandboxProvider, l: Record<string, unknown>): Promise<void> {
+    const msgs = this.agentMessages!;
+    const vault = this.config.secretVault!;
+    const id = typeof l.id === "string" && /^[A-Za-z0-9-]{1,64}$/.test(l.id) ? l.id : null;
+    if (!id) return; // malformed: nothing to answer to
+    const msgId = `secretpush_${id}`;
+    if (await msgs.lastSystemNotice(src.id, msgId)) return; // already handled (at-least-once re-drain)
+    const key = typeof l.key === "string" ? l.key : "";
+    const to = typeof l.to === "string" ? l.to : "";
+    const replace = l.replace === true;
+    const reply = async (ok: boolean, body: string) => {
+      await msgs.route({ id: msgId, ownerId: src.ownerId, fromPod: SYSTEM_SENDER, toPod: src.id, body });
+      const b64 = Buffer.from(JSON.stringify({ id, ok, message: body }) + "\n", "utf8").toString("base64");
+      const f = SECRET_PUSH_RESULTS;
+      await podExec(prov, src.id, `mkdir -p /home/dev/.podway; printf %s '${b64}' | base64 -d >> '${f}'; tail -n 100 '${f}' > '${f}.tmp' && mv '${f}.tmp' '${f}'`);
+    };
+    const refuse = (why: string) => reply(false, `Secret push refused${key ? ` (${key.slice(0, 64)})` : ""}: ${why}`);
+
+    // ponytail: in-memory per process — a gateway restart resets the window; fine for "a few per minute".
+    const now = Date.now();
+    const recent = (this.secretPushTimes.get(src.id) ?? []).filter((t) => now - t < 60_000);
+    if (recent.length >= SECRET_PUSH_PER_MIN) {
+      this.secretPushTimes.set(src.id, recent);
+      { await refuse(`rate limit — at most ${SECRET_PUSH_PER_MIN} pushes a minute. Try again in a minute.`); return; }
+    }
+    this.secretPushTimes.set(src.id, [...recent, now]);
+
+    if (!/^[A-Z][A-Z0-9_]*$/.test(key)) { await refuse("the key must be UPPER_SNAKE_CASE."); return; }
+    if (/^PODWAY_/.test(key) || RESERVED_SECRET_KEYS.has(key)) { await refuse(`${key} is a reserved platform secret.`); return; }
+    const fleet = (await this.store.listByOwner(src.ownerId))
+      .filter((p) => p.id !== src.id && p.status !== "gone" && p.status !== "destroying");
+    const res = resolvePodRef(fleet.map<PodRef>((p) => ({ id: p.id, name: p.name })), to);
+    if (res.kind === "none") { await refuse(`none of your other pods matches "${to.slice(0, 80)}". See: podway msg pods`); return; }
+    if (res.kind === "ambiguous") {
+      { await refuse(`"${to.slice(0, 80)}" matches ${res.candidates.map((c) => c.name ?? c.id).join(", ")} — use the exact slug.`); return; }
+    }
+    const dst = fleet.find((p) => p.id === res.id)!;
+    const value = await vault.retrieve(src.id, key);
+    if (value === null) { await refuse(`this pod does not have ${key} — you can only push a secret this pod holds.`); return; }
+    const replaced = (await vault.listKeys(dst.id)).includes(key);
+    if (replaced && !replace) {
+      { await refuse(`${podLabel(dst)} already has ${key}. Re-run with --replace to overwrite it (only if the owner said so).`); return; }
+    }
+    await this.setSecret(src.ownerId, dst.id, key, value); // owner-scoped; pushed live if running
+    const meta = { key, replaced };
+    await this.emit(src, "secret_pushed", { ...meta, to: dst.id, toName: dst.name ?? null });
+    await this.emit(dst, "secret_received", { ...meta, from: src.id, fromName: src.name ?? null });
+    this.log.info("secret_pushed", { podId: src.id, to: dst.id, key, replaced }); // never the value
+    await this.config.onSecretPushed?.({ from: src, to: dst, key, replaced }).catch(() => undefined);
+    const pickup =
+      dst.status === "running"
+        ? `It has it now: its agent loads it with source <(podway secrets env) (its dev server restarts on its own).`
+        : `It is ${dst.status}; the value is applied when it next starts.`;
+    await reply(true, `Pushed ${key} to ${podLabel(dst)}${replaced ? ", replacing its value" : ""}. ${pickup}`);
   }
 
   private async exchangeMessages(rec: PodRecord, prov: SandboxProvider): Promise<void> {
@@ -1927,6 +2369,260 @@ export class PodService {
     }
   }
 
+  /** The owner's pods with their agents, as chat sees them (agents[0] = the main agent). */
+  private async chatFleet(ownerId: string): Promise<ChatFleetPod[]> {
+    return (await this.store.listByOwner(ownerId).catch(() => []))
+      .filter((p) => p.status !== "gone" && p.status !== "destroying")
+      .map((p) => ({ id: p.id, name: p.name, agents: ((p.agents as string[] | null) ?? ["claude-code"]).filter(Boolean), lead: p.chatLead ?? null, status: p.status }));
+  }
+
+  /** A pod whose CLI has no `podway chat` (an older release) gets no chat files, wakes or digests until it updates. */
+  private async chatCapable(rec: PodRecord, prov: SandboxProvider): Promise<boolean> {
+    const key = `${rec.bundleId ?? ""}|${rec.imageDigest ?? ""}`;
+    const c = this.chatCli.get(rec.id);
+    if (c && c.key === key && Date.now() - c.at < 30 * 60_000) return c.ok;
+    const ok = await podHasChatCli(prov, rec.id);
+    this.chatCli.set(rec.id, { key, ok, at: Date.now() });
+    if (!ok) this.log.info("chat_skipped_old_cli", { podId: rec.id });
+    return ok;
+  }
+
+  /** Is this agent of the pod working right now (from the health read the reconcile already did)? */
+  private chatAgentBusy(podId: string, agent: string): boolean {
+    const h = this.chatHealth.get(podId);
+    return (agent === "codex" ? h?.codexStatus : h?.agentStatus) === "busy";
+  }
+
+  /**
+   * Agents chat on the reconcile poll: drain the pod's chat outbox, run the quiet sweep (lock expiry, clocks,
+   * the daily note), push the channel files, then wake (urgent) and digest its agents.
+   */
+  private async exchangeChat(rec: PodRecord, prov: SandboxProvider): Promise<void> {
+    const chat = this.agentsChat;
+    if (!chat) return;
+    const fleet = await this.chatFleet(rec.ownerId);
+    const self = fleet.find((p) => p.id === rec.id);
+    if (!self) return;
+    await chat.ensureFleet(rec.ownerId);
+
+    const lines = await drainJsonl(prov, rec.id, CHAT_OUTBOX).catch(() => [] as Record<string, unknown>[]);
+    let allHandled = true;
+    const touched = new Set<string>();
+    for (const l of lines) {
+      try {
+        const agent = typeof l.agent === "string" ? agentAlias(l.agent) : null;
+        // The pod is attributed by the drain; the agent must be one this pod actually runs. An event may
+        // come from the pod's own app (no agent): it only opens a task, it never speaks as an agent.
+        if (l.op !== "event" && (!agent || !self.agents.includes(agent))) {
+          await this.chatBounce(rec, l, "run 'podway chat' from Claude or Codex — a post must come from one of this pod's agents");
+          continue;
+        }
+        const from = memberKey(rec.id, agent && self.agents.includes(agent) ? agent : "app");
+        const res = await this.applyChatLine(rec.ownerId, from, l, fleet);
+        if (!res.ok) await this.chatBounce(rec, l, res.reason);
+        else for (const w of res.wakes) touched.add(parseMember(w)?.pod ?? "");
+      } catch (e) {
+        allHandled = false;
+        this.log.warn("chat_line_failed", { podId: rec.id, err: (e as Error).message });
+      }
+    }
+    if (lines.length && allHandled) await confirmDrain(prov, rec.id, CHAT_OUTBOX).catch(() => undefined);
+    await chat.work.sweep(rec.ownerId, fleet, await chat.ownerTz(rec.ownerId).catch(() => null)).catch((e) => this.log.warn("chat_sweep_failed", { err: (e as Error).message }));
+
+    await this.pushChat(rec, prov, fleet);
+    await this.deliverChatTo(rec, prov, fleet);
+    // Wake-on-post: a pod we just addressed should not wait for its own reconcile pass.
+    for (const pod of touched) {
+      if (!pod || pod === rec.id) continue;
+      const t = await this.store.get(pod).catch(() => null);
+      if (t && t.status === "running") {
+        const p = this.providerFor(t.provider);
+        await this.pushChat(t, p, fleet).catch(() => undefined);
+        await this.deliverChatTo(t, p, fleet).catch(() => undefined);
+      }
+    }
+  }
+
+  private async applyChatLine(
+    ownerId: string,
+    from: string,
+    l: Record<string, unknown>,
+    fleet: ChatFleetPod[],
+  ): Promise<{ ok: true; wakes: string[] } | { ok: false; reason: string }> {
+    const chat = this.agentsChat!;
+    const work = chat.work;
+    const str = (k: string) => (typeof l[k] === "string" ? (l[k] as string) : "");
+    const num = (k: string) => (typeof l[k] === "number" ? (l[k] as number) : /^\d+$/.test(str(k)) ? Number(str(k)) : undefined);
+    const json = (k: string): unknown => {
+      if (l[k] && typeof l[k] === "object") return l[k];
+      try {
+        return JSON.parse(str(k));
+      } catch {
+        return null;
+      }
+    };
+    const none = { ok: true as const, wakes: [] as string[] };
+    const op = str("op") || "post";
+    if (op === "post") {
+      const r = await chat.post(ownerId, from, { id: str("id") || undefined, channel: str("channel"), type: str("type") || undefined, text: str("text"), replyTo: str("replyTo") || undefined, due: str("due") || undefined }, fleet);
+      return r.ok ? { ok: true, wakes: r.wakes } : r;
+    }
+    if (op === "create") {
+      const invite = Array.isArray(l.invite)
+        ? (l.invite as unknown[]).filter((x): x is { ref: string; reason: string } => !!x && typeof (x as { ref?: unknown }).ref === "string").map((x) => ({ ref: x.ref, reason: String(x.reason ?? "") }))
+        : [];
+      const r = await chat.createTopic(ownerId, from, { name: str("channel"), goal: str("goal"), doneWhen: str("doneWhen"), ownerTask: str("ownerTask"), invite }, fleet);
+      return r.ok ? { ok: true, wakes: r.invited } : r;
+    }
+    if (op === "read") return chat.readChannel(ownerId, from, str("channel"), fleet).then((r) => (r.ok ? none : r));
+    if (op === "event") {
+      const r = await work.event(ownerId, str("channel"), str("type"), str("key"), str("text"), fleet);
+      return r.ok ? { ok: true, wakes: r.wakes } : r;
+    }
+    if (op === "note") return work.setNote(ownerId, from, str("channel"), str("part"), str("text"), fleet).then((r) => (r.ok ? none : r));
+    // An older CLI's "summary" is the note's "where we are".
+    if (op === "summary") return work.setNote(ownerId, from, str("channel"), "where", str("text"), fleet).then((r) => (r.ok ? none : r));
+    if (op === "card") {
+      const opt = (k: string) => (typeof l[k] === "string" ? (l[k] as string) : undefined);
+      return work
+        .setCard(ownerId, from, str("channel"), str("name"), { status: opt("status") || undefined, metric: opt("metric"), next: opt("next"), owner: opt("owner"), remove: str("remove") === "1" }, fleet)
+        .then((r) => (r.ok ? none : r));
+    }
+    if (op === "quiet") return work.setQuiet(ownerId, from, str("channel"), str("until"), fleet).then((r) => (r.ok ? none : r));
+    if (op === "deadend") return work.deadend(ownerId, from, str("channel"), str("what"), str("why"), str("link") || undefined, fleet).then((r) => (r.ok ? none : r));
+    if (op === "gate") {
+      const guards = Array.isArray(l.guards) ? (l.guards as unknown[]).map(String) : str("guards").split(/[\s,]+/).filter(Boolean);
+      return work.gate(ownerId, from, str("channel"), str("what"), guards, fleet).then((r) => (r.ok ? none : r));
+    }
+    if (op === "lock") return work.lock(ownerId, from, str("channel"), str("key"), num("minutes"), fleet).then((r) => (r.ok ? none : r));
+    if (op === "unlock") return work.unlock(ownerId, from, str("key")).then((r) => (r.ok ? none : r));
+    if (op === "charter") return work.setCharter(ownerId, from, str("channel"), json("charter"), fleet).then((r) => (r.ok ? none : r));
+    // Tasks, claims and plans are gone (shared room, 2026-11-06): an older CLI hears why, once per command.
+    if (op === "task" || op === "plan") return { ok: false, reason: "chat moved to shared-room mode: no tasks, claims or plans. Keep your own task list and share results in the channel (podway chat post #ch --type result|finding \"…\"); update the bundle for the new commands." };
+    const ch = await chat.channel(ownerId, str("channel"));
+    if (!ch) return { ok: false, reason: `no channel ${str("channel")}` };
+    if (op === "invite") {
+      const member = resolveAgentRef(str("ref"), fleet);
+      if (!member) return { ok: false, reason: `no agent "${str("ref")}" on your pods (use @pod-name/claude or @pod-name/codex)` };
+      const r = await chat.invite(ownerId, from, ch, member, str("reason"));
+      return r.ok ? { ok: true, wakes: [member] } : r;
+    }
+    if (op === "leave") {
+      await chat.leave(ch, from);
+      return none;
+    }
+    if (op === "archive") {
+      const r = await chat.archive(ownerId, from, ch, str("summary") || undefined);
+      return r.ok ? none : r;
+    }
+    if (op === "unpin") return chat.unpin(ownerId, from, ch, str("message"), fleet).then((r) => (r.ok ? none : r));
+    if (op === "delivery") return chat.setDelivery(ch, from, str("mode")).then((r) => (r.ok ? none : r));
+    return { ok: false, reason: `unknown chat command "${op}"` };
+  }
+
+  /** Tell the agent its chat command was refused — through the pod's message inbox, as system notices are. */
+  private async chatBounce(rec: PodRecord, l: Record<string, unknown>, reason: string): Promise<void> {
+    if (!this.agentMessages) return;
+    const id = typeof l.id === "string" && /^[A-Za-z0-9._-]{1,100}$/.test(l.id) ? l.id : `${Date.now()}`;
+    // Name the post that was refused — the refusal can arrive minutes after it was queued.
+    const quote = typeof l.text === "string" && l.text.trim() ? ` "${l.text.trim().replace(/\s+/g, " ").slice(0, 80)}${l.text.length > 80 ? "…" : ""}"` : "";
+    const what = `${typeof l.channel === "string" ? ` in #${l.channel.replace(/^#/, "").slice(0, 50)}` : ""}${quote}${typeof l.at === "string" ? ` (queued ${l.at.slice(11, 16)})` : ""}`;
+    await this.agentMessages
+      .route({ id: `chatbounce_${id}`, ownerId: rec.ownerId, fromPod: SYSTEM_SENDER, toPod: rec.id, body: `Agents chat refused your ${String(l.op ?? "post").slice(0, 20)}${what}: ${reason}` })
+      .catch(() => undefined);
+  }
+
+  /** Push the pod's channel files (index + note + recent posts) when anything changed since the last push. */
+  private async pushChat(rec: PodRecord, prov: SandboxProvider, fleet: ChatFleetPod[]): Promise<void> {
+    const chat = this.agentsChat;
+    if (!chat) return;
+    const self = fleet.find((p) => p.id === rec.id);
+    if (!self || !(await this.chatCapable(rec, prov))) return;
+    const label = (m: string) => chatMemberLabel(m, fleet);
+    const mine = self.agents.map((a) => memberKey(rec.id, a));
+    const byId = new Map<string, Awaited<ReturnType<AgentsChat["listForMember"]>>[number]>();
+    for (const m of mine) for (const c of await chat.listForMember(rec.ownerId, m)) byId.set(c.id, c);
+    const channels = [...byId.values()];
+    const latest = await chat.latestFor(rec.ownerId, channels.map((c) => c.id));
+    const sig = `${latest}|${channels.map((c) => `${c.id}:${c.status}:${JSON.stringify(c.note ?? {}).length}:${c.charter ? JSON.stringify(c.charter).length : 0}`).join(",")}`;
+    if (this.chatPushed.get(rec.id) === sig) return;
+    const asks = await chat.ownerAsks(rec.ownerId);
+    const files = [];
+    for (const c of channels) {
+      const msgs = await chat.messages(rec.ownerId, c.id, 60);
+      const members = await chat.members(c, fleet);
+      const note = chat.work.note(c);
+      files.push({
+        name: c.name, kind: c.kind, status: c.status, goal: c.goal, doneWhen: c.doneWhen,
+        members: c.kind === "fleet" ? [] : members.map(label),
+        note: {
+          where: note.where ?? null, whereAt: note.whereAt ?? null, results: note.results ?? null,
+          working: Object.fromEntries(Object.entries(note.working ?? {}).map(([k, v]) => [k === "plan" || k === "owner" ? k : label(k), v])),
+          deadEnds: (note.deadEnds ?? []).map((d) => ({ ...d, by: d.by === "owner" ? "owner" : label(d.by) })),
+          cards: Object.fromEntries(Object.entries(note.cards ?? {}).map(([k, c]) => [k, { ...c, by: label(c.by) }])),
+          quiet: Object.fromEntries(Object.entries(note.quiet ?? {}).map(([k, v]) => [label(k), v])),
+        },
+        // What waits on the owner here (gate requests, blockers) — so an agent doesn't ask twice.
+        ownerAsks: asks.filter((a) => a.channelId === c.id).slice(0, 5).map((a) => ({ id: a.id, text: nameMembers(a.text, label).slice(0, 300) })),
+        charter: c.charter ? nameCharter(c.charter, label) : null,
+        me: Object.fromEntries(self.agents.map((a) => [a, label(memberKey(rec.id, a))])),
+        messages: msgs.map((m) => ({
+          id: m.id, at: m.createdAt.toISOString(), from: label(m.fromMember), type: m.type, text: m.fromMember === "system" ? nameMembers(m.text, label) : m.text, replyTo: m.replyTo,
+          forYou: (m.mentions as string[]).some((x) => mine.includes(x) || x === `${rec.id}/*`),
+          // Which of THIS pod's agents a post is for — the CLI marks "→ YOU" only for those (a mention of
+          // claude used to show as "YOU" to codex on the same pod).
+          for: self.agents.filter((a) => (m.mentions as string[]).some((x) => x === memberKey(rec.id, a) || x === `${rec.id}/*`)),
+        })),
+      });
+    }
+    await pushChatFiles(prov, rec.id, files);
+    this.chatPushed.set(rec.id, sig);
+  }
+
+  /**
+   * Wake each of this pod's agents that an urgent post addressed, in its own window. Then the digest: an
+   * agent that was seen working and is now idle, with news since its cursor, gets ONE framed line for all its
+   * channels; delivering it advances the cursor (so a second idle with no news gets nothing).
+   */
+  private async deliverChatTo(rec: PodRecord, prov: SandboxProvider, fleet: ChatFleetPod[]): Promise<void> {
+    const chat = this.agentsChat;
+    if (!chat || !(await this.chatCapable(rec, prov))) return;
+    const label = (m: string) => chatMemberLabel(m, fleet);
+    const pending = await chat.pendingWakes(rec.ownerId, rec.id).catch(() => []);
+    const primary = (rec.agents as string[] | null)?.[0];
+    for (const agent of new Set(pending.map((w) => w.agent))) {
+      const mine = pending.filter((w) => w.agent === agent);
+      const ok = await deliverChatWake(prov, rec.id, agent, primary, mine.map((w) => ({ messageId: w.messageId, channel: w.channel, from: label(w.from) })));
+      if (ok) {
+        await chat.markWoken(rec.ownerId, rec.id, agent, mine.map((w) => w.messageId));
+        this.log.info("chat_woken", { podId: rec.id, agent, count: mine.length });
+      }
+    }
+    const self = fleet.find((p) => p.id === rec.id);
+    for (const agent of self?.agents ?? []) {
+      const k = memberKey(rec.id, agent);
+      const busy = this.chatAgentBusy(rec.id, agent);
+      if (busy) {
+        this.chatSawBusy.add(k);
+        continue;
+      }
+      if (!this.chatSawBusy.has(k)) continue; // only on the busy → idle edge
+      const d = await chat.digestFor(rec.ownerId, k, fleet).catch(() => null);
+      if (!d) {
+        this.chatSawBusy.delete(k);
+        continue;
+      }
+      if (!(await pushChatDigest(prov, rec.id, agent, d.text))) continue;
+      const id = `digest-${d.upTo.getTime()}`;
+      const ok = await deliverChatWake(prov, rec.id, agent, primary, [{ messageId: id, channel: d.channels[0]!.name, from: "podway" }], formatChatDigestTurn(d.channels));
+      if (ok) {
+        await chat.digestDelivered(rec.ownerId, k, d);
+        this.chatSawBusy.delete(k);
+        this.log.info("chat_digest", { podId: rec.id, agent, channels: d.channels.length });
+      }
+    }
+  }
+
   /**
    * Deliver any messages pending FOR one running pod by waking its agent. Gated inside
    * `deliverMessages` on the agent being able to take a turn — a busy/shell/dialog pane defers
@@ -1938,7 +2634,7 @@ export class PodService {
   private async deliverPendingTo(rec: PodRecord, prov?: SandboxProvider): Promise<void> {
     if (!this.agentMessages) return;
     const inbound = await this.agentMessages.pendingFor(rec.ownerId, rec.id).catch(() => []);
-    if (!inbound.length) return;
+    if (!inbound.length) return this.remindOpenTo(rec, prov);
     // Name the SENDER as the owner named it. The roster is the owner's own pods, so this both reads
     // correctly and stays within the trust boundary the delivery notice relies on.
     const senderNames = new Map(
@@ -1951,7 +2647,23 @@ export class PodService {
     for (const id of delivered) {
       await this.agentMessages.markDelivered(id).catch(() => undefined);
     }
-    if (delivered.length) this.log.info("msg_delivered", { podId: rec.id, count: delivered.length });
+    if (delivered.length) {
+      this.log.info("msg_delivered", { podId: rec.id, count: delivered.length });
+      this.msgRemindAt.set(rec.id, Date.now() + REMIND_EVERY_MS); // a fresh wake is its own reminder
+    }
+  }
+
+  /** podId → when the next open-inbox reminder may run. In memory: one gateway process runs the sweep, and
+   * a restart costs at most one extra reminder per pod. Cost: one exec per running pod per hour. */
+  private readonly msgRemindAt = new Map<string, number>();
+
+  private async remindOpenTo(rec: PodRecord, prov?: SandboxProvider): Promise<void> {
+    const now = Date.now();
+    if (now < (this.msgRemindAt.get(rec.id) ?? 0)) return;
+    const r = await remindOpenMessages(prov ?? this.providerFor(rec.provider), rec.id, (rec.agents as string[] | null)?.[0]);
+    this.msgRemindAt.set(rec.id, now + (r === "deferred" ? 10 * 60_000 : REMIND_EVERY_MS));
+    if (r === "sent") this.log.info("msg_reminder_sent", { podId: rec.id });
+    if (r === "unsure") this.log.warn("msg_reminder_unverified", { podId: rec.id });
   }
 
   /** The owner's pods as addressing targets (slug + display name, self marked) — the
@@ -2016,16 +2728,60 @@ export class PodService {
    * once each. One health fetch per pass; the reconcile calls this while it already has
    * the provider in hand.
    */
+  /** Alerts option B: an agent-added startup job that keeps exiting → ONE pod message from podway
+   * (agent-job-notice.ts; the message id dedupes it). Not an owner alert, not a bug report. */
+  private async tellAgentAboutItsJobs(rec: PodRecord, issues: PodIssue[]): Promise<void> {
+    if (!this.agentMessages) return;
+    for (const n of agentJobNotices(rec.id, issues)) {
+      const sent = await this.agentMessages
+        .route({ id: n.id, ownerId: rec.ownerId, fromPod: SYSTEM_SENDER, toPod: rec.id, body: n.body })
+        .catch(() => false);
+      if (sent) this.log.info("agent_job_notice", { podId: rec.id, job: n.slug });
+    }
+  }
+
+  /** In flight, so two concurrent reconciles of one pod can't both send (the event below is the durable gate). */
+  private readonly stuckNotifying = new Set<string>();
+
+  /** An `agent-stuck:` issue → one `agent_stuck` event + one owner email per pod and issue per 24 h. */
+  private async tellOwnerAgentStuck(rec: PodRecord, issues: PodIssue[], now = Date.now()): Promise<void> {
+    for (const i of issues) {
+      if (!i.id.startsWith("agent-stuck:")) continue;
+      const key = `${rec.id} ${i.id}`;
+      if (this.stuckNotifying.has(key)) continue;
+      // Never signed in → it is waiting for the owner's first sign-in, which the product already asks for.
+      // Guards pods on an older bundle that still report the Login screen as stuck (2026-11-30).
+      if (!rec.authedAt) continue;
+      this.stuckNotifying.add(key);
+      try {
+        const events = await this.store.listEvents(rec.id).catch(() => null);
+        if (!events) continue; // can't check the 24 h gate → don't risk a repeat email
+        if (events.some((e) => e.type === "agent_stuck" && e.meta?.issue === i.id && now - Date.parse(e.at) < 24 * 60 * 60_000)) continue;
+        await this.emit(rec, "agent_stuck", { issue: i.id, title: i.title });
+        this.log.warn("agent_stuck_owner_told", { podId: rec.id, issue: i.id });
+        await this.config.onAgentStuck?.(rec, { id: i.id, title: i.title, detail: i.detail }).catch(() => undefined);
+      } finally {
+        this.stuckNotifying.delete(key);
+      }
+    }
+  }
+
   private async ingestRepairs(rec: PodRecord, prov: SandboxProvider): Promise<void> {
     if (typeof prov.podHealth !== "function") return;
     const health = await prov.podHealth(rec.id).catch(() => null);
     if (!health) return;
+    this.chatHealth.set(rec.id, { agentStatus: health.agentStatus, codexStatus: health.codexStatus });
+    await this.tellAgentAboutItsJobs(rec, health.issues ?? []);
+    await this.tellOwnerAgentStuck(rec, health.issues ?? []);
     // Keep lastActiveAt honest while we have the health in hand: it tracks the AGENT DOING REAL WORK
     // (via remote control or autonomously) — NOT terminal traffic, which a running app/spinner streams
     // continuously. Advance lastActiveAt to the agent's real last turn when that's newer. This one
     // write fixes EVERY lastActiveAt reader at once: the card + cockpit "active X ago", the dashboard
     // sort, admin, and suspended.
     await this.bumpLastActive(rec, await this.agentActivityMs(prov, rec.id, health));
+    if (rec.authedAt && typeof health.firstOwnerTurnMs === "number") {
+      await this.recordOnce(rec, "agent_first_message", { at: new Date(Date.now() - health.firstOwnerTurnMs).toISOString() });
+    }
     const repairs = health.repairs ?? [];
     const ooms = health.ooms ?? [];
     if (repairs.length === 0 && ooms.length === 0) return;
@@ -2064,7 +2820,23 @@ export class PodService {
         await this.emit(rec, "oom_killed", meta);
         this.alertIfCritical(rec, "oom_killed", meta);
       }
+      await this.flagRepeatedAgentOoms(rec, ooms);
     }
+  }
+
+  /** 3+ OOM kills of the pod's own health service in 24 h → one critical incident with a resize hint
+   * (135 such kills on 2 pods in 30 days went unflagged, 2026-11-05). At most one per 24 h. */
+  private async flagRepeatedAgentOoms(rec: PodRecord, ooms: { victim: string; at: string }[]): Promise<void> {
+    const since = Date.now() - 24 * 60 * 60_000;
+    const events = await this.store.listEvents(rec.id).catch(() => [] as PodEvent[]);
+    if (events.some((e) => e.type === "pod_agent_oom_repeated" && Date.parse(e.at) >= since)) return;
+    const recorded = events.filter((e) => e.type === "oom_killed" && Date.parse(e.at) >= since && e.meta?.victim === AGENT_OOM_VICTIM);
+    // The pod's own list counts too, in case the events above were written by this same sweep.
+    const kills = Math.max(recorded.length, ooms.filter((o) => o.victim === AGENT_OOM_VICTIM && Date.parse(o.at) >= since).length);
+    if (kills < 3) return;
+    const meta = { kills };
+    await this.emit(rec, "pod_agent_oom_repeated", meta);
+    this.alertIfCritical(rec, "pod_agent_oom_repeated", meta);
   }
 
   /**
@@ -2135,8 +2907,8 @@ export class PodService {
         return t >= sinceMs && t < now;
       })
       .map((e) => ({ e, inc: classifyEvent(e.type, e.meta) }))
-      .filter(({ inc }) => inc.unplanned && inc.severity === "warn")
-      .map(({ e, inc }) => ({ podId: e.podId, podName: nameById.get(e.podId) ?? null, title: inc.title }));
+      .filter(({ e, inc }) => (inc.unplanned && inc.severity === "warn") || autoFixedTitle(e))
+      .map(({ e, inc }) => ({ podId: e.podId, podName: nameById.get(e.podId) ?? null, title: autoFixedTitle(e) ?? inc.title }));
     return formatWarnDigest(items);
   }
 
@@ -2156,14 +2928,21 @@ export class PodService {
   async setAgenticBehavior(
     ownerId: string,
     id: string,
-    next: { hold: boolean; wake: boolean; autopick?: boolean },
+    next: { hold: boolean; wake: boolean; autopick?: boolean; schedule?: unknown; questions?: unknown },
   ): Promise<PodRecord> {
     const rec = await this.owned(ownerId, id);
-    const autopick = next.autopick ?? rec.relentlessAutopick ?? false;
+    // Untrusted input: parse it here (garbage → keep what is stored). The new question setting decides
+    // autopick, which is still written so an OLD pod-agent (reads only wake/autopick) picks iff "pick".
+    const schedule = next.schedule === undefined ? undefined : normalizeSchedule(next.schedule);
+    const questions = next.questions === undefined ? undefined : normalizeQuestions(next.questions);
+    const autopick = questions ? questions.mode === "pick" : (next.autopick ?? rec.relentlessAutopick ?? false);
+    const prev = rec.relentlessSettings ?? {};
+    const settings = schedule || questions ? { ...prev, ...(schedule ? { schedule } : {}), ...(questions ? { questions } : {}) } : undefined;
     const updated = await this.store.update(id, {
       relentlessHold: next.hold,
       relentlessWake: next.wake,
       relentlessAutopick: autopick,
+      ...(settings ? { relentlessSettings: settings } : {}),
     });
     // Push it to the RUNNING pod, not just the row. The Stop hook reads this flag on every stop, so
     // a change that only landed in the DB would not take effect until the pod next rebooted — a
@@ -2172,7 +2951,7 @@ export class PodService {
     // Best-effort by contract: a suspended or unreachable pod must not fail the mutation. The DB is
     // the source of truth and the pod re-reads the spec on its next boot, so the two converge.
     await this.providerFor(rec.provider)
-      .patchPodSpec?.(id, { relentless: { hold: next.hold, wake: next.wake, autopick } })
+      .patchPodSpec?.(id, { relentless: relentlessSpec(updated) })
       .catch(() => undefined);
     // The rule + skill files follow the switch too (codex-first-class): push the re-gated .claude layer
     // and run podway-refresh in place, so both agents gain/lose them without a restart.
@@ -2287,7 +3066,7 @@ export class PodService {
     // Full handoff budget (default HANDOFF_TIMEOUT_MS, 60s — same as an update), NOT a shortened one:
     // now that the handoff overlaps the multi-minute download, capping it early saves nothing and would
     // only risk cutting off a busy agent mid-note (owner asked why it was shorter, 2026-08-24).
-    const handoffP = requestHandoff({ provider: prov, podId: id, log: this.log, request: T3_HANDOFF_REQUEST, skipWhenIdle: false })
+    const handoffP = requestHandoff({ provider: prov, podId: id, log: this.log, request: T3_HANDOFF_REQUEST })
       .catch(() => undefined)
       .then(() =>
         writeT3HandoffNote({ provider: prov, podId: id, direction: "to-t3", at: new Date().toISOString(), log: this.log }),
@@ -2491,13 +3270,30 @@ export class PodService {
     } catch {
       return stuck;
     }
+    for (const id of this.hungRecovery.keys()) if (!pods.some((p) => p.id === id && p.updatingSince)) this.hungRecovery.delete(id);
     for (const rec of pods) {
       if (!rec.updatingSince) continue;
-      if (now - Date.parse(rec.updatingSince) < UPDATE_STALE_MS) continue;
+      // A box-to-box move is driven by the operator's move tool, which owns recovery: waking the pod here would
+      // start the box-1 source while its copy runs on the target (pod-move.ts).
+      if (rec.maintenanceKind === "move") continue;
+      // An open operation is stuck when its ACTIVE step passed its hard limit (+1 min grace for a slow
+      // box), not after a flat 8 minutes: a step limit names what hung (honest-pod-progress).
+      const open = rec.operation && !rec.operation.finishedAt ? rec.operation : null;
+      const overdue = open ? overdueStep(open, now - 60_000) : null;
+      if (open ? !overdue : now - Date.parse(rec.updatingSince) < UPDATE_STALE_MS) continue;
+      // At most once a minute per pod, never two at once: the gateway's sweeps can overlap on a slow box, and
+      // each one woke the same pod again — every few seconds on 2026-12-01 (rolling-lion-fa6b).
+      const tried = this.hungRecovery.get(rec.id);
+      if (tried && (tried.busy || now - tried.at < HUNG_RETRY_MS)) continue;
+      const attempt = (tried?.n ?? 0) + 1;
+      const mark = { at: now, n: attempt, busy: true };
+      this.hungRecovery.set(rec.id, mark);
+      try {
       this.log.warn("update_hung_reconciling", {
         podId: rec.id,
         since: rec.updatingSince,
         stage: rec.updateStage,
+        attempt,
       });
       // Before declaring failure, ASK whether it actually failed.
       //
@@ -2524,12 +3320,14 @@ export class PodService {
           await this.store
             .update(rec.id, {
               imageDigest: live.imageDigest,
+              bundleId: null, // the new image's own bundle (fast-ship-loop D4)
               status: live.status,
               updatingSince: null,
               updateStage: null,
               maintenanceKind: null,
             })
             .catch(() => undefined);
+          await this.opFinish(rec.id, "ok");
           await this.emit(rec, "updated", { to: live.imageDigest }).catch(() => undefined);
           stuck.push(rec.id);
           continue;
@@ -2541,18 +3339,27 @@ export class PodService {
       // Bring the stranded (stopped) pod back up on its EXISTING image — the update failed, so we
       // recover the pod rather than retry. Best-effort: a wake failure must not stop us clearing the
       // flags, or the cockpit stays wedged on "Updating".
-      try {
-        await this.providerFor(rec.provider).wake(rec.id);
-        await this.store.update(rec.id, { status: "running" }).catch(() => undefined);
-      } catch (e) {
-        this.log.warn("update_hung_wake_failed", { podId: rec.id, err: e });
-      }
+      if (attempt <= HUNG_WAKE_ATTEMPTS)
+        try {
+          await this.providerFor(rec.provider).wake(rec.id);
+          await this.store.update(rec.id, { status: "running" }).catch(() => undefined);
+        } catch (e) {
+          this.log.warn("update_hung_wake_failed", { podId: rec.id, err: e, attempt });
+        }
       await this.clearUpdateFailure(
         rec,
         rec.id,
-        new Error("image update hung (no progress past the stale window) — pod recovered on its prior image"),
+        new Error(
+          overdue
+            ? `${overdue.def.label} took longer than its ${overdue.def.capSec} s limit, so it was stopped. Your pod was started again${rec.maintenanceKind === "resize" ? " at its old size" : " on its previous version"}.`
+            : "image update hung (no progress past the stale window) — pod recovered on its prior image",
+        ),
+        "interrupted",
       ).catch(() => undefined);
       stuck.push(rec.id);
+      } finally {
+        mark.busy = false;
+      }
     }
     return stuck;
   }
@@ -2612,12 +3419,68 @@ export class PodService {
     return this.store.update(id, { appWatch: on });
   }
 
+  /** Automatic app updates on/off for one pod (Settings → Automatic app updates). Owner-scoped. */
+  async setAppAutoUpdate(ownerId: string, id: string, on: boolean): Promise<PodRecord> {
+    await this.owned(ownerId, id);
+    return this.store.update(id, { appAutoUpdate: on });
+  }
+
+  /** Running app pods with automatic app updates on, for the weekly SAFE-update sweep (app-auto-update.ts). */
+  async listAutoUpdateAppPods(): Promise<
+    { id: string; name: string | null; ownerId: string; app: string; checkedAt: string | null; busy: boolean; agentSignedIn: boolean }[]
+  > {
+    const byId = new Map((await this.store.list()).map((p) => [p.id, p]));
+    const out = [];
+    for (const w of await this.listWatchedAppPods({ includeUnwatched: true })) {
+      const p = byId.get(w.id)!;
+      if (p.appAutoUpdate === false) continue;
+      out.push({ ...w, checkedAt: p.appUpdateCheckedAt ?? null, busy: !!(p.updatingSince || p.updateQueuedSince || p.maintenanceKind), agentSignedIn: !!p.authedAt });
+    }
+    return out;
+  }
+
+  async markAppUpdateChecked(id: string, atIso: string): Promise<void> {
+    await this.store.update(id, { appUpdateCheckedAt: atIso });
+  }
+
+  /** Run the pod's app engine (`~/work/bin/app-admin.sh <args>`) as `dev`. `args` are passed as separate
+   * shell words, single-quoted. A long job (safe-upgrade) passes a long `timeoutSecs`. */
+  async appAdmin(id: string, args: string[], timeoutSecs = 120): Promise<{ exitCode: number; stdout: string }> {
+    const rec = await this.store.get(id);
+    if (!rec) throw new Error(`pod ${id} not found`);
+    const q = args.map((a) => `'${a.replace(/'/g, `'\\''`)}'`).join(" ");
+    const r = await this.providerFor(rec.provider).exec(
+      id,
+      ["su", "-", "dev", "-c", `cd ~/work && APP_ADMIN_DIR=$HOME/work bin/app-admin.sh ${q} 2>&1`],
+      { timeoutSecs },
+    );
+    return { exitCode: r.exitCode, stdout: r.stdout ?? "" };
+  }
+
+  /** Versions whose automatic app update rolled back on this pod (from its app_auto_update events). */
+  async failedAppVersions(id: string): Promise<string[]> {
+    return (await this.store.listEvents(id))
+      .filter((e) => e.type === "app_auto_update" && ["rolled_back", "rollback_failed"].includes(String(e.meta?.result)))
+      .map((e) => String(e.meta?.to));
+  }
+
+  /** The weekly app update record on the pod's timeline. */
+  async recordAppAutoUpdate(rec: Pick<PodRecord, "id" | "ownerId">, meta: Record<string, unknown>): Promise<void> {
+    await this.emit(rec, "app_auto_update", meta);
+  }
+
+  /** "Made with Podway" badge: the owner's explicit choice (badge.ts badgeOn; null = default by plan). */
+  async setBadge(ownerId: string, id: string, on: boolean): Promise<PodRecord> {
+    await this.owned(ownerId, id);
+    return this.store.update(id, { badge: on });
+  }
+
   /** Running app pods with app watch on (an app env ships an app.manifest), with the app's title. */
-  async listWatchedAppPods(): Promise<{ id: string; name: string | null; ownerId: string; app: string }[]> {
+  async listWatchedAppPods(opts: { includeUnwatched?: boolean } = {}): Promise<{ id: string; name: string | null; ownerId: string; app: string }[]> {
     const root = this.config.environmentsRoot;
     const out = [];
     for (const p of await this.store.list()) {
-      if (p.status !== "running" || p.appWatch === false || !isSafeName(p.environmentName)) continue;
+      if (p.status !== "running" || (p.appWatch === false && !opts.includeUnwatched) || !isSafeName(p.environmentName)) continue;
       const dir = path.join(root, p.environmentName);
       if (!(await access(path.join(dir, "app.manifest")).then(() => true, () => false))) continue;
       // ponytail: the title by regex, not a full env parse — a missing title falls back to the env name.
@@ -2667,6 +3530,25 @@ export class PodService {
       .catch(() => undefined);
   }
 
+  /** OWNER-SCOPED "Restart app" (cockpit Admin tab): restart a hung app without touching the pod. Uses the
+   * app engine's own `restart` when its app-admin.sh has one, else `docker compose restart <APP_SERVICE>`
+   * of the app's compose project. Same exec channel as doctor/app watch, so both editions run it. Data
+   * volumes are kept. Throws (with the output's tail) when the pod has no app or the restart fails. */
+  async restartAppForOwner(ownerId: string, id: string): Promise<void> {
+    const rec = await this.owned(ownerId, id);
+    if (rec.status !== "running") throw new ControlError("the pod must be running to restart its app", "invalid");
+    const script =
+      "cd ~/work 2>/dev/null && [ -f app.manifest ] || { echo 'this pod has no app to restart'; exit 3; }; " +
+      "if [ -x bin/app-admin.sh ] && grep -q '^  restart)' bin/app-admin.sh; then APP_ADMIN_DIR=$HOME/work bin/app-admin.sh restart; " +
+      "else . ./app.manifest; export COMPOSE_PROJECT_NAME=\"$APP_PROJECT\"; docker compose restart \"$APP_SERVICE\"; fi 2>&1";
+    const r = await this.providerFor(rec.provider).exec(id, ["su", "-", "dev", "-c", script], { timeoutSecs: 180 });
+    if (r.exitCode !== 0) {
+      const tail = (r.stdout ?? "").trim().split("\n").slice(-2).join(" ").slice(0, 200);
+      throw new ControlError(tail || `the app restart failed (exit ${r.exitCode})`, "invalid");
+    }
+    await this.emit(rec, "app_restarted", { by: "owner", at: new Date().toISOString() });
+  }
+
   async setAutoUpdate(ownerId: string, id: string, autoUpdate: "inherit" | "off"): Promise<PodRecord> {
     await this.owned(ownerId, id);
     return this.store.update(id, { autoUpdate });
@@ -2677,44 +3559,269 @@ export class PodService {
    * `dwellMs`, so an agent merely paused between turns isn't interrupted). `pin` is the image-digest
    * pin (the web reads it from env, provider-specific); a null pin makes nothing eligible. */
   async updatableIdlePods(ownerId: string, pin: string | null, dwellMs: number): Promise<string[]> {
-    if (!pin) return [];
+    return [...(await this.idleUpdateReasons(ownerId, pin, dwellMs)).keys()];
+  }
+
+  /** Every pod the night run may update, with WHY it qualifies — recorded on each update so an
+   * interrupted question can be audited (owner, 2026-10-21). Same rules as before. */
+  async idleUpdateReasons(
+    ownerId: string,
+    pin: string | null,
+    dwellMs: number,
+    /** Which pods count as behind. Default: behind the pinned image. Bundle auto-apply passes its own. */
+    behind?: (p: PodRecord) => boolean,
+    /** `only`: look at these pods alone (the update-when-idle sweep). `skipped`: collects WHY each other
+     * behind pod was left out — the owner's bulk update reports it. */
+    /** `maxAgeMs`: how old the live signals may be (default: the 10 s poll cache); 0 for a fresh read. */
+    opts: { only?: ReadonlySet<string>; skipped?: Map<string, UpdateSkipReason>; maxAgeMs?: number } = {},
+  ): Promise<Map<string, { reason: IdleUpdateReason; idleMin: number; agentStatus: string | null }>> {
+    const out = new Map<string, { reason: IdleUpdateReason; idleMin: number; agentStatus: string | null }>();
+    if (!pin && !behind) return out;
+    const isTarget = behind ?? ((p: PodRecord) => isBehind(p, pin!));
+    const skip = (id: string, why: UpdateSkipReason) => opts.skipped?.set(id, why);
     const now = Date.now();
-    const [pods, live] = await Promise.all([this.listPods(ownerId), this.ownerLiveSignals(ownerId)]);
+    const [pods, live] = await Promise.all([this.listPods(ownerId), this.ownerLiveSignals(ownerId, { maxAgeMs: opts.maxAgeMs })]);
     const liveBy = new Map(live.map((l) => [l.id, l]));
-    return pods
-      .filter((p) => {
-        if (!isBehind(p, pin)) return false;
-        if (p.status !== "running" || p.updatingSince) return false; // must be up + not already updating
-        if (p.autoUpdate === "off") return false; // owner excluded it (C)
-        // T3 drives the pod's session (Claude yields to T3, so its status is always null); an auto-update
-        // recreates the pod and would interrupt the live T3 session. Never auto-update a T3 pod (owner
-        // decision, 2026-08-26) — it updates manually via Settings → Update.
-        if (p.t3Control) return false;
-        const l = liveBy.get(p.id);
-        const anyBusy =
-          l?.agentStatus === "busy" ||
-          l?.agentStatus === "waiting" ||
-          l?.agentStatus === "shell" ||
-          l?.codexStatus === "busy";
-        if (anyBusy) return false; // a busy agent blocks the update
-        // TRUE idle time — the agent's session-file mtime (counts app/RC + autonomous turns), falling
-        // back to lastActiveAt only when the image doesn't report it.
-        const idleMs = l?.agentIdleMs ?? now - Date.parse(p.lastActiveAt);
-        // Eligible = at least one agent AFFIRMATIVELY idle for the dwell, OR the agent status is UNKNOWN
-        // (both null — Claude not reporting, e.g. sitting at a gate) but the pod has been demonstrably
-        // inactive for a MUCH longer window. The second arm covers a pod we can't confirm live but which
-        // is clearly abandoned (test:1: null status, inactive ~2 days) — owner: idle-by-inactivity.
-        const someIdle = l?.agentStatus === "idle" || l?.codexStatus === "idle";
-        const statusUnknown = l?.agentStatus == null && l?.codexStatus == null;
-        const eligible =
-          (someIdle && idleMs >= dwellMs) ||
-          (statusUnknown && idleMs >= UNKNOWN_STATUS_IDLE_MS);
-        return eligible;
-      })
-      .map((p) => p.id);
+    for (const p of pods) {
+      if (opts.only && !opts.only.has(p.id)) continue;
+      if (!isTarget(p)) continue;
+      // Already updating, or queued in a running batch: spoken for, so neither offered nor "skipped".
+      if (p.updatingSince || (p.updateQueuedSince && now - Date.parse(p.updateQueuedSince) < QUEUE_STALE_MS)) continue;
+      if (p.status !== "running") {
+        skip(p.id, "not running");
+        continue;
+      }
+      if (p.autoUpdate === "off") {
+        skip(p.id, "auto-update off"); // owner excluded it (C)
+        continue;
+      }
+      // T3 drives the pod's session (Claude yields to T3, so its status is always null); an auto-update
+      // recreates the pod and would interrupt the live T3 session. Never auto-update a T3 pod (owner
+      // decision, 2026-08-26) — it updates manually via Settings → Update.
+      if (p.t3Control) {
+        skip(p.id, "T3 drives it");
+        continue;
+      }
+      const l = liveBy.get(p.id);
+      if (activeUpdateHold(l, now)) {
+        skip(p.id, "a job holds updates"); // a running job holds updates (update-hold)
+        continue;
+      }
+      // TRUE idle time — the agent's session-file mtime (counts app/RC + autonomous turns), falling
+      // back to lastActiveAt only when the image doesn't report it.
+      const idleMs = l?.agentIdleMs ?? now - Date.parse(p.lastActiveAt);
+      const meta = { idleMin: Math.round(idleMs / 60_000), agentStatus: l?.agentStatus ?? null };
+      if (l?.agentStatus === "waiting" && idleMs >= STALE_WAITING_MS) {
+        out.set(p.id, { reason: "stale_question", ...meta }); // abandoned question
+        continue;
+      }
+      // "shell" = someone is typing in a plain shell — but older pod-agents also report it while both
+      // agents run (5 pods, 2026-11-05), which kept them out of every idle update. When Codex says it is
+      // idle, the shell reading is that misreport; the dwell on the session-file idle time below still
+      // guards a Claude that is really working.
+      // "shell" is ALSO an idle Claude with a background task (a server it started): the GTM pod read
+      // "shell" for days and never got a night update (2026-11-11). New pod-agents refine that to "idle"
+      // (signals.ts); for older ones, a "shell" whose session file has been quiet for the whole dwell is
+      // idle too. The update runs the handoff first, so the agent notes and restarts its tasks (owner).
+      const quietShell = l?.agentStatus === "shell" && idleMs >= dwellMs;
+      const shellBusy = l?.agentStatus === "shell" && l?.codexStatus !== "idle" && !quietShell;
+      if (l?.agentStatus === "waiting") {
+        skip(p.id, "waiting for you"); // a question the owner may still answer
+        continue;
+      }
+      const anyBusy = l?.agentStatus === "busy" || shellBusy || l?.codexStatus === "busy";
+      if (anyBusy) {
+        skip(p.id, "busy"); // a busy agent blocks the update
+        continue;
+      }
+      // Eligible = at least one agent AFFIRMATIVELY idle for the dwell, OR the agent status is UNKNOWN
+      // (both null — Claude not reporting, e.g. sitting at a gate) but the pod has been demonstrably
+      // inactive for a MUCH longer window. The second arm covers a pod we can't confirm live but which
+      // is clearly abandoned (test:1: null status, inactive ~2 days) — owner: idle-by-inactivity.
+      const someIdle = l?.agentStatus === "idle" || l?.codexStatus === "idle" || quietShell;
+      const statusUnknown = l?.agentStatus == null && l?.codexStatus == null;
+      if (someIdle && idleMs >= dwellMs) out.set(p.id, { reason: "idle", ...meta });
+      else if (statusUnknown && idleMs >= UNKNOWN_STATUS_IDLE_MS) out.set(p.id, { reason: "inactive_unknown_status", ...meta });
+      else skip(p.id, "busy"); // in use a moment ago — not idle for the dwell yet
+    }
+    return out;
+  }
+
+  /** The owner's bulk "Update idle pods", decided ONCE on the server: the pods it would start now (and
+   * which kind), and every other behind pod with the plain reason it waits. The dashboard button, its
+   * modal and the action all read this — no second copy of the rules (owner, 2026-11-12). A pod behind the
+   * pinned image gets a full update; one behind only the bundle (`bundleBehind`) gets a quick one. */
+  async bulkUpdatePlan(
+    ownerId: string,
+    pin: string | null,
+    dwellMs: number,
+    opts: { bundleBehind?: (p: PodRecord) => boolean; only?: ReadonlySet<string>; maxAgeMs?: number } = {},
+  ): Promise<{ pods: (BulkPlanPod & { why: { reason: IdleUpdateReason; idleMin: number; agentStatus: string | null } })[]; skipped: BulkSkip[] }> {
+    const imageBehind = (p: PodRecord) => !!pin && isBehind(p, pin);
+    const skipped = new Map<string, UpdateSkipReason>();
+    const reasons = await this.idleUpdateReasons(ownerId, pin, dwellMs, (p) => imageBehind(p) || !!opts.bundleBehind?.(p), {
+      only: opts.only,
+      skipped,
+      maxAgeMs: opts.maxAgeMs,
+    });
+    const byId = new Map((await this.store.listByOwner(ownerId)).map((p) => [p.id, p]));
+    const name = (id: string) => byId.get(id)?.name?.trim() || id;
+    return {
+      pods: [...reasons].map(([id, why]) => {
+        const p = byId.get(id);
+        return { id, name: name(id), kind: p && imageBehind(p) ? "full" : "quick", idleMs: why.idleMin * 60_000, digest: p?.imageDigest ?? null, why };
+      }),
+      skipped: [...skipped].map(([id, reason]) => ({ id, name: name(id), reason })),
+    };
+  }
+
+  /** Start the bulk update from ONE plan (bulkUpdatePlan): full updates recreate `concurrency` at a time,
+   * quick ones switch bundles in the background. Every pod skipped for a reason that ends by itself (busy,
+   * waiting, a held job) is marked "update when idle" — the gateway sweep updates it later. */
+  async startBulkUpdate(
+    ownerId: string,
+    pin: string | null,
+    dwellMs: number,
+    image: string,
+    opts: {
+      bundle?: { delivery: BundleDelivery; behind: (p: PodRecord) => boolean };
+      only?: ReadonlySet<string>;
+      concurrency?: number;
+      /** An automatic run (the update-when-idle sweep), not the owner's click: quiet failures + one retry. */
+      auto?: boolean;
+    } = {},
+  ): Promise<{ started: string[]; skipped: BulkSkip[] }> {
+    const { bundle, concurrency = BULK_UPDATE_CONCURRENCY, auto = false } = opts;
+    // A FRESH read of the agents: this decides whether to interrupt them, so the 10 s poll cache is too old
+    // (a pod that just turned busy was started anyway, owner 2026-11-12).
+    const plan = await this.bulkUpdatePlan(ownerId, pin, dwellMs, { bundleBehind: bundle?.behind, only: opts.only, maxAgeMs: 0 });
+    const full = plan.pods.filter((p) => p.kind === "full");
+    const quick = bundle ? plan.pods.filter((p) => p.kind === "quick").map((p) => p.id) : [];
+    for (const p of full) {
+      const rec = await this.store.get(p.id).catch(() => null);
+      if (rec) await this.emit(rec, "night_update_reason", p.why).catch(() => undefined);
+    }
+    const started = [...full.map((p) => p.id), ...quick];
+    await this.markUpdateQueue(started);
+    const recheck = auto ? this.stillIdle(ownerId, pin, dwellMs) : undefined;
+    if (full.length) void this.runIdleUpdateBatch(ownerId, full.map((p) => p.id), image, concurrency, recheck);
+    if (quick.length)
+      void this.runBundleLanes(ownerId, quick, bundle!.delivery, concurrency, auto).catch((e) =>
+        this.log.warn("bulk_bundle_update_failed", { ownerId, err: String(e) }),
+      );
+    await this.markUpdateWhenIdle(plan.skipped.filter((s) => UPDATE_WHEN_IDLE_REASONS.has(s.reason)).map((s) => s.id));
+    return { started, skipped: plan.skipped };
+  }
+
+  /** Mark pods "update when idle" — keeps the FIRST stamp, so the one-day expiry counts from the skip. */
+  async markUpdateWhenIdle(ids: string[]): Promise<void> {
+    const at = new Date().toISOString();
+    for (const id of ids) {
+      const rec = await this.store.get(id).catch(() => null);
+      if (rec && !rec.updateWhenIdleSince) await this.store.update(id, { updateWhenIdleSince: at }).catch(() => undefined);
+    }
+  }
+
+  /** The update-when-idle sweep for one owner: drop stale marks (no longer behind, or older than a day),
+   * then run the bulk update on the marked pods alone — same rules, same handoff, same concurrency. */
+  async updatePendingWhenIdle(
+    ownerId: string,
+    pin: string | null,
+    dwellMs: number,
+    image: string,
+    bundle?: { delivery: BundleDelivery; behind: (p: PodRecord) => boolean },
+  ): Promise<string[]> {
+    const now = Date.now();
+    const keep = new Set<string>();
+    for (const p of await this.store.listByOwner(ownerId)) {
+      if (!p.updateWhenIdleSince) continue;
+      const behind = (!!pin && isBehind(p, pin)) || !!bundle?.behind(p);
+      if (behind && now - Date.parse(p.updateWhenIdleSince) < UPDATE_WHEN_IDLE_TTL_MS) keep.add(p.id);
+      else await this.store.update(p.id, { updateWhenIdleSince: null }).catch(() => undefined);
+    }
+    if (!keep.size) return [];
+    return (await this.startBulkUpdate(ownerId, pin, dwellMs, image, { bundle, only: keep, auto: true })).started;
   }
 
   /** Night auto-update summary: every pod of this owner that is behind the pin (eligible or not). */
+  /** When this pod's agent was asked to get ready for `pin` (latest ask), or null. */
+  private async updateRequestedAt(id: string, pin: string): Promise<number | null> {
+    const asks = (await this.store.listEvents(id).catch(() => [] as PodEvent[]))
+      .filter((e) => e.type === "update_requested" && e.meta?.pin === pin)
+      .map((e) => Date.parse(e.at));
+    return asks.length ? Math.max(...asks) : null;
+  }
+
+  /** A behind pod we may ask / update: running, not mid-update, auto-update on, not driven by T3. */
+  private readyCandidate(p: PodRecord): boolean {
+    return p.status === "running" && !p.updatingSince && p.autoUpdate !== "off" && !p.t3Control;
+  }
+
+  /** Ask the agents of behind pods the night run could not update to get ready — ONCE per target image.
+   * Returns the ids asked now. A pod already asked for this pin is left alone. */
+  async askBusyPodsToGetReady(ownerId: string, pin: string | null, skip: string[] = []): Promise<string[]> {
+    if (!pin) return [];
+    const asked: string[] = [];
+    for (const p of await this.podsBehind(ownerId, pin)) {
+      if (!this.readyCandidate(p) || skip.includes(p.id)) continue;
+      if (await this.updateRequestedAt(p.id, pin)) continue;
+      try {
+        await this.sendAgentInput(ownerId, p.id, p.agents?.[0] ?? "claude-code", UPDATE_READY_REQUEST);
+      } catch (e) {
+        this.log.warn("update_request_send_failed", { id: p.id, err: String(e) });
+        continue;
+      }
+      await this.emit(p, "update_requested", { pin });
+      asked.push(p.id);
+    }
+    return asked;
+  }
+
+  /** Update the behind pods whose agent said ready (its ready file is newer than our ask). Any time of
+   * day — the agent picked a safe point. Returns the ids started. */
+  async updateReadyPods(ownerId: string, pin: string | null, image: string, concurrency = BULK_UPDATE_CONCURRENCY): Promise<string[]> {
+    if (!pin) return [];
+    const ready: PodRecord[] = [];
+    const held = await this.updateHolds(ownerId);
+    for (const p of await this.podsBehind(ownerId, pin)) {
+      if (!this.readyCandidate(p) || held.has(p.id)) continue; // a ready agent is no reason to kill a held job
+      const askedAt = await this.updateRequestedAt(p.id, pin);
+      if (!askedAt) continue;
+      const r = await this.providerFor(p.provider)
+        .exec(p.id, ["sh", "-c", `stat -c %Y ${UPDATE_READY_FILE} 2>/dev/null || echo 0`])
+        .catch(() => null);
+      const readyAt = Number((r?.stdout ?? "0").trim()) * 1000;
+      if (readyAt > askedAt) ready.push(p);
+    }
+    if (!ready.length) return [];
+    for (const p of ready) await this.emit(p, "update_when_ready", { pin });
+    const ids = ready.map((p) => p.id);
+    await this.markUpdateQueue(ids);
+    void this.runIdleUpdateBatch(ownerId, ids, image, concurrency, async () => new Set<string>()); // auto, no same-night retry
+    return ids;
+  }
+
+  /** Names of the owner's pods updated because their agent said ready, since `sinceMs` (night email). */
+  async readyUpdatesSince(ownerId: string, sinceMs: number): Promise<string[]> {
+    const names: string[] = [];
+    for (const p of await this.listPods(ownerId)) {
+      const evs = await this.store.listEvents(p.id).catch(() => [] as PodEvent[]);
+      if (evs.some((e) => e.type === "update_when_ready" && Date.parse(e.at) > sinceMs)) names.push(p.name ?? p.id);
+    }
+    return names;
+  }
+
+  /** pod id → its first active update hold (`podway hold`, a running scheduled job). */
+  async updateHolds(ownerId: string): Promise<Map<string, UpdateHold>> {
+    const now = Date.now();
+    const out = new Map<string, UpdateHold>();
+    for (const l of await this.ownerLiveSignals(ownerId).catch(() => [])) {
+      const h = activeUpdateHold(l, now);
+      if (h) out.set(l.id, h);
+    }
+    return out;
+  }
+
   async podsBehind(ownerId: string, pin: string | null): Promise<PodRecord[]> {
     if (!pin) return [];
     return (await this.listPods(ownerId)).filter((p) => isBehind(p, pin));
@@ -2730,8 +3837,14 @@ export class PodService {
     image: string,
     concurrency = BULK_UPDATE_CONCURRENCY,
   ): Promise<{ started: string[] }> {
-    const slugs = await this.updatableIdlePods(ownerId, pin, dwellMs);
+    const reasons = await this.idleUpdateReasons(ownerId, pin, dwellMs);
+    const slugs = [...reasons.keys()];
     if (slugs.length === 0) return { started: [] };
+    // Record WHY each pod qualified before it is recreated (an old question is interrupted by design).
+    for (const [id, why] of reasons) {
+      const rec = await this.store.get(id).catch(() => null);
+      if (rec) await this.emit(rec, "night_update_reason", why).catch(() => undefined);
+    }
     // Mark the WHOLE batch queued before any of it starts — the same thing the admin API route does,
     // and it was missing here (owner report, 2026-09-07: "shows updating 5, but the 2 in Q are shown
     // as regular cards"). With concurrency 3, pods 4..N sat with no durable marker at all: their
@@ -2745,8 +3858,122 @@ export class PodService {
     // was N simultaneous Incus recreates on the box (a thundering herd at fleet scale). Detached so
     // the action returns immediately; each pod's row flips to "updating" only when its recreate
     // actually starts, so the cards roll through the waves honestly.
-    void this.runIdleUpdateBatch(ownerId, slugs, image, concurrency);
+    void this.runIdleUpdateBatch(ownerId, slugs, image, concurrency, this.stillIdle(ownerId, pin, dwellMs));
     return { started: slugs };
+  }
+
+  /** Idle pods a bundle update reaches: behind the bundle, NOT behind the pinned image (the image update
+   * takes those), under the same idle rules as the image update. One rule for the night run and the
+   * owner's bulk "Update idle pods" (bundle-only pods showed "Update available" but no bulk button). */
+  async idleBundlePods(ownerId: string, pin: string | null, dwellMs: number, behind: (p: PodRecord) => boolean): Promise<string[]> {
+    return [...(await this.idleUpdateReasons(ownerId, pin, dwellMs, (p) => !(pin && isBehind(p, pin)) && behind(p))).keys()];
+  }
+
+  /**
+   * Bundle auto-apply (fast-ship-loop D4, owner decision 2026-11-02): the current app bundle reaches IDLE
+   * pods under exactly the rules of the image auto-update (idleUpdateReasons: running, auto-update on, no
+   * T3, no update hold, idle for the dwell) and the same concurrency. A pod behind the pinned IMAGE is left
+   * to the image update (a new image already carries a bundle); `behind` decides the rest. Returns the ids
+   * it applied to; awaits the batch (a bundle switch takes seconds, not a recreate's minutes).
+   */
+  async applyBundleToIdlePods(
+    ownerId: string,
+    pin: string | null,
+    dwellMs: number,
+    bundle: BundleDelivery,
+    behind: (p: PodRecord) => boolean,
+    concurrency = BULK_UPDATE_CONCURRENCY,
+  ): Promise<string[]> {
+    return this.runBundleLanes(ownerId, await this.idleBundlePods(ownerId, pin, dwellMs, behind), bundle, concurrency, true);
+  }
+
+  /** The pods still eligible for an idle update right now — the same-night retry re-checks, so an agent that
+   * started working since the first try is never interrupted. */
+  private stillIdle(ownerId: string, pin: string | null, dwellMs: number): () => Promise<Set<string>> {
+    return async () => new Set((await this.idleUpdateReasons(ownerId, pin, dwellMs)).keys());
+  }
+
+  /** Switch these pods' bundles, `concurrency` at a time. Returns the ids that switched. */
+  private async runBundleLanes(ownerId: string, ids: string[], bundle: BundleDelivery, concurrency = BULK_UPDATE_CONCURRENCY, auto = false): Promise<string[]> {
+    const done: string[] = [];
+    let next = 0;
+    const lane = async (): Promise<void> => {
+      while (next < ids.length) {
+        const id = ids[next++]!;
+        // A bundle switch restarts pod-agent and pulls parts: it shares the box-wide ceiling with recreates.
+        await this.recreateGate.run(`bundle:${id}`, async () => {
+          if (auto && (await this.autoDeferred(ownerId, id, "bundle"))) return;
+          // The same per-pod guard as the owner's Update click: a pod already updating (an overlapping
+          // sweep, or a manual Update) is skipped, never switched twice (2026-11-04).
+          const rec = await this.claimBundleUpdate(ownerId, id, bundle).catch((e) => {
+            this.log.warn("bundle_auto_apply_failed", { id, err: String(e) });
+            return null;
+          });
+          if (!rec) return;
+          // ponytail: no same-night retry for bundles (a switch is seconds; the next night retries it).
+          const r = await this.runBundleUpdate(ownerId, rec, id, bundle, auto ? { attempt: 1 } : undefined);
+          if (r.ok) done.push(id);
+        });
+      }
+    };
+    await Promise.all(Array.from({ length: Math.max(1, Math.min(concurrency, ids.length)) }, () => lane()));
+    return done;
+  }
+
+  /**
+   * The box-health gate for one AUTOMATIC update (caller holds a recreateGate slot). Turns are taken one at a
+   * time, AUTO_RECREATE_GAP_MS apart, and only while the box has BOX_MIN_AVAIL_MB free and incusd answers
+   * within BOX_SLOW_API_MS. Unhealthy for BOX_HEALTH_MAX_WAIT_MS → this and every automatic update for
+   * AUTO_PAUSE_MS is deferred: a quiet `update_deferred` (reason box_busy) — no banner, no email, no
+   * same-night retry. Returns true when deferred. A provider with no hostHealth (self-host) is only staggered.
+   */
+  private async autoDeferred(ownerId: string, id: string, kind: "image" | "bundle"): Promise<boolean> {
+    const rec = await this.store.get(id).catch(() => null);
+    if (!rec || rec.ownerId !== ownerId) return false; // the update itself reports a missing pod
+    const turn = this.autoTurnChain.then(() => this.waitAutoTurn(this.providerFor(rec.provider)));
+    this.autoTurnChain = turn.catch(() => undefined);
+    const reason = await turn;
+    if (!reason) return false;
+    await this.clearUpdateQueue([id]);
+    await this.emit(rec, "update_deferred", { reason: "box_busy", error: reason, message: UNTOUCHED_MSG, touched: false, kind }).catch(
+      () => undefined,
+    );
+    return true;
+  }
+
+  /** null = go; otherwise why the box is not fit for an automatic update. */
+  private async waitAutoTurn(prov: SandboxProvider): Promise<string | null> {
+    const { gapMs = AUTO_RECREATE_GAP_MS, pollMs = 30_000, maxWaitMs = BOX_HEALTH_MAX_WAIT_MS } = this.config.autoGate ?? {};
+    if (this.autoPause && Date.now() < this.autoPause.until) return this.autoPause.reason;
+    const gap = this.lastAutoStart + gapMs - Date.now();
+    if (gap > 0) await new Promise((r) => setTimeout(r, gap));
+    const deadline = Date.now() + maxWaitMs;
+    for (;;) {
+      const bad = await this.boxUnhealthy(prov);
+      if (!bad) break;
+      if (Date.now() >= deadline) {
+        this.autoPause = { until: Date.now() + AUTO_PAUSE_MS, reason: bad };
+        this.log.warn("auto_update_paused_box_busy", { reason: bad, pauseMs: AUTO_PAUSE_MS });
+        return bad;
+      }
+      this.log.info("auto_update_waiting_box_busy", { reason: bad });
+      await new Promise((r) => setTimeout(r, pollMs));
+    }
+    this.lastAutoStart = Date.now();
+    return null;
+  }
+
+  private async boxUnhealthy(prov: SandboxProvider): Promise<string | null> {
+    if (!prov.hostHealth) return null;
+    const t0 = Date.now();
+    const h = await Promise.race([
+      prov.hostHealth().catch(() => null),
+      new Promise<null>((r) => setTimeout(() => r(null), BOX_SLOW_API_MS * 2).unref?.()),
+    ]);
+    const ms = Date.now() - t0;
+    if (!h || ms > BOX_SLOW_API_MS) return `the box answered slowly (${ms} ms)`;
+    if (h.availMb != null && h.availMb < BOX_MIN_AVAIL_MB) return `the box has ${h.availMb} MB free`;
+    return null;
   }
 
   /** Run a set of pod updates with a fixed concurrency cap. N worker "lanes" each pull the next pod
@@ -2758,14 +3985,35 @@ export class PodService {
     slugs: string[],
     image: string,
     concurrency: number,
+    /** Set = an AUTOMATIC run: failures are quiet, and pods that failed before they were stopped get ONE
+     * more try after the batch (when still eligible). 2026-11-30: 14 night updates died on an overloaded box. */
+    recheck?: () => Promise<Set<string>>,
   ): Promise<void> {
+    const retry = await this.runImageLanes(ownerId, slugs, image, concurrency, recheck ? { attempt: 1 } : undefined);
+    if (!recheck || !retry.length) return;
+    await new Promise((r) => setTimeout(r, this.config.autoUpdateRetryDelayMs ?? 10 * 60_000));
+    const eligible = await recheck().catch(() => new Set<string>());
+    const again = retry.filter((id) => eligible.has(id));
+    if (again.length) await this.runImageLanes(ownerId, again, image, concurrency, { attempt: 2 });
+  }
+
+  /** One pass of the lanes. Returns the pods whose automatic update failed before the pod was touched. */
+  private async runImageLanes(ownerId: string, slugs: string[], image: string, concurrency: number, auto?: AutoRun): Promise<string[]> {
+    // ponytail: one gate + one health read for the process = one box today; key both by provider at a 2nd box.
     let next = 0;
     const unreached = new Set(slugs);
+    const retry: string[] = [];
     const lane = async (): Promise<void> => {
       while (next < slugs.length) {
         const id = slugs[next++]!;
         try {
-          await this.applyPodImageUpdate(ownerId, id, image);
+          // Automatic: one slot for the WHOLE update (handoff, recreate, bundle), taken only on a healthy box.
+          const r = auto
+            ? await this.recreateGate.run(`auto-update:${id}`, async () =>
+                (await this.autoDeferred(ownerId, id, "image")) ? "deferred" : this.applyPodImageUpdate(ownerId, id, image, auto),
+              )
+            : await this.applyPodImageUpdate(ownerId, id, image);
+          if (r === "untouched") retry.push(id);
         } catch (e) {
           this.log.warn("bulk_update_pod_failed", { id, err: String(e) });
         } finally {
@@ -2783,6 +4031,7 @@ export class PodService {
       // stamp exists to prevent — so clear on every path, exactly as the admin route does.
       if (unreached.size) await this.clearUpdateQueue([...unreached]).catch(() => undefined);
     }
+    return retry;
   }
 
   /** Record that the owner has seen the post-create connect walkthrough, so it never
@@ -2905,6 +4154,14 @@ export class PodService {
     await this.store.update(id, { codexDevices: next });
   }
 
+  /** A Codex sign-in just finished: the confirmed-device list is self-reported and Codex (0.167) cannot list
+   * its pairings, so after a new login we can no longer vouch for it — clear it, and the Codex row shows only
+   * devices paired since (owner, 2026-11-11: "My desktop"/"My phone" survived a sign-out). */
+  async clearCodexDevices(ownerId: string, id: string): Promise<void> {
+    await this.owned(ownerId, id);
+    await this.store.update(id, { codexDevices: null });
+  }
+
   /** Forget a confirmed device (the owner unpaired it, or mislabelled it). */
   async forgetCodexDevice(ownerId: string, id: string, name: string): Promise<void> {
     const rec = await this.owned(ownerId, id);
@@ -2921,7 +4178,7 @@ export class PodService {
    * disagree about a pod at a single moment, and a fleet view would multiply it. */
   async podHealth(ownerId: string, id: string): Promise<PodHealth> {
     const rec = await this.owned(ownerId, id);
-    const h = await this.readHealth(rec);
+    const h = listedOnly(await this.readHealth(rec), rec.agents);
     return { ...h, agents: withAuthState(h.agents, rec.agentAuth, rec.t3Control) };
   }
 
@@ -2962,8 +4219,9 @@ export class PodService {
   /** Reconnect an agent whose login has EXPIRED: wipe the dead token and respawn the agent so its
    * boot takes the `/login` branch and prints a fresh device-auth URL — which the cockpit's existing
    * sign-in UI (authUrl + paste-code) then surfaces. Owner-scoped. */
-  async reconnectAgent(ownerId: string, id: string, agent: string): Promise<void> {
+  async reconnectAgent(ownerId: string, id: string, agent: string, codexLogin: "browser" | "device" = "browser"): Promise<void> {
     if (agent !== "claude-code" && agent !== "codex") throw new ControlError("unknown agent", "invalid");
+    if (codexLogin !== "browser" && codexLogin !== "device") throw new ControlError("unknown login kind", "invalid");
     const rec = await this.owned(ownerId, id);
     if (rec.status !== "running") throw new ControlError("the pod must be running to reconnect an agent", "invalid");
     // Preferred path for Claude: renew the login IN the running session. `/login` is a slash command,
@@ -2987,7 +4245,7 @@ export class PodService {
       const r = await this.providerFor(rec.provider).exec(id, [
         "bash",
         "-lc",
-        `curl -fsS -m 30 -X POST -H 'content-type: application/json' --data '{"agent":"${agent}"}' http://127.0.0.1:8080/agent/relogin`,
+        `curl -fsS -m 30 -X POST -H 'content-type: application/json' --data '{"agent":"${agent}","codexLogin":"${codexLogin}"}' http://127.0.0.1:8080/agent/relogin`,
       ]);
       if (reloginSucceeded(r.exitCode, r.stdout)) {
         await this.waitForAuthState(ownerId, id, agent, gotNewLogin, "show a new sign-in code");
@@ -3080,7 +4338,7 @@ export class PodService {
         .exec(id, [
           "bash",
           "-lc",
-          `su - dev -c "tmux capture-pane -t podway-setuptok -p -J" 2>/dev/null | grep -oE "https://claude.com/cai/oauth/authorize[^ ]+" | head -1`,
+          `su - dev -c "tmux capture-pane -t podway-setuptok -p -J" 2>/dev/null | grep -oE "https://claude\\.(com/cai|ai)/oauth/authorize[^ ]+" | head -1`,
         ])
         .catch(() => null);
       const url = r?.stdout?.trim();
@@ -3319,6 +4577,12 @@ export class PodService {
   private recreateGate = new AdmissionGate(GLOBAL_RECREATE_LIMIT, (event, detail) =>
     this.log.info(event, detail),
   );
+  /** Automatic starts take turns: one at a time, AUTO_RECREATE_GAP_MS apart, only on a healthy box. */
+  private autoTurnChain: Promise<unknown> = Promise.resolve();
+  private lastAutoStart = 0;
+  private autoPause: { until: number; reason: string } | null = null;
+  /** reconcileStuckUpdates: per pod, when it was last tried, how often, and whether a try is running. */
+  private hungRecovery = new Map<string, { at: number; n: number; busy: boolean }>();
 
   private liveSignalsInFlight = new Map<string, Promise<PodLiveSignals[]>>();
 
@@ -3464,9 +4728,11 @@ export class PodService {
             // A SHORT budget: this is a user-facing poll, not a background sweep. A probe that
             // cannot answer in 3s reports the pod unknown rather than holding a lane for 30.
             probed++;
-            const h = await prov.podHealth(p.id, { timeoutMs: DASHBOARD_PROBE_MS });
+            const h = listedOnly(await prov.podHealth(p.id, { timeoutMs: DASHBOARD_PROBE_MS }), p.agents);
             this.liveProbeBreaker.delete(p.id); // answered — closed, from the FIRST success
-            const critical = h.issues.find((x) => x.severity === "critical" && !x.agent) ?? null;
+            // An agent's own startup job is never the owner's red flag (alerts option B) — even from an
+            // older bundle that still reports it as critical.
+            const critical = h.issues.find((x) => x.severity === "critical" && !x.agent && !agentJobOf(x.id)) ?? null;
             // Preview truth: healthz.appListening is the cheap path (new images). On an
             // image that predates it, fall back to the METRICS app.listening probe — the
             // SAME source the cockpit's preview card uses (getPodAppListening → podMetrics),
@@ -3487,12 +4753,14 @@ export class PodService {
               agentStatus: h.agentStatus ?? null,
               codexStatus: h.codexStatus ?? null,
               agentWaitingFor: h.agentWaitingFor ?? null,
+              agentBackgroundTasks: typeof h.agentBackgroundTasks === "number" ? h.agentBackgroundTasks : 0,
               memPressurePct: typeof h.memPressurePct === "number" ? h.memPressurePct : 0,
               setupProgress: h.setupProgress ?? null,
               // HONEST activity (newest transcript entry), not idleMs noise. Null only when even the
               // transcript read finds nothing (fresh pod) → client falls back to server-rendered lastActiveAt.
               agentIdleMs: activityMs,
-              agents: withAuthState(h.agents.map((a) => ({ id: a.id, authed: a.authed, loginExpired: a.loginExpired ?? false, needsReauth: a.needsReauth ?? false, expiresAt: a.expiresAt ?? null, authUrl: a.authUrl ?? null, authState: a.authState })), p.agentAuth, p.t3Control),
+              ...(h.updateHolds ? { updateHolds: h.updateHolds } : {}),
+              agents: withAuthState(h.agents.map((a) => ({ id: a.id, authed: a.authed, loginExpired: a.loginExpired ?? false, needsReauth: a.needsReauth ?? false, expiresAt: a.expiresAt ?? null, authUrl: a.authUrl ?? null, authState: a.authState, plan: a.plan ?? null, rcState: a.rcState, rcCapable: a.rcCapable })), p.agentAuth, p.t3Control),
               appListening,
               secretRequests: typeof h.secretRequests === "number" ? h.secretRequests : null,
               criticalIssue: critical ? { title: critical.title, detail: critical.detail } : null,
@@ -3599,7 +4867,7 @@ export class PodService {
     const result = await provider.refreshConfig(id, {
       claudeFiles: payload.claudeFiles,
       permissions: payload.permissions,
-      relentless: { hold: rec.relentlessHold, wake: rec.relentlessWake, autopick: rec.relentlessAutopick ?? false },
+      relentless: relentlessSpec(rec),
     });
     // Record the delivered hash so the drift sweep treats the pod as in-sync (skip on a resolve
     // failure — we didn't actually deliver the current layer, so don't claim we did).
@@ -3620,7 +4888,12 @@ export class PodService {
    */
   private async resolveConfigPayload(
     rec: PodRecord,
+    opts: { cached?: boolean } = {},
   ): Promise<{ claudeFiles?: { guest_path: string; raw_value: string }[]; permissions?: unknown; hash: string | null }> {
+    // The claude files below drop pod-spec.json, so name/repo/agents don't reach them: env + hold do.
+    const key = `${rec.environmentName}\0${rec.relentlessHold ? 1 : 0}`;
+    const hit = this.configPayloadCache.get(key);
+    if (opts.cached && hit && Date.now() - hit.at < CONFIG_PAYLOAD_TTL_MS) return hit.payload;
     try {
       const envDir = path.join(this.config.environmentsRoot, rec.environmentName);
       const resolved = await resolveWithConfig(envDir);
@@ -3635,7 +4908,9 @@ export class PodService {
         relentlessHold: rec.relentlessHold, // the relentless rule + skill follow the switch
       });
       const claudeFiles = files.filter((f) => f.guest_path.startsWith("/etc/podway/claude/"));
-      return { claudeFiles, permissions, hash: configLayerHash(claudeFiles, permissions) };
+      const payload = { claudeFiles, permissions, hash: configLayerHash(claudeFiles, permissions) };
+      this.configPayloadCache.set(key, { at: Date.now(), payload }); // a fresh resolve also refreshes the cache
+      return payload;
     } catch (e) {
       this.log.warn("refresh_claude_layer_resolve_failed", { podId: rec.id, err: e });
       return { hash: null };
@@ -3658,7 +4933,7 @@ export class PodService {
    */
   private async reconcileConfigDrift(rec: PodRecord, prov: SandboxProvider): Promise<void> {
     if (typeof prov.refreshConfig !== "function") return;
-    const payload = await this.resolveConfigPayload(rec);
+    const payload = await this.resolveConfigPayload(rec, { cached: true });
     if (!payload.hash) return; // env didn't resolve — nothing trustworthy to compare
     if (payload.hash === rec.configHash) return; // in sync
     if (rec.configHash === null) {
@@ -3674,7 +4949,7 @@ export class PodService {
     const result = await prov.refreshConfig(rec.id, {
       claudeFiles: payload.claudeFiles,
       permissions: payload.permissions,
-      relentless: { hold: rec.relentlessHold, wake: rec.relentlessWake, autopick: rec.relentlessAutopick ?? false },
+      relentless: relentlessSpec(rec),
     });
     // Only record the new hash once the layer was actually delivered; a false record would suppress
     // future retries. `refreshed:false` (image predates the in-pod script) still DELIVERED the bytes,
@@ -3735,13 +5010,15 @@ export class PodService {
     await this.store.update(id, { status: "destroying" });
     // Free the pod's T3 Connect env slot while the machine is still alive to exec (best-effort).
     await this.t3UnlinkOnDestroy(rec, id).catch(() => undefined);
-    try {
-      await this.providerFor(rec.provider).destroy(id);
-    } catch (e) {
-      // Leave the row in "destroying" rather than resurrecting a broken pod;
-      // a retry of destroy is idempotent.
-      throw e;
-    }
+    // Retry once: a teardown racing the pod's own stop/start can fail half-way (Incus deleted the root disk
+    // but kept the instance record, 2026-11-23); a second DELETE of that half-deleted instance succeeds.
+    // A failure after the retry leaves the row "destroying" (never resurrected) and destroy is idempotent.
+    const prov = this.providerFor(rec.provider);
+    await prov.destroy(id).catch(async (e) => {
+      this.log.warn("destroy_retry", { podId: id, err: (e as Error).message });
+      await new Promise((r) => setTimeout(r, DESTROY_RETRY_MS));
+      await prov.destroy(id);
+    });
     // Emit BEFORE deleting the row: this closes the pod's final awake interval,
     // and it's the one event most likely to be wanted after the pod is gone
     // (what did this actually cost?). pod_events has no FK, so it survives.
@@ -3813,6 +5090,134 @@ export class PodService {
    * asleep and picks the image up on its next wake — we never wake one to update it.
    */
   /**
+   * App bundle update (fast-ship-loop D4): switch a running pod to `bundle` without recreating it. On
+   * success the pod row records the bundle it now runs; any outcome is an event. A provider without bundle
+   * support (self-host) answers `unsupported`, and the caller offers the image update instead.
+   */
+  async applyPodBundle(ownerId: string, id: string, bundle: BundleDelivery): Promise<BundleApplyResult> {
+    const rec = await this.owned(ownerId, id);
+    const prov = this.providerFor(rec.provider);
+    if (!prov.applyBundle) return { ok: false, reason: "unsupported", detail: "this provider has no bundle updates" };
+    const r = await prov.applyBundle(id, bundle);
+    if (r.ok) {
+      await this.store.update(id, { bundleId: r.bundleId });
+      await this.emit(rec, "bundle_applied", { bundle: r.bundleId, pushedParts: r.pushedParts });
+    } else {
+      await this.emit(rec, "bundle_failed", { bundle: bundle.id, reason: r.reason, detail: r.detail });
+    }
+    return r;
+  }
+
+  /** Put the current app bundle on a just-provisioned pod whose image's own bundle is behind it (the same
+   * bundleBehind rule as the Quick update, via latestBundleFor). Same switch + events as applyPodBundle
+   * (bundle_applied / bundle_failed; the provider switches back when pod-agent does not return), without the
+   * update progress view. Takes the bundle claim so no other bundle path switches the pod meanwhile. A
+   * failure leaves the pod running on its image's files, offering the Quick update. Never throws. Self-host
+   * (local provider) has no bundles: skipped. */
+  private async bundleNewPod(id: string): Promise<void> {
+    if (!this.config.latestBundleFor || this.bundleClaims.has(id)) return;
+    this.bundleClaims.add(id);
+    try {
+      const rec = await this.store.get(id);
+      if (!rec || rec.status !== "running" || rec.updatingSince || rec.provider === "local") return;
+      const b = await this.config.latestBundleFor(rec);
+      if (!b) return;
+      const r = await this.applyPodBundle(rec.ownerId, id, b);
+      this.log.info("new_pod_bundle", { podId: id, bundle: b.id, ok: r.ok, ...(r.ok ? {} : { reason: r.reason }) });
+    } catch (e) {
+      this.log.warn("new_pod_bundle_failed", { podId: id, err: String(e) });
+    } finally {
+      this.bundleClaims.delete(id);
+    }
+  }
+
+  /**
+   * The owner's Update click when only the app bundle is behind (fast-ship-loop D4): the same progress
+   * fields and events as an image update (updatingSince → `updated` / `update_failed`), so the cockpit's
+   * progress view and its failure line need no second path. Returns at once; the switch runs detached.
+   */
+  async startPodBundleUpdate(ownerId: string, id: string, bundle: BundleDelivery): Promise<void> {
+    const rec = await this.claimBundleUpdate(ownerId, id, bundle);
+    if (!rec) throw new Error("This pod is already updating.");
+    void this.recreateGate.run(`bundle:${id}`, () => this.runBundleUpdate(ownerId, rec, id, bundle), { bypass: true });
+  }
+
+  /** Mark a bundle update in flight, or return null when the pod is ALREADY updating (image or bundle).
+   * Every bundle path (the Update click, the night run, the admin route) takes this, so two can never
+   * switch one pod at once. ponytail: read-then-write on one gateway process; a DB compare-and-swap
+   * (like claimProvisioning) if bundle updates ever run from more than one process. */
+  private async claimBundleUpdate(ownerId: string, id: string, bundle: BundleDelivery): Promise<PodRecord | null> {
+    // Synchronous check-and-add first: the row read below is async, so two sweeps could both see "not
+    // updating" before either writes. The row check then covers an image update already in flight.
+    if (this.bundleClaims.has(id)) return null;
+    this.bundleClaims.add(id);
+    try {
+      const rec = await this.owned(ownerId, id);
+      if (rec.updatingSince) {
+        this.bundleClaims.delete(id);
+        return null;
+      }
+      await this.store.update(id, {
+        updatingSince: new Date().toISOString(),
+        maintenanceKind: "update",
+        ...this.opStartPatch("quick", "handoff"),
+        updateQueuedSince: null,
+        updateWhenIdleSince: null,
+      });
+      await this.emit(rec, "update_started", { to: bundle.id, kind: "bundle" });
+      return rec;
+    } catch (e) {
+      this.bundleClaims.delete(id);
+      throw e;
+    }
+  }
+
+  /** Run a claimed bundle update to the end: the switch, then clear the in-flight flag and emit
+   * `updated` / `update_failed` (the cockpit's progress and failure line). Never rejects. */
+  private async runBundleUpdate(ownerId: string, rec: PodRecord, id: string, bundle: BundleDelivery, auto?: AutoRun): Promise<BundleApplyResult> {
+    // The switch restarts the pod-agent, which ends the agent's background tasks (a server it started):
+    // hand off first, like an image update, so the agent notes them and starts them again (owner, 2026-11-11).
+    const handoff = await requestHandoff({ provider: this.providerFor(rec.provider), podId: id, log: this.log }).catch(
+      (e) => ({ written: [], outcome: "skipped" as const, reason: String(e) }),
+    );
+    await this.opStep(id, "handoff", handoff.outcome === "written" ? "done" : "skipped", handoff.reason);
+    await this.opStep(id, "switch", "active");
+    const r = await this.applyPodBundle(ownerId, id, bundle).catch(
+      (e): BundleApplyResult => ({ ok: false, reason: "failed", detail: String(e) }),
+    );
+    await this.opDrain(id);
+    await this.store.update(id, { updatingSince: null, updateStage: null, maintenanceKind: null }).catch(() => undefined);
+    this.bundleClaims.delete(id);
+    if (r.ok) await this.opFinish(id, "ok");
+    else
+      await this.opFinish(
+        id,
+        r.reason === "rolled_back" ? "rolled_back" : "failed",
+        r.reason === "rolled_back"
+          ? "The new version did not start, so your pod went back to the version it had."
+          : r.reason === "refused"
+            ? `The update could not start: ${r.detail}`
+            : "The update did not finish.",
+      );
+    if (r.ok) {
+      await this.emit(rec, "updated", { from: rec.bundleId ?? null, to: r.bundleId, kind: "bundle" });
+    } else {
+      const message =
+        r.reason === "rolled_back"
+          ? "The new version did not start, so your pod went back to the version it had."
+          : r.reason === "refused"
+            ? UNTOUCHED_MSG
+            : "The update did not finish. If the pod misbehaves, click Update again.";
+      const meta = { error: r.reason === "refused" ? r.detail : message, message, kind: "bundle", reason: r.reason, touched: r.reason !== "refused" };
+      if (auto) {
+        await this.emit(rec, "update_deferred", { ...meta, attempt: auto.attempt });
+        await this.checkAutoUpdateStreak(rec, meta.error);
+      } else await this.emit(rec, "update_failed", meta);
+    }
+    return r;
+  }
+
+  /**
    * Start an image update and RETURN IMMEDIATELY. The recreate takes minutes
    * (stop → recreate → boot → re-push spec → agent ready); awaiting it inside a
    * server action held Next's action queue, which blocked every navigation in
@@ -3829,29 +5234,46 @@ export class PodService {
     await this.markUpdateStarted(rec, id, image);
     // Detached on purpose: no await. Failures land as an update_failed event AND
     // clear the in-flight flag, so the UI reports them instead of the caller.
-    void this.runPodImageUpdate(rec, id, image).catch((e) => this.clearUpdateFailure(rec, id, e));
+    void this.runPodImageUpdate(rec, id, image, "bypass").catch((e) => this.clearUpdateFailure(rec, id, e));
   }
 
   /** Flag the row "updating" (the render source of truth) + emit update_started. */
   private async markUpdateStarted(rec: PodRecord, id: string, image: string): Promise<void> {
     await this.store.update(id, {
       updatingSince: new Date().toISOString(),
-      updateStage: "starting",
       maintenanceKind: "update",
+      // The hand-off is the FIRST step; this used to write "starting" (step 4) and then "handoff",
+      // so every update's progress jumped backwards (honest-pod-progress).
+      ...this.opStartPatch("update", rec.status === "running" ? "handoff" : "stop"),
       // This pod's turn has come: it is updating now, not waiting. Cleared HERE rather than in
       // the batch loop, so it is cleared on every path into an update — a single pod's Update
       // button included — and a stale "queued" badge cannot outlive the thing it describes.
       updateQueuedSince: null,
+      updateWhenIdleSince: null,
     });
     await this.emit(rec, "update_started", { to: image });
   }
 
-  /** On a failed recreate: clear the in-flight flag and emit update_failed so the UI reports it. */
-  private async clearUpdateFailure(rec: PodRecord, id: string, e: unknown): Promise<void> {
+  /** On a failed recreate: clear the in-flight flag and record it — `update_failed` (the owner's click, the
+   * cockpit reports it) or, for an automatic run, a quiet `update_deferred`. Returns whether the pod was
+   * touched (the provider reached its stop step); an untouched pod still runs its old version. */
+  private async clearUpdateFailure(
+    rec: PodRecord,
+    id: string,
+    e: unknown,
+    outcome: OperationOutcome = "failed",
+    auto?: AutoRun,
+  ): Promise<"touched" | "untouched"> {
     this.log.error("update_pod_image_failed", { podId: id, err: e });
+    await this.opDrain(id);
+    // Touched = the provider reported a stage (its first is "stopping"). None → it failed before it stopped
+    // the pod (2026-11-30: `incus GET` timed out on an overloaded box). An interrupted (hung) update counts
+    // as touched: we cannot know how far it got.
+    const touched = this.updateStaged.delete(id) || outcome !== "failed";
     await this.store
       .update(id, { updatingSince: null, updateStage: null, maintenanceKind: null })
       .catch(() => undefined);
+    await this.opFinish(id, outcome, (e as Error)?.message ?? String(e));
     // A FAILED UPDATE MUST NOT LEAVE THE POD OFF. The update stops the pod before recreating it, so
     // anything that throws in between leaves a pod that WAS running powered down — and nothing else
     // ever turns it back on. That is strictly worse than not updating: the owner asked for a newer
@@ -3860,29 +5282,159 @@ export class PodService {
     //
     // Best-effort and never rethrows: this runs on the failure path, and a pod we could not restart
     // must still record the ORIGINAL failure rather than be masked by a second one.
-    if (rec.status === "running") {
+    // Only when the update got as far as stopping it: a wake on an overloaded box can time out too, and
+    // that must not read as "the pod is off" for a pod that never stopped.
+    let off = false;
+    if (rec.status === "running" && touched) {
       try {
         const info = await this.providerFor(rec.provider).wake(id);
         await this.store.update(id, { status: info.status }).catch(() => undefined);
         this.log.info("update_failure_pod_restarted", { podId: id, status: info.status });
       } catch (restartErr) {
+        off = true;
         this.log.error("update_failure_pod_restart_failed", { podId: id, err: restartErr });
       }
     }
-    await this.emit(rec, "update_failed", { error: (e as Error)?.message ?? String(e) });
+    const error = (e as Error)?.message ?? String(e);
+    const message = !touched
+      ? UNTOUCHED_MSG
+      : off
+        ? "The update did not finish and the pod did not start again. Restart it from Settings."
+        : "The update did not finish. Your pod started again on the version it had.";
+    if (auto) await this.emit(rec, "update_deferred", { error, message, touched, attempt: auto.attempt });
+    else await this.emit(rec, "update_failed", { error, message, touched });
+    if (off) this.recheckLeftOff(rec, error);
+    else if (auto) await this.checkAutoUpdateStreak(rec, error);
+    return touched ? "touched" : "untouched";
+  }
+
+  /** Automatic updates of this pod failed on 3 separate nights with no success since → tell the owner. */
+  private async checkAutoUpdateStreak(rec: PodRecord, error: string): Promise<void> {
+    const events = await this.store.listEvents(rec.id).catch(() => [] as PodEvent[]);
+    const lastOk = Math.max(0, ...events.filter((x) => x.type === "updated").map((x) => Date.parse(x.at)));
+    const fails = events
+      .filter((x) => x.type === "update_deferred" && x.meta?.reason !== "box_busy" && Date.parse(x.at) > lastOk)
+      .map((x) => Date.parse(x.at))
+      .sort((a, b) => a - b);
+    // A "night" = failures within 12 h of the first of them (the same-night retry can cross midnight UTC).
+    let nights = 0;
+    let start = -Infinity;
+    for (const t of fails) if (t - start > 12 * 3600_000) (nights++, (start = t));
+    if (nights >= 3) await this.tellOwnerAboutUpdate(rec, "update-keeps-failing", error, true);
+  }
+
+  /** The restart after a failed update threw — but a busy box often brings the pod up minutes later, or the
+   * update itself finished (2026-12-01: 12 "did not start again" emails, every pod running). Look again
+   * after `leftOffRecheckMs`; tell the owner only if the provider says it is not running or its agent is
+   * unreachable. Can't ask the provider → no email. ponytail: an in-process timer; a gateway restart in
+   * the window drops the email (the cockpit still shows the failure). */
+  private recheckLeftOff(rec: PodRecord, error: string): void {
+    const t = setTimeout(() => {
+      void (async () => {
+        const prov = this.providerFor(rec.provider);
+        let up: boolean;
+        try {
+          const info = await prov.getPod(rec.id);
+          up = info.status === "running" && (await prov.agentReady(rec.id).catch(() => false));
+          if (up) await this.store.update(rec.id, { status: "running" }).catch(() => undefined);
+        } catch (err) {
+          this.log.warn("update_left_off_recheck_failed", { podId: rec.id, err });
+          return;
+        }
+        if (up) return this.log.info("update_left_off_recovered", { podId: rec.id });
+        await this.tellOwnerAboutUpdate(rec, "update-left-pod-off", error, false);
+      })().catch(() => undefined);
+    }, this.config.leftOffRecheckMs ?? 10 * 60_000);
+    t.unref?.();
+  }
+
+  /** In flight: two concurrent failure paths for one pod (the hung-update sweep runs twice) must not both send. */
+  private readonly updateNotifying = new Set<string>();
+
+  /** One `update_attention` event + one owner email per pod and issue per 24 h (like agent_stuck). */
+  private async tellOwnerAboutUpdate(rec: PodRecord, issue: UpdateIssue, error: string, oldVersion: boolean): Promise<void> {
+    const key = `${rec.id} ${issue}`;
+    if (this.updateNotifying.has(key)) return;
+    this.updateNotifying.add(key);
+    try {
+      const now = Date.now();
+      const events = await this.store.listEvents(rec.id).catch(() => null);
+      if (!events) return; // can't check the 24 h gate → don't risk a repeat email
+      if (events.some((x) => x.type === "update_attention" && x.meta?.issue === issue && now - Date.parse(x.at) < 24 * 3600_000)) return;
+      await this.emit(rec, "update_attention", { issue, error });
+      this.log.warn("update_owner_told", { podId: rec.id, issue });
+      await this.config.onUpdateNeedsOwner?.(rec, { issue, oldVersion }).catch(() => undefined);
+    } finally {
+      this.updateNotifying.delete(key);
+    }
   }
 
   /** AWAITABLE image update — same as startPodImageUpdate but it does NOT detach the recreate, so a
    * caller (the bulk-update batch) can bound how many run at once. Its failure handling is identical,
    * so a failed pod never rejects this and never stalls the batch. */
-  private async applyPodImageUpdate(ownerId: string, id: string, image: string): Promise<void> {
+  private async applyPodImageUpdate(ownerId: string, id: string, image: string, auto?: AutoRun): Promise<"ok" | "touched" | "untouched"> {
     const rec = await this.owned(ownerId, id);
     await this.markUpdateStarted(rec, id, image);
     try {
-      await this.runPodImageUpdate(rec, id, image);
+      await this.runPodImageUpdate(rec, id, image, auto ? "held" : "queue");
+      return "ok";
     } catch (e) {
-      await this.clearUpdateFailure(rec, id, e);
+      return this.clearUpdateFailure(rec, id, e, "failed", auto);
     }
+  }
+
+  // ---- Pod operations: the ordered, forward-only step log the progress screen renders
+  // (honest-pod-progress). Writes are serialized per pod in call order, because provider stage
+  // reports arrive as sync fire-and-forget callbacks; each write re-reads the row and only moves the
+  // log forward (@podway/shared/pod-operation `advance`). ponytail: in-process chain; a DB
+  // compare-and-swap if operations ever run from two processes at once.
+  private readonly opChains = new Map<string, Promise<void>>();
+  /** Pods whose running image update reached a provider stage (the pod was touched). Cleared on finish/fail. */
+  private readonly updateStaged = new Set<string>();
+
+  private opWrite(id: string, fn: (rec: PodRecord) => Partial<PodRecord> | null): Promise<void> {
+    const prev = this.opChains.get(id) ?? Promise.resolve();
+    const next = prev.then(async () => {
+      const rec = await this.store.get(id);
+      const patch = rec ? fn(rec) : null;
+      if (patch) await this.store.update(id, patch);
+    }).catch((e) => this.log.warn("pod_operation_write_failed", { podId: id, err: String(e) }));
+    this.opChains.set(id, next);
+    return next;
+  }
+
+  /** Wait for every queued step write, so a finishing write cannot be overtaken by a late stage. */
+  private async opDrain(id: string): Promise<void> {
+    await this.opChains.get(id);
+  }
+
+  /** The row patch that opens an operation at its first step. */
+  private opStartPatch(kind: OperationKind, firstStep: string): Partial<PodRecord> {
+    const now = new Date().toISOString();
+    const operation = advanceOp(newOperation(randomUUID(), kind, now), firstStep, "active", now);
+    return { operation, updateStage: firstStep };
+  }
+
+  /** Open an operation only if none is open (the admin/batch image paths skip markUpdateStarted). */
+  private opEnsure(id: string, kind: OperationKind, firstStep: string): Promise<void> {
+    return this.opWrite(id, (rec) => (rec.operation && !rec.operation.finishedAt ? null : this.opStartPatch(kind, firstStep)));
+  }
+
+  private opStep(id: string, key: string, state: StepState, reason?: string): Promise<void> {
+    return this.opWrite(id, (rec) => {
+      const op = rec.operation;
+      if (!op || op.finishedAt) return null;
+      const next = advanceOp(op, key, state, new Date().toISOString(), reason);
+      return next === op ? null : { operation: next, updateStage: currentStepKey(next) };
+    });
+  }
+
+  private opFinish(id: string, outcome: OperationOutcome, reason?: string): Promise<void> {
+    return this.opWrite(id, (rec) => {
+      const op = rec.operation;
+      if (!op || op.finishedAt) return null;
+      return { operation: finishOp(op, outcome, new Date().toISOString(), reason) };
+    });
   }
 
   /** Whether an update is in flight for this pod, and the stage it's on — read
@@ -3893,23 +5445,44 @@ export class PodService {
   async podUpdateProgress(
     ownerId: string,
     id: string,
-  ): Promise<{ active: boolean; stage: string | null; startedAt: string | null; error: string | null }> {
+  ): Promise<{
+    active: boolean;
+    stage: string | null;
+    startedAt: string | null;
+    error: string | null;
+    operation?: PodRecord["operation"];
+    /** Out-of-memory kills in the last 24 h — the progress screen warns that steps can be slow. */
+    oomLast24h?: number;
+  }> {
     const rec = await this.owned(ownerId, id);
     if (rec.updatingSince) {
-      return { active: true, stage: rec.updateStage, startedAt: rec.updatingSince, error: null };
+      const since = Date.now() - 24 * 3600_000;
+      const oomLast24h = (await this.store.listEvents(id).catch(() => []))
+        .filter((e) => e.type === "oom_killed" && Date.parse(e.at) >= since).length;
+      return {
+        active: true,
+        stage: rec.updateStage,
+        startedAt: rec.updatingSince,
+        error: null,
+        operation: rec.operation ?? null,
+        oomLast24h,
+      };
     }
     // Not updating: surface the most recent update_failed (if any) so the cockpit
     // can show why the last attempt didn't take, even after a reload.
     const events = await this.store.listEvents(id);
     // Only if no update started or finished SINCE: a month-old failure was shown again after a later
-    // update succeeded (ogo.co.il growth, 2026-10-13).
-    const last = [...events].reverse().find((e) => e.type === "update_failed" || e.type === "updated" || e.type === "update_started");
-    const lastFailed = last?.type === "update_failed" ? last : undefined;
+    // update succeeded (ogo.co.il growth, 2026-10-13). A resize ends it too (the resize progress view reads
+    // this, and showed a night-update failure after a resize, 2026-11-30); a dismissed one stays gone.
+    const marks = new Set(["update_failed", "updated", "update_started", "resize_started", "resized"]);
+    const last = [...events].reverse().find((e) => marks.has(e.type));
+    const lastFailed = last?.type === "update_failed" && !last.dismissedAt ? last : undefined;
     return {
       active: false,
       stage: null,
       startedAt: null,
-      error: lastFailed ? ((lastFailed.meta?.error as string) ?? "Update failed") : null,
+      // Plain words only — the raw provider error stays in the event meta and the logs.
+      error: lastFailed ? updateFailureMessage(lastFailed.meta) : null,
     };
   }
 
@@ -3917,6 +5490,9 @@ export class PodService {
     rec: PodRecord,
     id: string,
     image: string,
+    /** recreateGate: wait for a slot, bypass the wait (the owner's single click; still counts), or the
+     * caller already holds one (an automatic lane). */
+    slot: "queue" | "bypass" | "held" = "queue",
   ): Promise<PodRecord> {
     const from = rec.imageDigest;
     // Same as suspend: the recreate kills the agent mid-task. Ask for a handoff before
@@ -3932,10 +5508,14 @@ export class PodService {
     // Cleared BEFORE the provider is touched, so even an update that FAILS cannot strand a pod
     // behind a stamp nobody clears. Deliberately NOT in resizePod(): a resize is not an update, and
     // a pod still waiting for its batch must keep the stamp.
-    await this.store
-      .update(id, { updateStage: "handoff", updateQueuedSince: null })
-      .catch(() => undefined);
-    await requestHandoff({ provider: this.providerFor(rec.provider), podId: id, log: this.log });
+    await this.store.update(id, { updateQueuedSince: null }).catch(() => undefined);
+    // Every image-update path reaches here, the admin API included (which never calls
+    // markUpdateStarted): open the operation if none is open yet.
+    await this.opEnsure(id, "update", rec.status === "running" ? "handoff" : "stop");
+    if (rec.status === "running") {
+      const handoff = await requestHandoff({ provider: this.providerFor(rec.provider), podId: id, log: this.log });
+      await this.opStep(id, "handoff", handoff.outcome === "written" ? "done" : "skipped", handoff.reason);
+    }
     // Resolve the env FRESH so the update delivers the CURRENT .claude layer
     // (skills/rules) to the pod — an update used to refresh only the image, so a
     // skill shipped after pod-creation never reached existing pods (2026-07-28).
@@ -3963,12 +5543,15 @@ export class PodService {
     } catch (e) {
       this.log.warn("update_claude_layer_resolve_failed", { podId: id, err: e });
     }
-    const info = await this.recreateGate.run(`update:${id}`, () => this.providerFor(rec.provider).updateImage(
+    const recreate = () => this.providerFor(rec.provider).updateImage(
       id,
       image,
       (stage) => {
-        // Persist the phase to the row (render truth) AND keep the event for audit.
-        void this.store.update(id, { updateStage: stage }).catch(() => undefined);
+        this.updateStaged.add(id);
+        // Persist the phase to the operation's step log (render truth; forward-only, serialized per
+        // pod) AND keep the event for audit.
+        const key = stepForProviderStage(stage);
+        if (key) void this.opStep(id, key, "active");
         void this.emit(rec, "update_stage", { stage });
       },
       // Pass the CURRENT display name so updateImage refreshes the preserved spec's podName from the
@@ -3980,9 +5563,10 @@ export class PodService {
         permissions,
         name: rec.name ?? null,
         agentAuth: rec.agentAuth ?? null,
-        relentless: { hold: rec.relentlessHold, wake: rec.relentlessWake, autopick: rec.relentlessAutopick ?? false },
+        relentless: relentlessSpec(rec),
       },
-    ));
+    );
+    const info = slot === "held" ? await recreate() : await this.recreateGate.run(`update:${id}`, recreate, { bypass: slot === "bypass" });
     const to = info.imageDigest ?? image.split("@")[1] ?? null;
     // The recreate just delivered this env's current layer — record its hash so the drift sweep
     // sees the pod as in-sync and doesn't redundantly re-deliver. Only when it resolved (null hash =
@@ -4000,6 +5584,9 @@ export class PodService {
     // healthy processes, where the very next attempt succeeds on a fresh one.
     const finish = {
       imageDigest: to,
+      // A new image boots on the bundle it carries (fast-ship-loop D4): any bundle applied earlier is gone.
+      // Set to the latest bundle below when it is applied right after the image.
+      bundleId: null as string | null,
       ...(cfgHash ? { configHash: cfgHash } : {}),
       machineId: info.machineId ?? rec.machineId,
       status: info.status,
@@ -4013,13 +5600,32 @@ export class PodService {
       // reconcile repopulates it once the greeter re-enables RC.
       sessionUrl: null,
     };
+    // The latest app bundle, right after the image (same operation, step "bundle"). A failed switch does
+    // not undo the image: the update still succeeds and the pod then offers the Quick update.
+    if (info.status === "running" && this.config.latestBundleFor) {
+      const b = await this.config.latestBundleFor({ ...rec, imageDigest: to, bundleId: null }).catch(() => null);
+      if (b) {
+        await this.store.update(id, { imageDigest: to, bundleId: null }).catch(() => undefined);
+        void this.opStep(id, "bundle", "active");
+        const r = await this.applyPodBundle(rec.ownerId, id, b).catch(
+          (e): BundleApplyResult => ({ ok: false, reason: "failed", detail: String(e) }),
+        );
+        await this.opStep(id, "bundle", r.ok ? "done" : "skipped", r.ok ? undefined : "the app files did not switch — Update again for them");
+        if (r.ok) finish.bundleId = r.bundleId;
+      } else {
+        await this.opStep(id, "bundle", "skipped", "already current");
+      }
+    }
     let updated: PodRecord;
+    await this.opDrain(id);
     try {
       updated = await this.store.update(id, finish);
     } catch (e) {
       this.log.warn("update_finish_write_failed_retrying", { podId: id, err: String(e) });
       updated = await this.store.update(id, finish);
     }
+    await this.opFinish(id, "ok");
+    this.updateStaged.delete(id);
     // Incus recreates the instance from a FRESH root fs on an image update, so
     // /etc/podway/secrets.env is gone — re-inject from the vault (DB is the source
     // of truth; the app reads secrets at start, and the post-update restart picks
@@ -4103,40 +5709,58 @@ export class PodService {
    * NEVER deletes an image that is in `protect` (e.g. the manifest's current) nor
    * one still referenced by a live pod's `imageDigest`; keeps the newest `keepRecent`
    * plus those. Returns the fingerprints it deleted so the caller can drop their
-   * manifest rows. No-op if no provider manages a base-image store.
+   * manifest rows. No-op if no provider manages a base-image store. Every box prunes its own store by the
+   * same rule (multi-box-us D7: each box holds a copy of every promoted image); the result is the union.
    */
   async pruneImages(opts: {
     keepRecent: number;
     protect: string[];
   }): Promise<{ deleted: string[]; kept: string[] }> {
-    const provs = [this.provider, ...Object.values(this.config.providers ?? {})];
-    const prov = provs.find((p) => p.listBaseImages && p.deleteBaseImage);
-    if (!prov?.listBaseImages || !prov.deleteBaseImage) return { deleted: [], kept: [] };
-
-    const images = (await prov.listBaseImages()).sort((a, b) =>
-      b.createdAt.localeCompare(a.createdAt),
-    );
+    const provs = new Set([this.provider, ...Object.values(this.config.providers ?? {})]);
     const referenced = new Set(
       (await this.store.list()).map((p) => p.imageDigest).filter((d): d is string => !!d),
     );
     const protect = new Set(opts.protect);
+    const deleted = new Set<string>();
     const keep = new Set<string>();
-    images.slice(0, Math.max(0, opts.keepRecent)).forEach((i) => keep.add(i.fingerprint));
-    for (const i of images) {
-      if (referenced.has(i.fingerprint) || protect.has(i.fingerprint)) keep.add(i.fingerprint);
-    }
-    const deleted: string[] = [];
-    for (const img of images) {
-      if (keep.has(img.fingerprint)) continue;
-      try {
-        await prov.deleteBaseImage(img.fingerprint);
-        deleted.push(img.fingerprint);
-      } catch (e) {
-        this.log.warn("image_prune_delete_failed", { fingerprint: img.fingerprint, err: e });
+    for (const prov of provs) {
+      if (!prov.listBaseImages || !prov.deleteBaseImage) continue;
+      const images = (await prov.listBaseImages()).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      const boxKeep = new Set(images.slice(0, Math.max(0, opts.keepRecent)).map((i) => i.fingerprint));
+      for (const i of images) {
+        if (referenced.has(i.fingerprint) || protect.has(i.fingerprint)) boxKeep.add(i.fingerprint);
+      }
+      boxKeep.forEach((f) => keep.add(f));
+      for (const img of images) {
+        if (boxKeep.has(img.fingerprint)) continue;
+        try {
+          await prov.deleteBaseImage(img.fingerprint);
+          deleted.add(img.fingerprint);
+        } catch (e) {
+          this.log.warn("image_prune_delete_failed", { fingerprint: img.fingerprint, err: e });
+        }
       }
     }
-    this.log.info("images_pruned", { deleted: deleted.length, kept: keep.size });
-    return { deleted, kept: [...keep] };
+    this.log.info("images_pruned", { deleted: deleted.size, kept: keep.size });
+    return { deleted: [...deleted], kept: [...keep] };
+  }
+
+  /** Activation milestones already recorded (or being recorded) by this process: skips the event read. */
+  private readonly milestones = new Set<string>();
+
+  /** Append an activation milestone event at most once per pod (activation funnel). Best-effort. */
+  private async recordOnce(rec: PodRecord, type: "app_opened" | "agent_first_message", meta?: Record<string, unknown>): Promise<void> {
+    const key = `${rec.id} ${type}`;
+    if (this.milestones.has(key)) return;
+    this.milestones.add(key);
+    const events = await this.store.listEvents(rec.id).catch(() => null);
+    if (!events) return void this.milestones.delete(key); // unknown → try again next time, never twice
+    if (!events.some((e) => e.type === type)) await this.emit(rec, type, meta);
+  }
+
+  /** The owner opened the pod's app from the dashboard (activation funnel). Owner-gated; once per pod. */
+  async recordAppOpened(ownerId: string, id: string): Promise<void> {
+    await this.recordOnce(await this.owned(ownerId, id), "app_opened");
   }
 
   /** Record that the pod's agent has logged in (onboarding milestone). Idempotent
@@ -4241,7 +5865,12 @@ export class PodService {
       throw new ControlError(`'${key}' is a reserved platform secret and cannot be set`, "invalid");
     }
     await this.config.secretVault.set(podId, key, value);
-    if (rec.status === "running") await this.pushSecrets(podId);
+    if (rec.status === "running") {
+      await this.pushSecrets(podId);
+      // Saving a requested key FULFILS the request: drop it from the pod's queue, so it can't come back
+      // if the value is later cleared. Best-effort — the pod already hides a request whose key is set.
+      await this.providerFor(rec.provider).removeSecretRequest(podId, key).catch(() => undefined);
+    }
   }
 
   /** Decrypt and return ONE app secret value for the OWNER's cockpit reveal.
@@ -4435,6 +6064,9 @@ export class PodService {
     // exist yet, and the worker is the authority that flips it to running or
     // error. Never let a reconcile (e.g. from listPods) clobber it.
     if (record.status === "provisioning") return record;
+    // A pod being deleted is destroy()'s to own: its teardown force-stops the VM, and a reconcile
+    // reading that as "suspended" (or worse, "crashed" → restart) resurrected a deleted pod.
+    if (record.status === "destroying") return record;
     const prov = this.providerFor(record.provider);
     const info = await prov.getPod(id);
     const status = await this.liveStatus(id, info.status, prov);
@@ -4474,7 +6106,9 @@ export class PodService {
       // no push, so PULL it from /healthz here. Idempotent, so in cloud this is harmless
       // belt-and-suspenders (recordAuthed/recordAuthUrl no-op once set).
       const health = await prov.podHealth(id).catch(() => null);
-      const agent = health?.agents?.[0];
+      // Onboarding follows the pod's LISTED primary (agents[0]), not the pod-side window order: after a
+      // set-up switch to Codex the pod still runs its unsigned Claude first (switchAgent).
+      const agent = health?.agents?.find((a) => a.id === record?.agents?.[0]) ?? health?.agents?.[0];
       // Persist the Claude login's hard expiry for the reminder sweep (login-expiry-reminders): the
       // sweep reads the DB hourly instead of probing every pod. Written only when it changed.
       const claude = health?.agents?.find((a) => a.id === "claude-code");
@@ -4532,7 +6166,9 @@ export class PodService {
     if (status === "running") {
       await this.bestEffort("ingest_repairs", record.id, () => this.ingestRepairs(record, prov));
       await this.exchangeFetchMemory(record, prov).catch(() => undefined);
+      await this.exchangeSecretPushes(record, prov).catch(() => undefined);
       await this.exchangeMessages(record, prov).catch(() => undefined);
+      await this.exchangeChat(record, prov).catch((e) => this.log.warn("chat_exchange_failed", { podId: record.id, err: (e as Error).message }));
       await this.collectReports(record, prov).catch(() => undefined);
       // Auto-sync the config layer if the env drifted from what this pod last received — the
       // reconcile hook that replaces the manual "Sync config" button (best-effort; see the method).
@@ -4548,7 +6184,17 @@ export class PodService {
       await this.bestEffort("reinject_secrets", record.id, () => this.reinjectSecretsIfMissing(record, prov));
     }
 
+    // Our own update/resize stops and starts the machine. Reporting that as "suspended" / "back online"
+    // made the timeline lie (twice, from concurrent reconciles, 2026-11-04); the operation owns the
+    // status until it finishes (honest-pod-progress).
+    if (status !== record.status && record.updatingSince) return record;
     if (status !== record.status) {
+      // Re-read before writing: `record` is seconds old (the provider + agent calls above), and a Delete
+      // that landed meanwhile must win. The QA "Delete does not delete" (2026-11-23): a reconcile that read
+      // "waking" saw destroy's force-stopped VM and wrote "suspended" over "destroying".
+      // ponytail: read-then-write, not a CAS; the window is now one round-trip instead of seconds.
+      const current = await this.store.get(id);
+      if (!current || current.status === "destroying") return current ?? record;
       // On a real TRANSITION (wake/boot) push unconditionally: a secret set while the pod slept has
       // never reached it, so the file can exist and still be stale — a existence check would miss
       // that. This is kept ALONGSIDE the self-heal above, not replaced by it; deleting it broke
@@ -4563,9 +6209,40 @@ export class PodService {
       if (status === "running" || status === "suspended") {
         await this.emit(record, status, { reason: "reconciled", from: record.status });
       }
-      return this.store.update(id, { status });
+      const updated = await this.store.update(id, { status });
+      // running → stopped that nobody asked for (sleep() writes "suspended" itself, and updates return above):
+      // the machine died. The box's OOM killer stopped ogo.co.il prod and the sweep only relabelled it
+      // "suspended" — 77 minutes down, no alert (2026-11-15). Start it again and tell the operator.
+      if (record.status === "running" && status === "suspended") return this.reviveCrashed(updated, prov);
+      return updated;
     }
     return record;
+  }
+
+  /** podId → start times of crash restarts in the last hour. In memory: a gateway restart forgets them,
+   * which costs at most one extra restart round per pod. */
+  private readonly crashRestarts = new Map<string, number[]>();
+
+  /** A pod that stopped on its own: start it again, at most CRASH_RESTARTS_PER_HOUR times an hour (a pod
+   * that keeps dying, e.g. on a box out of memory, must not be thrown back at it forever), and alert. */
+  private async reviveCrashed(rec: PodRecord, prov: SandboxProvider, now = Date.now()): Promise<PodRecord> {
+    const recent = (this.crashRestarts.get(rec.id) ?? []).filter((t) => now - t < 3_600_000);
+    const restart = recent.length < CRASH_RESTARTS_PER_HOUR;
+    this.log.error("pod_crashed", { podId: rec.id, restart, restartsLastHour: recent.length });
+    await this.emit(rec, "pod_crashed", { restarted: restart }).catch(() => undefined);
+    let out = rec;
+    if (restart) {
+      try {
+        await prov.wake(rec.id);
+        recent.push(now);
+        out = await this.store.update(rec.id, { status: "waking" });
+      } catch (e) {
+        this.log.error("pod_crash_restart_failed", { podId: rec.id, err: (e as Error).message });
+      }
+    }
+    this.crashRestarts.set(rec.id, recent);
+    await this.config.onPodCrashed?.(rec, { restarted: out.status === "waking", restartsLastHour: recent.length }).catch(() => undefined);
+    return out;
   }
 
   /** Fly "started" only means the machine is on; hold "waking" until the
@@ -4595,18 +6272,118 @@ export class PodService {
       const since = this.unresponsiveSince.get(rec.id) ?? now;
       this.unresponsiveSince.set(rec.id, since);
       const minutes = Math.round((now - since) / 60_000);
-      if (now - since < UNRESPONSIVE_MS || this.unresponsiveAlerted.has(rec.id)) return;
-      this.unresponsiveAlerted.add(rec.id);
-      this.log.error("pod_unresponsive", { podId: rec.id, minutes });
-      await this.emit(rec, "pod_unresponsive", { minutes }).catch(() => undefined);
-      await this.config.onPodUnresponsive?.(rec, { minutes, recovered: false }).catch(() => undefined);
+      if (now - since < UNRESPONSIVE_MS) return;
+      if (!this.unresponsiveAlerted.has(rec.id)) {
+        this.unresponsiveAlerted.add(rec.id);
+        this.log.error("pod_unresponsive", { podId: rec.id, minutes });
+        await this.emit(rec, "pod_unresponsive", { minutes }).catch(() => undefined);
+        const autoRestart = !!this.providerFor(rec.provider).forceRestart;
+        await this.config.onPodUnresponsive?.(rec, { minutes, recovered: false, autoRestart }).catch(() => undefined);
+      }
+      await this.recoverFrozen(rec, since, now);
       return;
     }
+    const since = this.unresponsiveSince.get(rec.id);
     this.unresponsiveSince.delete(rec.id);
+    this.frozenNotRestarted.delete(rec.id);
     if (this.unresponsiveAlerted.delete(rec.id) && live === "running") {
       await this.emit(rec, "pod_responsive_again", {}).catch(() => undefined);
-      await this.config.onPodUnresponsive?.(rec, { minutes: 0, recovered: true }).catch(() => undefined);
+      const minutes = since === undefined ? 0 : Math.round((now - since) / 60_000);
+      const autoRestart = !!this.providerFor(rec.provider).forceRestart;
+      await this.config.onPodUnresponsive?.(rec, { minutes, recovered: true, autoRestart }).catch(() => undefined);
     }
+  }
+
+  /** pod id → when Podway last force-restarted it (frozen-pod recovery). In-memory: a gateway restart re-arms it. */
+  private readonly frozenRestartAt = new Map<string, number>();
+  private readonly frozenRestarting = new Set<string>();
+  /**
+   * Frozen 10 min (VM running, agent silent): ONE forced restart, on a healthy box only, inside the global
+   * recreate ceiling, at most once per pod per 2 h. Many pods frozen at once means the box itself is sick (an
+   * incusd outage) — then nothing is restarted. Still frozen 10 min after the restart → the owner is told
+   * (once per 24 h). 2026-12-01: a pod sat frozen on "Resuming…" for an hour until ops restarted it by hand.
+   */
+  private async recoverFrozen(rec: PodRecord, since: number, now: number): Promise<void> {
+    const prov = this.providerFor(rec.provider);
+    if (!prov.forceRestart) return; // self-host without restart: report only
+    const last = this.frozenRestartAt.get(rec.id);
+    if (last !== undefined && last >= since && now - last >= UNRESPONSIVE_MS) await this.tellFrozen(rec);
+    if (this.frozenRestarting.has(rec.id)) return;
+    if (last !== undefined && now - last < FROZEN_RESTART_EVERY_MS) {
+      // Frozen AGAIN within 2 h of the last restart: no second restart, so nobody would hear of it otherwise.
+      if (last < since) await this.tellNotRestarted(rec, "it froze again less than 2 h after Podway restarted it");
+      return;
+    }
+    const frozen = [...this.unresponsiveSince.values()].filter((t) => now - t >= UNRESPONSIVE_MS).length;
+    if (frozen >= FROZEN_BOX_SUSPECT) {
+      this.log.warn("frozen_restart_skipped_box", { podId: rec.id, frozen });
+      await this.tellNotRestarted(rec, `${frozen} pods are frozen at once, so the box itself looks sick`);
+      return;
+    }
+    const bad = await this.boxUnhealthy(prov);
+    if (bad) {
+      this.log.warn("frozen_restart_skipped_box", { podId: rec.id, reason: bad });
+      await this.tellNotRestarted(rec, `the box is unhealthy (${bad})`);
+      return;
+    }
+    this.frozenRestarting.add(rec.id);
+    // Detached: the gate may queue it behind updates, and reconcile must not wait for that.
+    void this.recreateGate
+      .run(`frozen-restart:${rec.id}`, async () => {
+        this.frozenRestartAt.set(rec.id, Date.now()); // counted even if it fails: never a restart loop
+        await prov.forceRestart!(rec.id);
+        this.log.warn("pod_auto_restarted", { podId: rec.id });
+        await this.emit(rec, "pod_auto_restarted", {}).catch(() => undefined);
+        await this.config.onPodFrozen?.(rec, { stage: "restarted" }).catch(() => undefined);
+      })
+      .catch((e) => this.log.error("pod_auto_restart_failed", { podId: rec.id, err: String(e) }))
+      .finally(() => this.frozenRestarting.delete(rec.id));
+  }
+
+  /** Pods told "frozen and not restarted" this freeze (cleared when it answers): once per freeze, not per sweep. */
+  private readonly frozenNotRestarted = new Set<string>();
+  private async tellNotRestarted(rec: PodRecord, reason: string): Promise<void> {
+    if (this.frozenNotRestarted.has(rec.id)) return;
+    this.frozenNotRestarted.add(rec.id);
+    await this.config.onPodFrozen?.(rec, { stage: "not-restarted", reason }).catch(() => undefined);
+  }
+
+  /**
+   * One ops alert per pod per problem per 24 h (ops-alert-noise, 2026-12-02): true = none went out for
+   * `key` in the last 24 h, and this one is now recorded as an `ops_alert` event. Durable, so a gateway
+   * restart or a problem that flaps on and off does not page again. Unknown pod / unreadable events → true.
+   */
+  async opsAlertOnce(podId: string, key: string, now = Date.now()): Promise<boolean> {
+    const rec = await this.store.get(podId).catch(() => null);
+    if (!rec) return true;
+    const events = await this.store.listEvents(podId).catch(() => [] as PodEvent[]);
+    if (events.some((e) => e.type === "ops_alert" && e.meta?.key === key && now - Date.parse(e.at) < OPS_ALERT_EVERY_MS)) return false;
+    await this.emit(rec, "ops_alert", { key });
+    return true;
+  }
+
+  /**
+   * Custom-domain uptime (domain-uptime.ts): record `uptime_down` / `uptime_up` on the pod's timeline. For a
+   * down event, true = no emailed `uptime_down` for this pod in the last 24 h, so the caller emails the owner
+   * (recorded as meta.emailed — durable across deploys, like agent_stuck). Unreadable events → false (never
+   * risk a repeat email); unknown pod → false.
+   */
+  async uptimeEvent(podId: string, type: "uptime_down" | "uptime_up", meta: Record<string, unknown>, now = Date.now()): Promise<boolean> {
+    const rec = await this.store.get(podId).catch(() => null);
+    if (!rec) return false;
+    if (type === "uptime_up") return void (await this.emit(rec, type, meta)), false;
+    const events = await this.store.listEvents(podId).catch(() => null);
+    const email = !!events && !events.some((e) => e.type === "uptime_down" && e.meta?.emailed && now - Date.parse(e.at) < 24 * 3600_000);
+    await this.emit(rec, "uptime_down", { ...meta, emailed: email });
+    return email;
+  }
+
+  private async tellFrozen(rec: PodRecord): Promise<void> {
+    const events = await this.store.listEvents(rec.id).catch(() => [] as PodEvent[]);
+    if (events.some((x) => x.type === "pod_still_unresponsive" && Date.now() - Date.parse(x.at) < 24 * 3600_000)) return;
+    this.log.error("pod_still_unresponsive", { podId: rec.id });
+    await this.emit(rec, "pod_still_unresponsive", {});
+    await this.config.onPodFrozen?.(rec, { stage: "still-frozen" }).catch(() => undefined);
   }
 
   private async liveStatus(
@@ -4630,7 +6407,7 @@ export class PodService {
     for (const r of await this.store.list()) {
       if (woken.length >= maxPerSweep) break;
       if (r.keepAwake) continue;
-      if (r.status !== "suspended") continue;
+      if (r.status !== "suspended" || r.updatingSince) continue;
       if (now - Date.parse(r.lastActiveAt) < dormantMs) continue;
       try {
         await this.providerFor(r.provider).wake(r.id);
@@ -4723,6 +6500,12 @@ export const FREE_POD_IDLE_MS = 60 * 24 * 60 * 60_000;
 /** Idle = BOTH signals agree: no client traffic since `lastActiveAt` (terminal/preview) AND no agent turn
  * (`agentIdleMs`, the session-file age). An unknown agent signal (null) never counts as idle — when in
  * doubt, keep the pod running. */
+/** The pod's first update hold still in force at `now`, or null. The pod-agent already drops expired
+ * and dead-pid holds; the `until` check here covers a cached signal that outlived its hold. */
+export function activeUpdateHold(l: Pick<PodLiveSignals, "updateHolds"> | undefined, now: number): UpdateHold | null {
+  return l?.updateHolds?.find((h) => Date.parse(h.until) > now) ?? null;
+}
+
 export function freePodIdle(lastActiveAt: string, agentIdleMs: number | null, now: number, idleMs: number): boolean {
   if (agentIdleMs == null) return false;
   return now - Date.parse(lastActiveAt) >= idleMs && agentIdleMs >= idleMs;

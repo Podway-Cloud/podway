@@ -13,7 +13,7 @@ export function GET() {
 
   const body = `# Podway
 
-> Podway gives Claude Code a persistent cloud computer with project files, services, automation, skills, and a live URL.
+> Podway gives you a private cloud computer (a pod) that runs 24/7. Host a ready-made open-source app on it, which Podway installs and maintains, or give Claude Code or Codex a persistent computer with project files, services, automation, skills, and a live URL.
 
 Use these public docs for product behavior and user-facing instructions. Some Podway capabilities are still limited or experimental; pages say so where relevant.
 

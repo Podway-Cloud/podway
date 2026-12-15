@@ -1,0 +1,34 @@
+# LibreChat app config (https://www.librechat.ai/docs/configuration/librechat_yaml). Models come from
+# OpenRouter with the owner's own key. OPENROUTER_KEY is set by compose.yaml: the pod's OPENROUTER_API_KEY,
+# or `user_provided` when it is empty, so LibreChat asks for the key in the chat screen instead.
+# (LibreChat treats a variable literally named OPENROUTER_API_KEY as an OpenAI override, hence the rename.)
+version: 1.3.17
+cache: true
+# With modelSpecs present, LibreChat hides the model list unless modelSelect is on: the picker then offered
+# only Claude Haiku 5.5 (scratch pod, 2026-11-16). On, it lists every OpenRouter model, with search.
+interface:
+  modelSelect: true
+registration:
+  socialLogins: []
+endpoints:
+  custom:
+    - name: "OpenRouter"
+      apiKey: "${OPENROUTER_KEY}"
+      baseURL: "https://openrouter.ai/api/v1"
+      models:
+        default: ["anthropic/claude-haiku-5.5"]
+        fetch: true
+      titleConvo: true
+      titleModel: "anthropic/claude-haiku-5.5"
+      dropParams: ["stop"]
+      modelDisplayLabel: "OpenRouter"
+# A new chat starts on Claude Haiku 5.5 (cheap, fast); people can still pick any OpenRouter model.
+modelSpecs:
+  list:
+    - name: "claude-haiku-5.5"
+      label: "Claude Haiku 5.5"
+      softDefault: true
+      group: "OpenRouter"
+      preset:
+        endpoint: "OpenRouter"
+        model: "anthropic/claude-haiku-5.5"

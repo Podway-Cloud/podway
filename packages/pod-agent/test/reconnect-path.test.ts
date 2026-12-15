@@ -29,6 +29,7 @@ import { AgentServer } from "../src/server.js";
 const servers: AgentServer[] = [];
 const tmpDirs: string[] = [];
 afterEach(async () => {
+  delete process.env.PODWAY_CLAUDE_BIN;
   for (const s of servers.splice(0)) await s.close().catch(() => undefined);
   for (const d of tmpDirs.splice(0)) fs.rmSync(d, { recursive: true, force: true });
 });
@@ -58,9 +59,9 @@ if [ "$1" = "/login" ] || [ "$1" = "login" ]; then
   echo "Browser didn't open? Use the url below to sign in (c to copy)"
   printf '%s\\n' "https://claude.com/cai/oauth/authorize?code=true&client_id=9d1c250a-e61b-44d9-88"
   printf '%s\\n' "ed-5944d1962f5e&response_type=code&redirect_uri=https%%3A%%2F%%2Fplatform.claude.co"
-  printf '%s\\n' "m%%2Foauth%%2Fcode%%2Fcallback&scope=org%%3Acreate_api_key&code_challenge=abc123"
+  printf '%s\\n' "m%%2Foauth%%2Fcode%%2Fcallback&scope=org%%3Acreate_api_key&code_challenge=abc123abc123abc123abc123abc123abc123abc123a"
   # the final row is SHORT and PADDED — the shape that used to lose &state=
-  printf '%s      \\n' "&state=zzz999"
+  printf '%s      \\n' "&state=zzz999zzz999zzz999zzz999zzz999zzz999zzz9999"
   echo "   Paste code here if prompted >"
   read -r code
   printf '{"claudeAiOauth":{"accessToken":"new","refreshToken":"new","refreshTokenExpiresAt":%s}}' \\
@@ -104,6 +105,7 @@ describe("the reconnect path, end to end", () => {
     );
     fakeClaude(dir, credPath);
     process.env.PATH = `${dir}:${process.env.PATH}`;
+    process.env.PODWAY_CLAUDE_BIN = `${dir}/claude`; // pods start the image's claude, not PATH
 
     const session = uniq();
     const server = new AgentServer({
@@ -136,7 +138,7 @@ describe("the reconnect path, end to end", () => {
     }
     expect(url, "no sign-in URL was ever published").toBeTruthy();
     expect(url).toContain("redirect_uri=");
-    expect(url, "the padded final row was dropped — &state= is missing").toContain("&state=zzz999");
+    expect(url, "the padded final row was dropped — &state= is missing").toContain("&state=zzz999zzz999zzz999zzz999zzz999zzz999zzz9999");
     expect(url).not.toMatch(/\s/);
 
     // 4 + 5. a code posted to /agent/input must reach the window that is asking

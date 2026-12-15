@@ -1,0 +1,7 @@
+# Dashy per-app config for the shared app-admin engine (environments/_shared/app-admin).
+APP_PROJECT=dashy
+APP_SERVICE=dashy
+APP_IMAGE_VAR=DASHY_IMAGE
+APP_HEALTH_URL=http://localhost:3000/
+DB_TYPE=none
+APP_DATA_VOLUMES="data"

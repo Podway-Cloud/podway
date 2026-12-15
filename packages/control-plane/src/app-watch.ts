@@ -6,8 +6,10 @@
  * restart (it would not help), one email + agent message per day.
  *
  * Pure of I/O: every side effect is a dependency, so the rules are tested without a pod or a database.
- * ponytail: incident state is in memory, so a gateway restart during a long outage can send one more
- * "down" email; persist it (a pods column) if that ever annoys anyone.
+ * An open incident and the last disk warning are durable (pods.app_down_since / app_disk_warned_at): when
+ * they lived only in memory, each gateway deploy during a long outage restarted the app again and re-sent
+ * "down", and a full disk re-warned per deploy (2026-11-16). The failed-check count stays in memory (a
+ * restart between two checks only delays the action by one check).
  */
 
 export interface WatchedPod {
@@ -16,6 +18,10 @@ export interface WatchedPod {
   ownerId: string;
   /** The app's title, e.g. "Uptime Kuma". */
   app: string;
+  /** An open incident (the restart did not fix it) since this time — pods.app_down_since. */
+  downSince?: Date | null;
+  /** Last full-disk warning — pods.app_disk_warned_at. */
+  diskWarnedAt?: Date | null;
 }
 
 /** One check. `down` = the app is not serving (why, in plain words); `warn` = it serves, but act soon. */
@@ -34,6 +40,10 @@ export interface WatchEmail {
 
 export interface AppWatchDeps {
   listPods: () => Promise<WatchedPod[]>;
+  /** Persist an incident opening (a time) or closing (null). Absent = memory only. */
+  markDown?: (podId: string, since: Date | null) => Promise<void>;
+  /** Persist "disk warned at <at>" BEFORE the email; false = already warned within a day → skip. */
+  claimDiskWarn?: (podId: string, at: Date) => Promise<boolean>;
   check: (podId: string) => Promise<Health>;
   /** The safe fix: restart the app's containers (data volumes are kept). */
   restart: (podId: string) => Promise<void>;
@@ -74,22 +84,31 @@ export class AppWatchService {
     return { checked: pods.length, restarted };
   }
 
+  /** The app failed its last check (or an incident is open): automatic app updates wait. */
+  isDown(podId: string): boolean {
+    const s = this.state.get(podId);
+    return !!s && (s.fails > 0 || s.open);
+  }
+
   /** true when this check restarted the app. */
   private async checkOne(pod: WatchedPod): Promise<boolean> {
-    const s = this.state.get(pod.id) ?? { fails: 0, open: false, lastWarnAt: 0 };
+    // A fresh gateway starts from what the last one persisted.
+    const s = this.state.get(pod.id) ?? { fails: 0, open: !!pod.downSince, lastWarnAt: pod.diskWarnedAt?.getTime() ?? 0 };
     this.state.set(pod.id, s);
     const h = await this.deps.check(pod.id);
     const now = (this.deps.now ?? Date.now)();
 
     if (h.warn && now - s.lastWarnAt >= WARN_EVERY_MS) {
       s.lastWarnAt = now;
-      await this.notify(pod, `${pod.app} needs attention`, [`${h.warn}.`, "Nothing is down yet. Your AI admin is looking at it."],
+      if (!this.deps.claimDiskWarn || (await this.deps.claimDiskWarn(pod.id, new Date(now)).catch(() => true)))
+        await this.notify(pod, `${pod.app} needs attention`, [`${h.warn}.`, "Nothing is down yet. Your AI admin is looking at it."],
         `Podway health check: ${pod.app} — ${h.warn}. Nothing is down yet. Find what is using the space and fix it if it is safe; tell the owner what you did.`);
     }
 
     if (!h.down) {
       if (s.open) {
         s.open = false;
+        await this.deps.markDown?.(pod.id, null).catch(() => undefined);
         await this.notify(pod, `${pod.app} is back up`, [`${pod.app} is serving again.`, "Your AI admin has the details in your Claude chat."], null);
       }
       s.fails = 0;
@@ -105,6 +124,7 @@ export class AppWatchService {
     const back = !after.down;
     s.open = !back;
     if (back) s.fails = 0;
+    else await this.deps.markDown?.(pod.id, new Date(now)).catch(() => undefined);
     await this.notify(
       pod,
       back ? `${pod.app} was down — Podway restarted it` : `${pod.app} is down`,

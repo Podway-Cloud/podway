@@ -21,6 +21,7 @@ export type FetchOutcome =
   | "challenged" // bot-management interstitial; a human-ish gate, not an answer
   | "login" // content exists but requires a session we do not have
   | "timeout" // the rung didn't answer in time — TRANSIENT (slow/hung), not a refusal
+  | "error" // the rung's own machinery failed (e.g. the relay has no browser) — not the site's answer
   | "empty"; // transport fine, no content — usually a client-rendered shell
 
 export interface VerifyInput {

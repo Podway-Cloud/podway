@@ -1,23 +1,41 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { AlertTriangle, OctagonAlert } from "lucide-react";
+import { AlertTriangle, ArrowUpRight, OctagonAlert } from "lucide-react";
 import type { PodIssue } from "@podway/shared";
+import { Button } from "@/components/ui/button";
 import { getPodIssues } from "@/lib/actions";
+import { HEALTH_ISSUES_EVENT } from "@/lib/incident-cover";
+import { ownerCards } from "@/lib/owner-issues";
 
 /**
- * Pod-level health, shown ONLY when something is wrong.
+ * Pod-level health, shown ONLY when something needs the owner.
  *
  * Green is invisible on purpose: the cockpit's happy path is the agent-card stack,
  * and a permanent "all good" banner trains people to ignore the one place we will
  * later need them to look. The strip's presence IS the signal.
  *
- * Per-agent problems are deliberately not rendered here — they belong on that
- * agent's card, which already has a state machine for them. This carries what has
- * no other home: disk, session, scheduler, and "automatic repair gave up".
- * `info` issues stay out of the cockpit entirely; they live in the Admin list.
+ * Alerts option B (owner, 2026-11-15): only the owner WHITELIST in lib/owner-issues.ts reaches this
+ * strip — one plain sentence and one button per problem, never a CLI command. An agent's own
+ * background job is not here (the agent is messaged; Admin › Pod health shows a grey row).
  */
-export default function HealthStrip({ slug, running }: { slug: string; running: boolean }) {
+
+export default function HealthStrip({
+  slug,
+  running,
+  sessionUrl,
+  onResize,
+  onUpdate,
+}: {
+  slug: string;
+  running: boolean;
+  /** "Open in Claude" target; without one the app-down card offers the terminal. */
+  sessionUrl?: string | null;
+  /** Takes the owner to the resize control (the Settings tab). */
+  onResize?: () => void;
+  /** Takes the owner to Update (the Settings tab). */
+  onUpdate?: () => void;
+}) {
   const [issues, setIssues] = useState<PodIssue[]>([]);
 
   useEffect(() => {
@@ -28,7 +46,12 @@ export default function HealthStrip({ slug, running }: { slug: string; running: 
     let stop = false;
     const poll = () =>
       void getPodIssues(slug)
-        .then((i) => !stop && setIssues(i))
+        .then((i) => {
+          if (stop) return;
+          setIssues(i);
+          // The incident banner above hides a "restarted" notice this strip already covers (one card per process).
+          window.dispatchEvent(new CustomEvent(HEALTH_ISSUES_EVENT, { detail: i.map((x) => x.id) }));
+        })
         .catch(() => undefined);
     poll();
     const t = setInterval(poll, 20_000);
@@ -38,40 +61,45 @@ export default function HealthStrip({ slug, running }: { slug: string; running: 
     };
   }, [slug, running]);
 
-  // Only LIVE, pod-level, "not working right now" trouble stays pinned on the cockpit —
-  // unreachable/down, disk full, auto-repair gave up. Warn-level live issues are not
-  // "the pod is down", so they don't belong on the happy path; they remain in Admin ›
-  // Pod health. Past/recovered incidents (OOM, restarts) are the Activity tab's job, not
-  // this strip's. (Triage decision 2026-08-15: main cockpit = super-critical only.)
-  const shown = issues.filter((i) => i.severity === "critical" && !i.agent);
+  const shown = ownerCards(issues);
   if (shown.length === 0) return null;
 
-  const critical = true;
-
   return (
-    <div
-      role="status"
-      // Identifies the STRIP specifically. `[role=status]` is not enough: tab-dot.tsx uses the
-      // same role, so a pod with agent issues renders several live regions and a count of
-      // `[role=status]` silently measures the wrong thing (it hard-failed CI 2026-09-07).
-      data-testid="health-strip"
-      className={`flex flex-col gap-2 rounded-xl border px-4 py-3 ${
-        critical ? "border-destructive/50 bg-destructive/[0.06]" : "border-warning/50 bg-warning/[0.06]"
-      }`}
-    >
-      {shown.map((i) => (
-        <div key={i.id} className="flex items-start gap-2.5">
-          {i.severity === "critical" ? (
-            <OctagonAlert className="mt-0.5 size-4 shrink-0 text-destructive" />
-          ) : (
-            <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warning" />
-          )}
-          <div className="flex flex-col gap-0.5">
-            <span className="text-[13.5px] font-medium">{i.title}</span>
-            <span className="text-[12.5px] leading-relaxed text-muted-foreground">{i.detail}</span>
+    <div role="status" data-testid="health-strip" className="flex flex-col gap-2.5">
+      {shown.map((c) => {
+        const action = c.action === "claude" && !sessionUrl ? "terminal" : c.action;
+        return (
+          <div
+            key={c.id}
+            data-testid="owner-card"
+            className={`flex flex-col gap-2.5 rounded-xl border px-4 py-3 sm:flex-row sm:items-center ${
+              c.tone === "critical" ? "border-destructive/50 bg-destructive/[0.06]" : "border-warning/50 bg-warning/[0.06]"
+            }`}
+          >
+            <div className="flex flex-1 items-start gap-2.5">
+              {c.tone === "critical" ? (
+                <OctagonAlert className="mt-0.5 size-4 shrink-0 text-destructive" />
+              ) : (
+                <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warning" />
+              )}
+              <span className="text-[13.5px] leading-relaxed">{c.text}</span>
+            </div>
+            <div className="shrink-0 pl-6.5 sm:pl-0">
+              {action === "resize" || action === "update" ? (
+                <Button variant="outline" size="sm" onClick={action === "resize" ? onResize : onUpdate}>
+                  {action === "resize" ? "Resize…" : "Update…"}
+                </Button>
+              ) : (
+                <Button asChild size="sm">
+                  <a href={action === "claude" ? sessionUrl! : `/pods/${slug}`} target="_blank" rel="noopener">
+                    {action === "claude" ? "Open in Claude" : "Open terminal"} <ArrowUpRight />
+                  </a>
+                </Button>
+              )}
+            </div>
           </div>
-        </div>
-      ))}
+        );
+      })}
     </div>
   );
 }

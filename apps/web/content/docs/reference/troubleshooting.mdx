@@ -1,77 +1,68 @@
 ---
-title: Troubleshooting and limits
-description: Recover common Podway problems without learning the agent's internal commands.
+title: Troubleshooting
+description: What to do when your app, the AI, the preview, a service or a job stops working.
 ---
 
-Start by telling Claude what failed and what you expected. Claude can inspect the pod's live state,
-run Podway's diagnostics, read service logs, and apply supported safe repairs.
+{/* Sources (checked 2026-11-24): components/pod-cockpit.tsx Admin rows (Software, Pod health, Restart app on
+    app pods, Terminal, Suspend/Resume, Delete this pod; there is no "restart pod" button); app-watch.ts;
+    support address support@podway.io (site footer, Terms, billing and backups pages). */}
 
-> The preview stopped loading after the last change. Diagnose it, restore the app if safe, and tell
-> me what failed.
+First, tell the AI what broke and what you expected. It can run Podway's health check, read logs
+and apply safe fixes.
 
-> This morning's report never arrived. Check whether the job ran, preserve the evidence, and fix the
-> schedule if the cause is clear.
+> The preview stopped loading after the last change. Find out why and fix it if it's safe.
 
-You do not need to know the underlying diagnostic commands. The exceptions below cover cases where
-Claude itself cannot respond.
+The cases below are for when the AI can't help, or your pod has none.
 
-## Claude does not open from the app
+## My app is down (app pods)
 
-1. Open the pod in the Podway dashboard.
-2. Confirm the pod is running rather than suspended or updating.
-3. Check whether the Claude card asks you to finish sign-in.
-4. Resume or restart the pod if the dashboard recommends it, then choose **Open in Claude** again.
-5. Use the browser terminal only if the guided controls cannot recover the session.
+Podway checks the app every 5 minutes and restarts it if it stops. You get an email when that
+happens. If the app is still down:
 
-## The app link is blank or unavailable
+1. On the pod's **Admin** tab, choose **Restart app**. Your data is kept.
+2. Look at **Pod health** on the same tab. It runs Podway's health check and offers safe repairs.
+3. Still down? Email [support@podway.io](mailto:support@podway.io) with the pod's name.
 
-Ask Claude to check the application process, its recent logs, and the preview configuration. If
-Claude is unavailable too, confirm that the pod is running and inspect the health notices on its
-dashboard page.
+An app update that failed rolls itself back. See [Hosting an app](/docs/hosting-an-app).
 
-Managed Podway exposes one application preview per pod today. A self-hosted preview currently opens
-only from the Docker host.
+## The Claude app can't reach the pod
 
-## A worker or database disappeared
+1. Open the pod in the dashboard and check it is running, not suspended or updating.
+2. On the **Control** tab, finish or redo the sign-in if the Claude card asks for it (**Reconnect**).
+3. Choose **Open in Claude** again.
+4. Still stuck? Check **Pod health** on the **Admin** tab. To restart the whole pod, choose
+   **Suspend**, then **Resume**. Your files are kept.
 
-A process started for a quick test is not automatically permanent. Ask Claude to restore it, verify
-that it works, and mark it as a service that should return after a crash or pod restart.
+On a Claude Team or Enterprise plan, an Owner of your Claude organization must turn on Remote
+Control first ([details](/docs/getting-started#other-ways-to-connect)).
 
-Important local data must also live in the persistent workspace. If it was written only to temporary
-storage, it may not be recoverable after an update.
+## The sign-in page won't open
 
-## Scheduled work did not happen
+Your network may block claude.ai. Use [sign-in through your pod](/docs/getting-started#your-network-blocks-claudeai).
 
-Check whether the pod was suspended at the scheduled time. A stopped pod cannot work in the
-background. Daily work may catch up after a same-day resume, but a pod that must report on time needs
-to remain running.
+For Codex, the "site can't be reached" page is expected. Copy its address and paste it into
+Podway ([details](/docs/getting-started/connect-codex#2-sign-in-to-chatgpt)).
 
-Ask Claude to inspect the run history. Podway can distinguish a task that never started from one
-that started without reporting a result. A run interrupted by a pod restart is recorded but does not
-currently raise a stalled-run warning after the restart.
+## A worker or database disappeared after a restart
 
-## Claude cannot reach a website
+It was started by hand and not registered as a startup command. Ask the AI to bring it back and make
+it [start on every boot](/docs/automation/services-and-processes).
 
-Cloud datacenter access differs from access on your laptop. Ask Claude to use Podway's supported web
-research path and explain which source refused access. If the request is permitted and needs your
-normal network or signed-in browser, connect [Podway Relay](/docs/connectivity/web-access-and-relay).
+## A scheduled job didn't run
 
-Do not add an improvised VPN or proxy inside the pod. It may disappear on restart and can make the
-source of network traffic unclear.
+Check whether the pod was suspended at the time. Then ask the AI for the job's run history.
 
-## Before updating or deleting
+## The AI can't reach a website
 
-Commit and push valuable source changes. Export databases, uploads, generated reports, and other
-data you cannot recreate. Updating keeps the persistent workspace; deleting a pod removes it.
+The site probably blocks cloud servers. Ask the AI which source refused. If you are allowed to
+access it, [start Relay](/docs/connectivity/web-access-and-relay).
 
-## Current product limits
+## My pods were suspended
 
-- Podway is in private alpha and pod images may include breaking changes.
-- Suspending a pod stops Claude, schedules, services, and previews until the pod resumes.
-- A pod's persistent workspace is not an independent backup.
-- Specialist skills and prepared monitors vary by environment.
-- Managed previews currently expose one application endpoint per pod.
-- Self-hosted networking and preview behavior differ from the managed service.
+Check your email for a payment reminder. See [If a payment fails](/docs/billing/payment-failed).
 
-If a problem remains reproducible, report what you asked for, what happened, and any diagnosis Claude
-can provide. Remove secrets, private repository content, and authentication links before sharing it.
+## Reporting a problem
+
+If Podway itself misbehaves, ask the AI to report it. It sends a bug report with diagnostics, with
+secrets removed. Otherwise email [support@podway.io](mailto:support@podway.io). Say what you asked
+for and what happened, and name the pod. Leave out secrets and sign-in links.

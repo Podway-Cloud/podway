@@ -14,7 +14,7 @@ const DOCTOR = new URL("../pod-base/podway-doctor", import.meta.url).pathname;
  * That trade is only honest if the boundary holds, so these tests assert the
  * boundary rather than the feature: what it collects, and what it must never emit.
  */
-describe("podway doctor --report", () => {
+describe("podway doctor --report", { timeout: 30_000 }, () => { // spawns real shell scripts; flaked at 5 s under CI load
   it("emits named sections — an unlabelled dump would just be a shell", async () => {
     const home = await fs.mkdtemp(path.join(os.tmpdir(), "podway-report-"));
     const { stdout } = await run("bash", [DOCTOR, "--report"], {

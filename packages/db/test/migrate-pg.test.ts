@@ -57,6 +57,28 @@ describe.skipIf(!BASE)("migratePgUrl on real Postgres", () => {
         `select 1 from information_schema.columns where table_name='pods' and column_name='nonpayment_suspended_at'`,
       );
       expect(col.rowCount).toBe(1); // the 0062 column on pods
+
+      // 0088 (watch dedupe): nullable timestamps, so old gateway code keeps inserting rows without them.
+      const watch = await c.query<{ table_name: string; column_name: string; is_nullable: string; data_type: string }>(
+        `select table_name, column_name, is_nullable, data_type from information_schema.columns
+          where (table_name='pods' and column_name in ('app_down_since','app_disk_warned_at'))
+             or (table_name='custom_domains' and column_name='cert_warned_at') order by column_name`,
+      );
+      expect(watch.rows).toEqual([
+        { table_name: "pods", column_name: "app_disk_warned_at", is_nullable: "YES", data_type: "timestamp without time zone" },
+        { table_name: "pods", column_name: "app_down_since", is_nullable: "YES", data_type: "timestamp without time zone" },
+        { table_name: "custom_domains", column_name: "cert_warned_at", is_nullable: "YES", data_type: "timestamp without time zone" },
+      ]);
+
+      // 0089 (first-touch referrer + landing path): nullable text, old web code never writes them.
+      const ft = await c.query<{ column_name: string; is_nullable: string }>(
+        `select column_name, is_nullable from information_schema.columns
+          where table_name='user' and column_name in ('first_touch_referrer','first_touch_path') order by column_name`,
+      );
+      expect(ft.rows).toEqual([
+        { column_name: "first_touch_path", is_nullable: "YES" },
+        { column_name: "first_touch_referrer", is_nullable: "YES" },
+      ]);
     } finally {
       await c.end();
     }

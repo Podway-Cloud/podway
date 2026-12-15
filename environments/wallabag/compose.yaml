@@ -1,0 +1,48 @@
+# wallabag stack for an app-pod: the official image (nginx + php-fpm) with Postgres as a sidecar.
+# Docker's data-root is on the persistent /home/dev volume, so the named volumes survive a pod restart
+# AND an image update. `restart: unless-stopped` brings the stack back on every boot. DOMAIN_NAME is the
+# pod's preview URL, written into .env at first-boot setup.
+services:
+  db:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: wallabag
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      # NOT "wallabag": the image installs its schema (and first user) only when the wallabag database
+      # does not exist yet, so the sidecar must leave it to the app.
+      POSTGRES_DB: postgres
+    volumes: [ "pg:/var/lib/postgresql/data" ]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U wallabag -d postgres"]
+      interval: 5s
+      retries: 15
+  wallabag:
+    image: ${WALLABAG_IMAGE}
+    restart: unless-stopped
+    depends_on:
+      db: { condition: service_healthy }
+    # The cockpit preview forwards ONLY port 3000 → map the image's nginx (:80) onto 3000.
+    ports: [ "3000:80" ]
+    volumes: [ "images:/var/www/wallabag/web/assets/images" ]
+    environment:
+      # The entrypoint uses these superuser creds to create the database on first start. Its psql calls
+      # name no database (so they default to "wallabag", which does not exist yet): PGDATABASE fixes that.
+      POSTGRES_USER: wallabag
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      PGDATABASE: postgres
+      SYMFONY__ENV__DATABASE_DRIVER: pdo_pgsql
+      SYMFONY__ENV__DATABASE_HOST: db
+      SYMFONY__ENV__DATABASE_PORT: "5432"
+      SYMFONY__ENV__DATABASE_NAME: wallabag
+      SYMFONY__ENV__DATABASE_USER: wallabag
+      SYMFONY__ENV__DATABASE_PASSWORD: ${DB_PASSWORD}
+      SYMFONY__ENV__SECRET: ${SECRET_KEY}
+      SYMFONY__ENV__DOMAIN_NAME: ${MAIN_URL}
+      SYMFONY__ENV__SERVER_NAME: "wallabag"
+      # No public sign-up: the owner is the only user until they add others in the admin screen.
+      SYMFONY__ENV__FOSUSER_REGISTRATION: "false"
+      SYMFONY__ENV__FOSUSER_CONFIRMATION: "false"
+volumes:
+  pg: {}
+  images: {}

@@ -43,12 +43,18 @@ function sample(id: string, ownerId: string, over: Partial<PodRecord> = {}): Pod
     relentlessHold: true,
     relentlessWake: false,
     relentlessAutopick: false,
+    relentlessSettings: { schedule: { steps: [20, 60], afterLast: "stop", days: [1, 2], quiet: { from: "22:00", to: "08:00" }, tz: "Europe/Paris" }, questions: { mode: "asks", pickAfterMin: 10, asksAfterMin: 30 } },
     appWatch: true,
+    appAutoUpdate: true,
+    appUpdateCheckedAt: "2026-11-15T01:30:00.000Z",
+    badge: false,
+    bundleId: "0123456789abcdef",
     // Non-payment safety-net marker (migration 0062).
     nonpaymentSuspendedAt: "2026-01-02T03:04:05.000Z",
     claudeLoginExpiresAt: "2026-02-03T04:05:06.000Z",
     updatingSince: "2026-01-02T03:04:05.000Z",
     updateQueuedSince: "2026-01-02T02:00:00.000Z",
+    updateWhenIdleSince: "2026-01-02T02:30:00.000Z",
     maintenanceKind: "resize" as const,
     updateStage: "recreating",
     // T3 Code control (migration 0047) + account-connect (migration 0048).

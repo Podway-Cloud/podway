@@ -8,9 +8,9 @@ import { stripeConfigured, stripeLiveMode, DUNNING_GRACE_DAYS } from "@podway/co
 /** A pod status contributes to the RAM tally only while it's actually holding memory. */
 const ACTIVE = (status: string) => status !== "suspended" && status !== "error" && status !== "gone";
 
-/** The RAM budget a given user gets: higher once a card is on file (mirrors lib/account-limits). */
-function capFor(hasCard: boolean): number {
-  return hasCard ? CARDED_RAM_GB : ACCOUNT_RAM_GB;
+/** The RAM budget a given user gets: higher once a card or credit is on file (mirrors lib/account-limits). */
+function capFor(hasCard: boolean, creditCents = 0): number {
+  return hasCard || creditCents > 0 ? CARDED_RAM_GB : ACCOUNT_RAM_GB;
 }
 
 export interface BillingRow {
@@ -65,7 +65,7 @@ export async function listBillingOverview(): Promise<BillingRow[]> {
       const active = owned.filter((p) => ACTIVE(p.status));
       const usedGb = active.reduce((n, p) => n + (isPodSize(p.size) ? ramGbForSize(p.size) : 0), 0);
       const hasCard = acct?.hasCard ?? false;
-      const capGb = capFor(hasCard);
+      const capGb = capFor(hasCard, acct?.creditCents ?? 0);
       return {
         id: u.id,
         email: u.email,
@@ -174,7 +174,7 @@ export async function getUserBilling(id: string): Promise<UserBilling | null> {
     card,
     pods,
     usedGb,
-    capGb: capFor(account.hasCard),
+    capGb: capFor(account.hasCard, account.creditCents),
     invoices,
     lifetimeSpendCents,
     grants,

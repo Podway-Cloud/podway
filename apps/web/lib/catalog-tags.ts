@@ -2,9 +2,12 @@
 // server gallery and the client app grid/card. No server-only imports here — it's bundled to the client.
 import type { CatalogEntry } from "@/lib/environments";
 
+// Brand marks that are solid monochrome BLACK (no colored variant exists) — they need a light tile
+// to be visible on the dark card. Keyed by the logo filename set in each env's podway.yaml.
+export const DARK_LOGOS = new Set(["ghost.png", "umami.png", "vaultwarden.png", "kroki.png"]);
+
 // A curated set of human "proof point" labels for a few envs, used as the card's category when present.
 export const DASHBOARD_PROOF_POINTS: Record<string, readonly string[]> = {
-  "byo-project": ["Repo orientation", "Verified commands", "Testing and review skills"],
   "doc-qa": ["Public assistant", "Owner console", "Grounded citations"],
   "first-10-customers": ["Campaign page", "Private CRM", "Growth workflow"],
   "morning-ops-robot": ["Scheduled jobs", "Alerts", "Daily digest"],
@@ -27,6 +30,7 @@ export function displayTagsFor(entry: Pick<CatalogEntry, "tags">, variant: strin
 
 /** Up to two labels for the card's footer category (a curated set wins when present). */
 export function categoriesFor(entry: Pick<CatalogEntry, "name" | "tags">, variant: string): string[] {
+  if (variant === "workspace") return []; // Workspace cards carry no tag line (owner, 2026-10-17).
   return (DASHBOARD_PROOF_POINTS[entry.name] ?? displayTagsFor(entry, variant)).slice(0, 2);
 }
 

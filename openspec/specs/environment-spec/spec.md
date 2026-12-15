@@ -118,7 +118,7 @@ is set), so the user's own files and git status are never altered by podway.
 An environment SHALL declare `kind` (default `playbook`), one of `playbook | engine | app`, which
 places it in the create-a-pod catalog: `playbook` = a guided, outcome-driven engagement (the
 **Playbooks** tab); `engine` = an open-ended coding workspace (the **Workspaces** tab); `app` = a
-self-hosted OSS app Podway deploys AND keeps updated for the user (the **Apps** tab — e.g. n8n).
+self-hosted OSS app Podway deploys AND keeps updated for the user (the **Apps** tab — e.g. Baserow).
 An unmarked env stays a `playbook` so it remains a launchable tile.
 
 #### Scenario: Kind selects the catalog tab
@@ -144,6 +144,24 @@ makes no sense.
 
 - **WHEN** the launch form renders for an env with `byoRepo: true`
 - **THEN** the connect-GitHub → select-repo picker SHALL be shown
+
+### Requirement: An environment can open any public GitHub project by link
+
+An environment MAY declare `publicRepo` (default false). Its launch form SHALL ask for a link to a
+GitHub project (no GitHub account), check that it is a public project (the form as the owner types,
+and launchPod again as the trust boundary; a GitHub rate limit or outage does not block — the clone
+decides), and the pod SHALL clone it like an environment's own `repo` (plain https, no token, so the
+agent can change files but cannot push). `public-project` ("Any public GitHub project") sets it;
+`byo-project` is shown as "Your own project" (2026-10-25: its GitHub repo is optional). Both cards carry no tag line. (Owner, 2026-10-17.)
+
+#### Scenario: A pasted public link
+- **WHEN** the owner pastes `https://github.com/withastro/astro` on a `publicRepo` env
+- **THEN** the form SHALL confirm "withastro/astro — public project, found", and the pod spec SHALL carry
+  `repo: { url: "https://github.com/withastro/astro.git" }` and no `githubRepo`
+
+#### Scenario: Not a public project
+- **WHEN** the link is not a GitHub project, does not exist, or is private
+- **THEN** the form SHALL say so in plain words and Next/launch SHALL be refused
 
 ### Requirement: Environment declares required pod capabilities
 
@@ -274,12 +292,23 @@ environment that emits no markers behaves exactly as before. Markers SHALL NOT c
 
 #### Scenario: An app environment declares its own milestones
 
-- **WHEN** the n8n environment's setup emits `podway-progress: Pulling n8n…`, then
-  `podway-progress: Starting the database…`, then `podway-progress: n8n is live`
+- **WHEN** the Baserow environment's setup emits `podway-progress: Pulling baserow…`, then
+  `podway-progress: Starting the database…`, then `podway-progress: baserow is live`
 - **THEN** those messages SHALL be the milestones surfaced during that pod's onboarding, with no
-  n8n-specific code in the platform
+  Baserow-specific code in the platform
 
 #### Scenario: Emitting markers is optional
 
 - **WHEN** an environment defines no `podway-progress:` markers
 - **THEN** it SHALL resolve and run unchanged, and its onboarding SHALL show the default progress copy
+
+### Requirement: The Next.js starter is shown as "Start from scratch"
+
+The `nextjs-starter` environment SHALL appear in the catalog and on its Name it screen as "Start from
+scratch" with the description "A new web app for Claude to build", and its default pod name SHALL be "my
+web app" (create-wizard-v1). Its manifest title stays "Next.js Starter", because pod cards show it as the
+pod's type. The override lives in one place (`apps/web/lib/app-catalog.ts` `catalogCopy`).
+
+#### Scenario: The catalog card
+- **WHEN** a user opens the create catalog
+- **THEN** the nextjs-starter card reads "Start from scratch — A new web app for Claude to build"

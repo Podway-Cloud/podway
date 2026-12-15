@@ -35,6 +35,7 @@ describe("cloudflare-oauth", () => {
     const scope = p.get("scope") ?? "";
     expect(scope).toContain("dns.write");
     expect(scope).toContain("zone.read");
+    expect(scope).not.toContain("openid"); // the Cloudflare client rejects it (invalid_scope, 2026-11-30)
   });
 
   it("makes a PKCE pair: challenge is base64url and differs from the verifier", () => {
@@ -55,7 +56,7 @@ describe("cloudflare-oauth", () => {
         return { status: 200, ok: true, json: async () => ({ access_token: "at-123", refresh_token: "rt-should-be-ignored" }) } as unknown as Response;
       }),
     );
-    const token = await oauth.exchangeCodeForToken({
+    const { accessToken: token } = await oauth.exchangeCodeForToken({
       code: "code9",
       redirectUri: "https://podway.io/api/cloudflare/oauth/callback",
       verifier: "verf",

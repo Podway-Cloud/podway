@@ -1,4 +1,4 @@
-import type { PodResources, MetricsSnapshot, BoxStats, PodAgentState, PodIssue } from "@podway/shared";
+import type { PodResources, MetricsSnapshot, BoxStats, PodAgentState, PodIssue, PodUsageNow } from "@podway/shared";
 import type { BaseImage, CreatePodInput, ExecResult, PodInfo, UpdateStage } from "./types.js";
 
 /**
@@ -9,7 +9,9 @@ export interface SandboxProvider {
   createPod(input: CreatePodInput): Promise<PodInfo>;
   getPod(id: string): Promise<PodInfo>;
   listPods(filter?: { owner?: string }): Promise<PodInfo[]>;
-  exec(id: string, command: string[]): Promise<ExecResult>;
+  /** Run a command in the pod. `timeoutSecs` (default ~60 s on Incus) bounds how long the call WAITS for
+   * the result; a long job (an app upgrade) passes more. Local (docker exec) always waits to the end. */
+  exec(id: string, command: string[], opts?: { timeoutSecs?: number }): Promise<ExecResult>;
   sleep(id: string): Promise<PodInfo>;
   wake(id: string): Promise<PodInfo>;
   setKeepAwake(id: string, keepAwake: boolean): Promise<PodInfo>;
@@ -18,9 +20,11 @@ export interface SandboxProvider {
    * suspend — stop → reconfigure → start — so a running pod cold-restarts (the
    * agent resumes via `claude --continue`). Disk can only grow; callers pass the
    * high-water-mark diskGb. Providers that can't resize throw ProviderError
-   * "unsupported".
+   * "unsupported". `onStage` reports the same stage names as updateImage ("stopping", "resizing",
+   * "starting", "waiting for agent") and a running pod resolves only once its agent is ready
+   * (honest-pod-progress).
    */
-  resize(id: string, resources: PodResources): Promise<PodInfo>;
+  resize(id: string, resources: PodResources, onStage?: (stage: string) => void): Promise<PodInfo>;
   snapshot(id: string): Promise<{ snapshotId: string }>;
   destroy(id: string): Promise<void>;
   endpoint(id: string): Promise<string>;
@@ -39,6 +43,12 @@ export interface SandboxProvider {
   /** Host-level stats for the self-hosted box this provider runs (backoffice).
    * Optional — providers without a "box" concept (Fly) omit it. */
   boxStats?(): Promise<BoxStats>;
+  /** Cheap box-health read for the automatic-update gate: the host's measured MemAvailable (MB; null when
+   * the box publishes none or it is stale). Throws when the host API does not answer. Optional — a provider
+   * without it (LocalProvider, self-host) is never held back by the gate. */
+  hostHealth?(): Promise<{ availMb: number | null }>;
+  /** Power-cycle a frozen guest (`incus restart --force`). Optional: without it a frozen pod is only reported. */
+  forceRestart?(id: string): Promise<void>;
   /** Host-measured cumulative counters for one running VM (abuse watch): CPU time and bytes the VM
    * sent. Measured OUTSIDE the guest, so a pod cannot fake them. Null when unknown. Optional:
    * self-host (LocalProvider) has no abuse surface. */
@@ -102,7 +112,7 @@ export interface SandboxProvider {
        * with a perfectly valid token already in its secrets.env (owner report 2026-09-07). */
       agentAuth?: string | null;
       /** DB relentless switch — same verbatim-spec reasoning as `name`/`agentAuth`. */
-      relentless?: { hold: boolean; wake: boolean; autopick?: boolean };
+      relentless?: { hold: boolean; wake: boolean; autopick?: boolean; schedule?: unknown; questions?: unknown };
     },
   ): Promise<PodInfo>;
   /** Write the pod's app secrets to /etc/podway/secrets.env (0600, dev-owned) on
@@ -162,13 +172,19 @@ export interface SandboxProvider {
    * whether the in-pod refresh actually ran — an older image without the refresh script reports
    * `refreshed:false` + a `note`. Best-effort delivery: MUST NOT throw for a suspended/unreachable
    * pod. Optional + edition-symmetric (incus file-push + exec; local docker exec). */
+  /** App bundle update (fast-ship-loop D4): switch a RUNNING pod to an app bundle without recreating it —
+   * the pod fetches the archives from `bundle.baseUrl`, checks them against the sums sent over the
+   * provider's trusted channel, switches its `current` release, and restarts pod-agent; if pod-agent does
+   * not report the new bundle in time, it switches back. Optional: a provider without it (self-host for
+   * now) cannot take bundle updates and gets image updates only. Never throws for a pod-side failure. */
+  applyBundle?(id: string, bundle: BundleDelivery, opts?: { waitMs?: number }): Promise<BundleApplyResult>;
   refreshConfig?(
     id: string,
     opts: {
       claudeFiles?: { guest_path: string; raw_value: string }[];
       permissions?: unknown;
       /** DB relentless switch, re-synced into the live spec (the spec is otherwise kept verbatim). */
-      relentless?: { hold: boolean; wake: boolean; autopick?: boolean };
+      relentless?: { hold: boolean; wake: boolean; autopick?: boolean; schedule?: unknown; questions?: unknown };
     },
   ): Promise<{ refreshed: boolean; note?: string }>;
   /** Mint a short-lived Codex pairing code (the codex analog of the Claude session
@@ -233,6 +249,9 @@ export interface PodHealth {
   /** What the CLI says it's blocked on (e.g. "dialog open") — distinguishes
    * "needs an answer from you" from plain waiting. Absent on older images. */
   agentWaitingFor?: string | null;
+  /** Background tasks of an IDLE Claude (its "shell" status refined by the pane). 0/absent = none or an
+   * older image. */
+  agentBackgroundTasks?: number;
   /** Memory-pressure (kernel PSI "some" avg10, %) from the pod's sampler — sustained high means the
    * working set exceeds RAM and it's thrashing into swap. Absent on pre-pressure images. */
   memPressurePct?: number;
@@ -244,6 +263,9 @@ export interface PodHealth {
    * and tool work, unlike `idleMs` (terminal output) or `lastActiveAt` (terminal traffic only, blind
    * to app/remote-control and autonomous work). Null on an image that doesn't report it. */
   lastActivityMs?: number | null;
+  /** Milliseconds since the owner's FIRST own turn to the agent (activation funnel: "agent first message").
+   * Null = none yet; absent on a pod-agent that predates it. */
+  firstOwnerTurnMs?: number | null;
   /** Whether anything is serving the preview port (:3000) right now. Absent
    * (undefined) on older images — callers must treat that as unknown, not false. */
   appListening?: boolean;
@@ -260,9 +282,35 @@ export interface PodHealth {
   /** Age (ms) of the oldest scheduled job the pod is holding back; null = none overdue. Absent on older
    * images (fleet health skips the check). */
   jobsOverdueMs?: number | null;
+  /** Active update holds (`podway hold`, running scheduled jobs): automatic updates skip the pod while
+   * any is listed. Absent on images that predate update holds — treated as none. */
+  updateHolds?: { reason: string; since: string; until: string }[];
   /** false = the pod-agent did not answer /healthz (fleet health alerts). Absent = not reported. */
   reachable?: boolean;
+  /** The app bundle the pod-agent runs (fast-ship-loop D4): a 16-hex content ID, or "image" for an
+   * image's own files saved by the first bundle install. null on an image without bundles. */
+  bundleId?: string | null;
+  /** CPU % + disk used/total (/home/dev and /) from the pod's sampler. Absent on a pod-agent that predates
+   * it, null before its first sample — callers show "—" for both. */
+  usage?: PodUsageNow | null;
 }
+
+/** What a pod needs to fetch and check one app bundle (fast-ship-loop D4). Files sit at
+ * `<baseUrl>/<id>/core.tar.gz` and `<baseUrl>/parts/<name>.tar.gz` (scripts/incus/record-bundle.sh). */
+export interface BundleDelivery {
+  id: string;
+  baseUrl: string;
+  coreSha256: string;
+  parts: { name: string; sha256: string }[];
+}
+
+/** `refused`: the pod said no before switching (checksum, disk space, a missing part) — nothing changed.
+ * `rolled_back`: it switched, pod-agent did not come back on the new bundle, and it switched back.
+ * `failed`: the switch or the switch-back itself failed — the pod needs a look.
+ * `unsupported`: this provider cannot apply bundles (self-host, for now): use the image update. */
+export type BundleApplyResult =
+  | { ok: true; bundleId: string; pushedParts: string[] }
+  | { ok: false; reason: "refused" | "rolled_back" | "failed" | "unreachable" | "unsupported"; detail: string };
 
 export type DoctorMode = "check" | "safe" | "invasive";
 

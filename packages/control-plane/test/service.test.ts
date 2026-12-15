@@ -1,3 +1,4 @@
+import { POD_TIERS } from "@podway/shared";
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { promises as fs } from "node:fs";
 import os from "node:os";
@@ -328,6 +329,34 @@ describe("reconcileStuckUpdates — a hung image update is recovered, not left s
     expect((await store.get(rec.id))?.updatingSince).toBe(recent); // untouched
   });
 
+  it("ends an operation whose ACTIVE step passed its hard limit as interrupted, naming the step (honest-pod-progress)", async () => {
+    const rec = await svc.launchPod("u", "nextjs-starter");
+    await svc.provisionPending();
+    const started = new Date(Date.now() - 3 * 60 * 1000).toISOString(); // Stop: limit 90 s (+60 s grace)
+    const operation = { id: "op1", kind: "resize" as const, startedAt: started, steps: [{ key: "stop", state: "active" as const, startedAt: started }] };
+    await store.update(rec.id, { status: "suspended", updatingSince: started, updateStage: "stop", maintenanceKind: "resize", operation });
+
+    const stuck = await svc.reconcileStuckUpdates();
+
+    expect(stuck).toContain(rec.id);
+    const op = (await store.get(rec.id))!.operation!;
+    expect(op.outcome).toBe("interrupted");
+    expect(op.reason).toContain("Stop the pod took longer than its 90 s limit");
+    expect(op.steps[0].state).toBe("failed");
+  });
+
+  it("does NOT interrupt an operation whose active step is within its limit, even past 8 minutes", async () => {
+    const rec = await svc.launchPod("u", "nextjs-starter");
+    await svc.provisionPending();
+    const opStart = new Date(Date.now() - 9 * 60 * 1000).toISOString();
+    const stepStart = new Date(Date.now() - 30 * 1000).toISOString();
+    const operation = { id: "op2", kind: "update" as const, startedAt: opStart, steps: [{ key: "boot", state: "active" as const, startedAt: stepStart }] };
+    await store.update(rec.id, { updatingSince: opStart, updateStage: "boot", maintenanceKind: "update", operation });
+
+    expect(await svc.reconcileStuckUpdates()).not.toContain(rec.id);
+    expect((await store.get(rec.id))!.operation!.finishedAt).toBeUndefined();
+  });
+
   it("ignores pods that are not updating at all", async () => {
     const rec = await svc.launchPod("u", "nextjs-starter");
     await svc.provisionPending();
@@ -571,6 +600,58 @@ describe("addAgent (multi-agent slice 3)", () => {
   });
 });
 
+describe("switchAgent (set-up: use Codex instead of deleting the pod)", () => {
+  const ENV_BOTH = "nextjs-starter"; // declares [claude-code, codex]
+
+  it("makes Codex the pod's only listed agent, without deleting or recreating it", async () => {
+    const rec = await svc.launchPod("u", ENV_BOTH);
+    await svc.provisionPending();
+    await store.update(rec.id, { authUrl: "https://claude.ai/oauth/authorize?x=1" });
+    const before = provider.updatedImages.length;
+
+    const out = await svc.switchAgent("u", rec.id, "codex");
+
+    expect(out.agents).toEqual(["codex"]);
+    expect(out.authUrl).toBeNull(); // Claude's link is never Codex's code
+    expect(provider.addedAgents).toContainEqual({ id: rec.id, agent: "codex" });
+    expect(provider.destroyed).not.toContain(rec.id);
+    expect(provider.updatedImages).toHaveLength(before);
+  });
+
+  it("then follows Codex through set-up: its sign-in is what marks the pod connected", async () => {
+    const rec = await svc.launchPod("u", ENV_BOTH);
+    await svc.provisionPending();
+    await svc.switchAgent("u", rec.id, "codex");
+    // Pod-side the unsigned Claude is still the first window; Codex has its code, then signs in.
+    provider.agentStatesResult = [
+      { id: "claude-code", window: 0, authed: false, rcActive: false, authUrl: "https://claude.ai/oauth/authorize?x=1" },
+      { id: "codex", window: 1, authed: false, rcActive: false, authUrl: "ABCD-1234" },
+    ];
+    expect((await svc.getPod("u", rec.id)).authUrl).toBe("ABCD-1234");
+    provider.agentStatesResult = [
+      { id: "claude-code", window: 0, authed: false, rcActive: false, authUrl: "https://claude.ai/oauth/authorize?x=1" },
+      { id: "codex", window: 1, authed: true, rcActive: false },
+    ];
+    expect((await svc.getPod("u", rec.id)).authedAt).not.toBeNull();
+    // …and the leftover Claude never shows as an agent the owner must connect.
+    expect((await svc.podHealth("u", rec.id)).agents.map((a) => a.id)).toEqual(["codex"]);
+  });
+
+  it("refuses once the pod is connected (a signed-in agent is never dropped)", async () => {
+    const rec = await svc.launchPod("u", ENV_BOTH);
+    await svc.provisionPending();
+    await store.update(rec.id, { authedAt: new Date().toISOString() });
+    await expect(svc.switchAgent("u", rec.id, "codex")).rejects.toMatchObject({ code: "invalid" });
+    expect((await store.get(rec.id))?.agents).not.toEqual(["codex"]);
+  });
+
+  it("is owner-scoped", async () => {
+    const rec = await svc.launchPod("u", ENV_BOTH);
+    await svc.provisionPending();
+    await expect(svc.switchAgent("someone-else", rec.id, "codex")).rejects.toMatchObject({ code: "not_found" });
+  });
+});
+
 describe("agentStates + setCodexRc (agent-card truth)", () => {
   it("returns the provider's per-agent states for a running pod, [] otherwise", async () => {
     const rec = await svc.launchPod("u", "nextjs-starter");
@@ -674,7 +755,7 @@ describe("admin actions are visible to the OWNER", () => {
     // The stage no longer carries the kind in its text.
     expect(during.updateStage ?? "").not.toContain("resize:");
 
-    await new Promise((r) => setTimeout(r, 20));
+    await vi.waitFor(async () => expect((await svc.getPod("u", rec.id)).maintenanceKind).toBeNull(), { timeout: 15_000, interval: 5 });
     const after = await svc.getPod("u", rec.id);
     expect(after.maintenanceKind).toBeNull();
     expect(after.updatingSince).toBeNull();
@@ -690,6 +771,20 @@ describe("admin actions are visible to the OWNER", () => {
     const after = await svc.getPod("u", rec.id);
     expect(after.maintenanceKind).toBeNull();
     expect(after.updatingSince).toBeNull();
+  });
+
+  // 2026-10-20: "Grow disk" sends the SAME size to bring an older, smaller disk up to the tier; the same-size
+  // no-op swallowed it and ogo.co.il prod stayed at 40 GB after the owner clicked it.
+  it("same size but a disk below the tier grows the disk (Grow disk)", async () => {
+    const rec = await svc.launchPod("u", "nextjs-starter");
+    await svc.provisionPending();
+    await store.update(rec.id, { diskGb: 1 }); // an older pod made before its tier's disk grew
+    await svc.startPodResize("u", rec.id, rec.size);
+    expect((await svc.getPod("u", rec.id)).maintenanceKind).toBe("resize");
+    await vi.waitFor(async () => expect((await svc.getPod("u", rec.id)).maintenanceKind).toBeNull(), { timeout: 15_000, interval: 5 });
+    const after = await svc.getPod("u", rec.id);
+    expect(after.size).toBe(rec.size);
+    expect(after.diskGb).toBe(POD_TIERS[rec.size as keyof typeof POD_TIERS].diskGb);
   });
 
   it("admin resize is audited so the owner learns why their bill moved", async () => {
@@ -777,6 +872,31 @@ describe("adminFleetHealth — which pod should I look at?", () => {
       worst: "critical",
       issues: [expect.objectContaining({ id: "unreachable" })],
     });
+  });
+
+  it("adminFleetSignals: usage + signed-in agents from the SAME sweep (no second /healthz pass)", async () => {
+    const rec = await svc.launchPod("u", "nextjs-starter");
+    await svc.provisionPending();
+    let calls = 0;
+    const usage = { cpuPct: 37, homeUsedMb: 4096, homeTotalMb: 20480, rootUsedMb: 5000, rootTotalMb: 20480 };
+    const orig = provider.podHealth.bind(provider);
+    provider.podHealth = async (id: string) => {
+      calls++;
+      return {
+        ...(await orig(id)),
+        usage,
+        agents: [
+          { id: "claude-code", window: 0, authed: true },
+          { id: "codex", window: 1, authed: true, loginExpired: true },
+        ],
+      } as never;
+    };
+    await svc.adminFleetHealth({ maxAgeMs: 0 });
+    const before = calls;
+    const sig = await svc.adminFleetSignals();
+    expect(calls).toBe(before); // served from the sweep's cache
+    // an expired login is NOT "connected" — that is exactly the contradiction the pod page had
+    expect(sig[rec.id]).toEqual({ usage, claude: true, codex: false });
   });
 
   it("caches, so a page refresh doesn't sweep the whole fleet again", async () => {
@@ -924,6 +1044,33 @@ describe("doctor", () => {
   });
 });
 
+describe("restartAppForOwner (cockpit Admin → Restart app)", () => {
+  it("restarts the app's compose service through exec and records app_restarted", async () => {
+    const rec = await svc.launchPod("u", "nextjs-starter");
+    await svc.provisionPending();
+    provider.execCalls = [];
+    await svc.restartAppForOwner("u", rec.id);
+    const script = provider.execCalls.at(-1)?.at(-1) ?? "";
+    expect(provider.execCalls.at(-1)?.slice(0, 4)).toEqual(["su", "-", "dev", "-c"]);
+    expect(script).toContain("app-admin.sh restart");
+    expect(script).toContain('docker compose restart "$APP_SERVICE"');
+    const ev = (await svc.adminPodEvents(rec.id)).filter((e) => e.type === "app_restarted");
+    expect(ev).toHaveLength(1);
+    expect(ev[0].meta).toMatchObject({ by: "owner" });
+  });
+
+  it("is owner-scoped, needs a running pod, and surfaces a failed restart without an event", async () => {
+    const rec = await svc.launchPod("u", "nextjs-starter");
+    await svc.provisionPending();
+    await expect(svc.restartAppForOwner("intruder", rec.id)).rejects.toMatchObject({ code: "not_found" });
+    vi.spyOn(provider, "exec").mockResolvedValueOnce({ exitCode: 3, stdout: "this pod has no app to restart\n", stderr: "" });
+    await expect(svc.restartAppForOwner("u", rec.id)).rejects.toThrow("this pod has no app to restart");
+    expect((await svc.adminPodEvents(rec.id)).filter((e) => e.type === "app_restarted")).toHaveLength(0);
+    await svc.sleep("u", rec.id);
+    await expect(svc.restartAppForOwner("u", rec.id)).rejects.toMatchObject({ code: "invalid" });
+  });
+});
+
 describe("watchdog repairs become owner-visible events", () => {
   it("emits one event per repair, and never the same repair twice", async () => {
     const rec = await svc.launchPod("u", "nextjs-starter");
@@ -961,6 +1108,31 @@ describe("watchdog repairs become owner-visible events", () => {
     expect((await svc.adminPodEvents(rec.id)).filter((e) => e.type === "pod_repaired")).toHaveLength(
       0,
     );
+  });
+});
+
+describe("repeated pod-agent OOM kills (doctor-gaps)", () => {
+  const kill = (k: number) => ({ victim: "podway-agent.service", rssMb: 0, victimIsAgent: false, ktime: k, at: new Date(Date.now() - k * 60_000).toISOString() });
+  it("3 kills of the pod's health service in 24 h → ONE critical incident with a resize hint", async () => {
+    const rec = await svc.launchPod("u", "nextjs-starter");
+    await svc.provisionPending();
+    provider.oomsResult = [kill(1), kill(2)];
+    await svc.reconcile(rec.id);
+    const flagged = async () => (await svc.adminPodEvents(rec.id)).filter((e) => e.type === "pod_agent_oom_repeated");
+    expect(await flagged()).toHaveLength(0); // 2 is not a pattern yet
+    provider.oomsResult = [kill(1), kill(2), kill(3)];
+    await svc.reconcile(rec.id);
+    expect(await flagged()).toHaveLength(1);
+    provider.oomsResult = [kill(1), kill(2), kill(3), kill(4)];
+    await svc.reconcile(rec.id);
+    expect(await flagged()).toHaveLength(1); // at most one per 24 h
+  });
+  it("kills of OTHER processes don't count", async () => {
+    const rec = await svc.launchPod("u", "nextjs-starter");
+    await svc.provisionPending();
+    provider.oomsResult = [1, 2, 3].map((k) => ({ ...kill(k), victim: "session-c6.scope" }));
+    await svc.reconcile(rec.id);
+    expect((await svc.adminPodEvents(rec.id)).filter((e) => e.type === "pod_agent_oom_repeated")).toHaveLength(0);
   });
 });
 
@@ -1192,14 +1364,66 @@ describe("reconcile (4.6)", () => {
   it("updates a stale record from provider truth", async () => {
     const rec = await svc.launchPod("u", ENV);
     await svc.provisionPending();
-    provider.forceStatus(rec.id, "suspended"); // out-of-band change
+    await store.update(rec.id, { status: "suspended" }); // the row is behind: the machine is up
     const reconciled = await svc.reconcile(rec.id);
-    expect(reconciled.status).toBe("suspended");
+    expect(reconciled.status).toBe("running");
+    expect((await store.get(rec.id))?.status).toBe("running");
+  });
+
+  // ogo.co.il prod, 2026-11-15: the box's OOM killer stopped the VM and the sweep only relabelled it
+  // "suspended" — 77 minutes down, no alert.
+  it("starts a running pod again when its machine stops on its own, and alerts", async () => {
+    const crashed = vi.fn(async () => {});
+    const s = new PodService(provider, store, { environmentsRoot, defaultProviderName: "incus", onPodCrashed: crashed });
+    const rec = await s.launchPod("u", ENV);
+    await s.provisionPending();
+    provider.forceStatus(rec.id, "suspended"); // the machine died
+    const wake = vi.spyOn(provider, "wake");
+    const out = await s.reconcile(rec.id);
+    expect(wake).toHaveBeenCalledWith(rec.id);
+    expect(out.status).toBe("waking");
+    expect(crashed).toHaveBeenCalledWith(expect.objectContaining({ id: rec.id }), { restarted: true, restartsLastHour: 1 });
+  });
+
+  it("stops restarting a pod that keeps dying (3 an hour), and alerts instead", async () => {
+    const crashed = vi.fn(async () => {});
+    const s = new PodService(provider, store, { environmentsRoot, defaultProviderName: "incus", onPodCrashed: crashed });
+    const rec = await s.launchPod("u", ENV);
+    await s.provisionPending();
+    for (let i = 0; i < 4; i++) {
+      await store.update(rec.id, { status: "running" });
+      provider.forceStatus(rec.id, "suspended");
+      await s.reconcile(rec.id);
+    }
+    expect(crashed).toHaveBeenLastCalledWith(expect.objectContaining({ id: rec.id }), { restarted: false, restartsLastHour: 3 });
+    expect((await store.get(rec.id))?.status).toBe("suspended");
+  });
+
+  it("does not restart a pod the owner suspended", async () => {
+    const crashed = vi.fn(async () => {});
+    const s = new PodService(provider, store, { environmentsRoot, defaultProviderName: "incus", onPodCrashed: crashed });
+    const rec = await s.launchPod("u", ENV);
+    await s.provisionPending();
+    await s.sleep("u", rec.id);
+    await s.reconcile(rec.id);
+    expect(crashed).not.toHaveBeenCalled();
     expect((await store.get(rec.id))?.status).toBe("suspended");
   });
 
   it("throws not-found for an unknown pod", async () => {
     await expect(svc.reconcile("nope")).rejects.toMatchObject({ code: "not_found" });
+  });
+
+  it("does NOT report our own update/resize stop as a status change (no false 'suspended', 2026-11-04)", async () => {
+    const rec = await svc.launchPod("u", ENV);
+    await svc.provisionPending();
+    await store.update(rec.id, { updatingSince: new Date().toISOString(), maintenanceKind: "resize" });
+    provider.forceStatus(rec.id, "suspended"); // the resize stopped the machine
+
+    await svc.reconcile(rec.id);
+
+    expect((await store.get(rec.id))?.status).toBe("running");
+    expect((await store.listEvents(rec.id)).some((e) => e.type === "suspended")).toBe(false);
   });
 
   // Pods created before machineId/imageDigest existed carry null in both, which
@@ -1295,11 +1519,9 @@ describe("pod image update (P2.5)", () => {
   // start it then wait for the event-log progress to go inactive.
   async function runUpdate(owner: string, id: string, image: string): Promise<void> {
     await svc.startPodImageUpdate(owner, id, image);
-    for (let i = 0; i < 100; i++) {
-      if (!(await svc.podUpdateProgress(owner, id)).active) return;
-      await new Promise((r) => setTimeout(r, 5));
-    }
-    throw new Error("update did not finish");
+    // Wait on the CONDITION with a generous deadline, not a fixed iteration count: 100 x 5 ms (~0.5 s)
+    // ran out on a loaded CI box (2026-11-17) though the update was fine, just slow to get scheduled.
+    await vi.waitFor(async () => expect((await svc.podUpdateProgress(owner, id)).active).toBe(false), { timeout: 15_000, interval: 5 });
   }
 
   it("marks the pod updating ON THE ROW so the state is durable (not client-only)", async () => {
@@ -1314,7 +1536,7 @@ describe("pod image update (P2.5)", () => {
 
     // While in flight: the ROW says updating (any surface re-reading it — the pods
     // list, a re-entered cockpit — sees it; nothing is client-only).
-    await new Promise((r) => setTimeout(r, 5));
+    await vi.waitFor(async () => expect((await store.get(rec.id))?.updatingSince).toBeTruthy(), { timeout: 15_000, interval: 5 });
     const mid = await store.get(rec.id);
     expect(mid?.updatingSince).toBeTruthy();
     const prog = await svc.podUpdateProgress("u", rec.id);
@@ -1323,15 +1545,49 @@ describe("pod image update (P2.5)", () => {
 
     release();
     await done;
-    for (let i = 0; i < 100 && (await store.get(rec.id))?.updatingSince; i++) {
-      await new Promise((r) => setTimeout(r, 5));
-    }
+    await vi.waitFor(async () => expect((await store.get(rec.id))?.updatingSince).toBeNull(), { timeout: 15_000, interval: 5 });
     // After it finishes the flag is cleared and the row is authoritative again.
     const after = await store.get(rec.id);
     expect(after?.updatingSince).toBeNull();
     expect(after?.updateStage).toBeNull();
     expect(after?.imageDigest).toBe("sha256:newdigest");
     expect((await svc.podUpdateProgress("u", rec.id)).active).toBe(false);
+  });
+
+  // Owner, 2026-11-05: a bulk image update left 3 pods on the image's own (older) app files, showing
+  // "Update available" again — he had to update twice. One image update now ends on the current bundle.
+  describe("the latest app bundle goes on right after the image", () => {
+    const B = { id: "bundle0887", baseUrl: "http://box/b", coreSha256: "c", parts: [] };
+    const withBundle = () =>
+      new PodService(provider, store, { environmentsRoot, defaultProviderName: "incus", // Only the NEW image is behind: a new pod's own bundle check (on its first image) finds nothing.
+        latestBundleFor: async (p) => (p.imageDigest === "sha256:newdigest" ? B : null) });
+
+    it("an image-behind pod ends on the current bundle, in the same update", async () => {
+      svc = withBundle();
+      const rec = await svc.launchPod("u", ENV);
+      await svc.provisionPending();
+      await runUpdate("u", rec.id, NEW_IMAGE);
+      const after = await store.get(rec.id);
+      expect(after?.imageDigest).toBe("sha256:newdigest");
+      expect(after?.bundleId).toBe(B.id);
+      expect(provider.applyBundleCalls).toEqual([`${rec.id}:${B.id}`]);
+      expect(after?.operation?.steps.find((s) => s.key === "bundle")?.state).toBe("done");
+      expect(after?.operation?.outcome).toBe("ok");
+    });
+
+    it("a failed bundle switch still leaves the image update succeeded (no rollback)", async () => {
+      svc = withBundle();
+      provider.applyBundleResult = { ok: false, reason: "failed", detail: "download" };
+      const rec = await svc.launchPod("u", ENV);
+      await svc.provisionPending();
+      await runUpdate("u", rec.id, NEW_IMAGE);
+      const after = await store.get(rec.id);
+      expect(after?.imageDigest).toBe("sha256:newdigest");
+      expect(after?.bundleId ?? null).toBeNull();
+      expect(after?.operation?.outcome).toBe("ok");
+      expect(after?.operation?.steps.find((s) => s.key === "bundle")?.state).toBe("skipped");
+      expect((await store.listEvents(rec.id)).map((e) => e.type)).toContain("updated");
+    });
   });
 
   it("does not report an OLD update failure once a later update succeeded", async () => {
@@ -1341,7 +1597,8 @@ describe("pod image update (P2.5)", () => {
       id: "old-fail", podId: rec.id, ownerId: "u", type: "update_failed",
       at: new Date(Date.now() - 30 * 86_400_000).toISOString(), meta: { error: "image update hung" },
     });
-    expect((await svc.podUpdateProgress("u", rec.id)).error).toBe("image update hung"); // still the latest word
+    // Still the latest word — in plain words, never the raw provider text (2026-11-30).
+    expect((await svc.podUpdateProgress("u", rec.id)).error).toBe("The update did not finish. If the pod misbehaves, click Update again.");
     await runUpdate("u", rec.id, NEW_IMAGE);
     expect((await svc.podUpdateProgress("u", rec.id)).error).toBeNull();
   });

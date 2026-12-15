@@ -8,8 +8,8 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { parseNotes, NoteList, updateSummaryLine, shortDigest, fmtDate, fmtSize } from "@/components/update-info-dialog";
-import { imageVersionName } from "@/lib/pod-image";
+import { parseNotes, NoteList, updateSummaryLine, shortDigest, fmtDate, fmtSize, UPDATE_KIND } from "@/components/update-info-dialog";
+import { imageVersionName, releaseVersion } from "@/lib/pod-image";
 
 /** The image every eligible pod updates TO (the current pod-base). A serializable slice of the
  * manifest row — passed from the dashboard server component. */
@@ -29,6 +29,8 @@ export interface BulkPod {
   /** The agent's TRUE idle duration in ms (session-file mtime) — NOT lastActiveAt (which only
    * tracks client-proxied terminal traffic and goes stale). Null when unknown. */
   idleMs: number | null;
+  /** The same rule as the pod's own Update button: "full" = behind the image, "quick" = only the bundle. */
+  kind?: "quick" | "full";
 }
 
 /** "idle 2h" / "idle 40m" / "idle 3d" — short and forgiving. */
@@ -53,6 +55,7 @@ export function BulkUpdateDialog({
   onOpenChange,
   count,
   target,
+  bundle = null,
   pods,
   busy = false,
   onConfirm,
@@ -61,6 +64,8 @@ export function BulkUpdateDialog({
   onOpenChange: (open: boolean) => void;
   count: number;
   target: BulkTargetImage | null;
+  /** The current app bundle every pod ends on (summary = the shipped bundles after the pinned image). */
+  bundle?: BulkTargetImage | null;
   pods: BulkPod[];
   busy?: boolean;
   onConfirm: () => void;
@@ -70,6 +75,8 @@ export function BulkUpdateDialog({
   const builtAt = fmtDate(target?.builtAt ?? null);
   const size = fmtSize(target?.sizeBytes ?? null);
   const plural = count === 1 ? "" : "s";
+  const anyFull = pods.some((p) => p.kind !== "quick");
+  const bundleAt = fmtDate(bundle?.builtAt ?? null);
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -79,51 +86,59 @@ export function BulkUpdateDialog({
             Update {count} idle pod{plural}
           </DialogTitle>
           <DialogDescription>
-            They all update to the latest build below. Working, waiting, and auto-update-off pods are
-            left alone.
+            They all update to the latest build below. Working, waiting, auto-update-off pods, and pods a
+            running job holds are left alone.
           </DialogDescription>
         </DialogHeader>
 
         <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto">
           {/* Target build — de-carded: a plain labeled row (owner call — no boxed card), fenced by
               a divider above and below to set the target build apart. */}
+          {/* Target — every pod ends on the current app bundle (a Full update puts it on right after the new
+              image), so one "Updates to" names the final version. Without a bundle: the image, as before. */}
           <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1 border-y border-border/60 py-3 text-[13px]">
             <span className="w-20 shrink-0 text-muted-foreground">Updates to</span>
-            <span className="font-medium text-warning">{builtAt ?? "the latest build"}</span>
-            {imageVersionName(target?.version) && (
-              <span className="text-[12px] text-muted-foreground">
-                {imageVersionName(target?.version)}
-              </span>
+            <span className="font-medium text-warning">{(bundle ? bundleAt : builtAt) ?? "the latest build"}</span>
+            {imageVersionName(releaseVersion(target?.version, bundle?.version)) && (
+              <span className="text-[12px] text-muted-foreground">{imageVersionName(releaseVersion(target?.version, bundle?.version))}</span>
             )}
-            {size && <span className="text-[12px] text-muted-foreground">· {size}</span>}
+            {!bundle && size && <span className="text-[12px] text-muted-foreground">· {size}</span>}
           </div>
 
-          {/* What's new — summary-first, technical changes collapsed (mirrors the cockpit). */}
-          {(summary || !parsed.empty) && (
+          {/* What's new — the bundles first (they reach every pod), then the image's own note for Full pods. */}
+          {(bundle?.summary?.trim() || (anyFull && (summary || !parsed.empty))) && (
             <div className="flex flex-col gap-1.5">
               <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
                 What&rsquo;s new
               </p>
-              <div>
-                {summary ? (
-                  <p className="whitespace-pre-line text-[13px] leading-relaxed">{summary}</p>
-                ) : (
-                  // No hand-written summary: say what KIND of changes these are rather than a bare
-                  // count ("2 fixes · agent runtime" beats "2 changes in this build").
-                  <p className="text-[13px] leading-relaxed text-muted-foreground">
-                    {updateSummaryLine(target?.notes)}
-                  </p>
+              <div className="flex flex-col gap-2">
+                {bundle?.summary?.trim() && (
+                  <p className="whitespace-pre-line text-[13px] leading-relaxed">{bundle.summary.trim()}</p>
                 )}
-                {!parsed.empty && (
-                  <details className="group mt-2">
-                    <summary className="w-fit cursor-pointer list-none rounded text-[11px] uppercase tracking-wide text-muted-foreground outline-none hover:text-foreground focus-visible:text-foreground">
-                      <span className="group-open:hidden">Technical changes ▾</span>
-                      <span className="hidden group-open:inline">Technical changes ▴</span>
-                    </summary>
-                    <div className="mt-2">
-                      <NoteList entries={parsed.entries} />
-                    </div>
-                  </details>
+                {anyFull && (summary || !parsed.empty) && (
+                  <div>
+                    {bundle && (
+                      <p className="text-[12px] text-muted-foreground">
+                        Full restart pods also get the new system image{imageVersionName(target?.version) ? ` ${imageVersionName(target?.version)}` : ""}{size ? ` · ${size}` : ""}:
+                      </p>
+                    )}
+                    {summary ? (
+                      <p className="whitespace-pre-line text-[13px] leading-relaxed">{summary}</p>
+                    ) : (
+                      <p className="text-[13px] leading-relaxed text-muted-foreground">{updateSummaryLine(target?.notes)}</p>
+                    )}
+                    {!parsed.empty && (
+                      <details className="group mt-2">
+                        <summary className="w-fit cursor-pointer list-none rounded text-[11px] uppercase tracking-wide text-muted-foreground outline-none hover:text-foreground focus-visible:text-foreground">
+                          <span className="group-open:hidden">Technical changes ▾</span>
+                          <span className="hidden group-open:inline">Technical changes ▴</span>
+                        </summary>
+                        <div className="mt-2">
+                          <NoteList entries={parsed.entries} />
+                        </div>
+                      </details>
+                    )}
+                  </div>
                 )}
               </div>
             </div>
@@ -147,6 +162,9 @@ export function BulkUpdateDialog({
                   />
                   <span className="min-w-0 flex-1 truncate font-medium">{p.name}</span>
                   <span className="ml-auto flex items-baseline gap-2 text-[12px] text-muted-foreground">
+                    <span className={UPDATE_KIND[p.kind ?? "full"].className}>
+                      {UPDATE_KIND[p.kind ?? "full"].label.split(" · ")[0]}
+                    </span>
                     <span className="text-[11.5px]">{idleLabel(p.idleMs)}</span>
                     <span className="font-mono text-[11px]">{shortDigest(p.digest)}</span>
                   </span>
@@ -165,13 +183,14 @@ export function BulkUpdateDialog({
               Cancel
             </Button>
             <Button
+              pending={busy} pendingLabel="Starting…"
               variant="outline"
               size="sm"
               className="border-warning/40 text-warning hover:bg-warning/10 hover:text-warning"
               disabled={busy}
               onClick={onConfirm}
             >
-              {busy ? "Starting…" : `Update ${count} pod${plural}`}
+              {`Update ${count} pod${plural}`}
             </Button>
           </div>
         </div>

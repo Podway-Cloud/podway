@@ -60,15 +60,13 @@ Visit `/signin` → Continue with GitHub → you should land on `/dashboard` sig
 - Shareable launch link: `podway.io/new?env=<name>` preselects an environment and survives the
   sign-in round-trip — the basis for future "Launch on Podway" README badges.
 
-## Access control (invite-only)
+## Access control
 
-Sign-in is open, but the product is gated by approval. A user is allowed if their `approved` flag
-is set, OR their email is in `ADMIN_EMAILS`, OR in `PREAPPROVE_EMAILS`.
+Sign-up is open: every signed-in user can use the product (owner, 2026-11-02 — no approval step).
+New accounts are bounded by the free-pod and RAM limits, not by a queue.
 
-- `ADMIN_EMAILS` (comma-separated) — always allowed + can reach `/admin` to approve/revoke others.
-  **Set this to your own email before deploy** so you're not locked out.
-- `PREAPPROVE_EMAILS` (optional) — auto-allow known testers without clicking Approve.
-- Unapproved signed-in users see `/pending`. Approve them at `/admin` (one click).
+- `ADMIN_EMAILS` (comma-separated) — these accounts can reach `/admin`.
+  **Set this to your own email before deploy** so you're not locked out of the backoffice.
 
 ## Signup alerts (Telegram)
 

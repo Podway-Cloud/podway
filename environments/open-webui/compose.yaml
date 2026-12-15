@@ -1,0 +1,35 @@
+# Open WebUI stack for an app-pod. Docker is provided by the pod image with its data-root on the
+# persistent /home/dev volume, so the named volume below survives a pod restart AND an image update.
+# `restart: unless-stopped` makes docker bring the service back on every boot — no boot hook needed.
+services:
+  open-webui:
+    image: ${OPEN_WEBUI_IMAGE}
+    restart: unless-stopped
+    # The cockpit preview forwards ONLY port 3000 → map the app's internal 8080 onto 3000.
+    ports: [ "3000:8080" ]
+    # cache = the embedding model Open WebUI downloads on its first start (about 1 GB). It is its own
+    # volume so snapshots (APP_DATA_VOLUMES=data) stay small; a lost cache is downloaded again.
+    volumes: [ "data:/app/backend/data", "cache:/app/backend/data/cache" ]
+    # No public sign-up and no first-visitor admin: Open WebUI makes the FIRST person who signs up the
+    # admin even with ENABLE_SIGNUP=false. WEBUI_ADMIN_EMAIL + WEBUI_ADMIN_PASSWORD create the admin at
+    # startup, before the server answers, so that first sign-up never exists. Values are read on the
+    # FIRST start only; after that Open WebUI keeps its settings in its own database.
+    environment:
+      WEBUI_ADMIN_EMAIL: "admin@localhost"
+      WEBUI_ADMIN_PASSWORD: ${ADMIN_PASSWORD:?ADMIN_PASSWORD is empty - refusing to start without the admin}
+      ENABLE_SIGNUP: "false"
+      DEFAULT_USER_ROLE: "pending"
+      WEBUI_SECRET_KEY: ${WEBUI_SECRET_KEY:?WEBUI_SECRET_KEY is empty}
+      ENABLE_OLLAMA_API: "false"
+      ENABLE_COMMUNITY_SHARING: "false"
+      # Models come from OpenRouter (OpenAI-compatible). The key is optional at launch; Open WebUI saves
+      # it into its database on the first start, so a key added later goes in Admin → Connections.
+      OPENAI_API_BASE_URL: "https://openrouter.ai/api/v1"
+      OPENAI_API_KEY: ${OPENROUTER_API_KEY:-}
+      # The chat picker's default (else it is the first model OpenRouter lists, a random small one).
+      # Claude Haiku 5.5: current, general, $0.10 in / $0.50 out per 1M tokens (OpenRouter, 2026-11-16).
+      # With no key there are no models and Open WebUI ignores it. Read on the FIRST start only.
+      DEFAULT_MODELS: "anthropic/claude-haiku-5.5"
+volumes:
+  data: {}
+  cache: {}

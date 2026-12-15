@@ -1,0 +1,4 @@
+{
+  "_": "Pinned destinations for /for/<campaign>/<slug> links (lib/for-links.ts). Key = 'campaign/slug' or 'slug'; value = a path on this site. Links not listed here use the campaign default. Keep it small; most links need no entry.",
+  "blog/sleep": "/blog/claude-code-scheduled-tasks-overnight"
+}

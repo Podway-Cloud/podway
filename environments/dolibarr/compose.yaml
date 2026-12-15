@@ -1,0 +1,65 @@
+# Dolibarr stack for an app-pod, from upstream's examples/with-cron (dolibarr/dolibarr-docker): the web app,
+# a second container on the SAME image that only runs Dolibarr's scheduled jobs (DOLI_CRON=1, every 5 min,
+# upstream's own cron), and MariaDB. Docker's data-root is on the persistent /home/dev volume, so the volumes
+# survive a pod restart AND an image update. `restart: unless-stopped` brings every service back on boot.
+x-dolibarr-env: &doli-env
+  DOLI_DB_TYPE: mysqli
+  DOLI_DB_HOST: mariadb
+  DOLI_DB_NAME: dolibarr
+  DOLI_DB_USER: dolibarr
+  DOLI_DB_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD missing from .env}
+  # dolibarr_main_url_root: the pod's address, so links in emails and PDFs never say localhost (setup
+  # writes it from `podway preview`).
+  DOLI_URL_ROOT: ${DOLI_URL_ROOT:?DOLI_URL_ROOT missing from .env}
+  # The image's install runs at first start, BEFORE Apache serves anything, creates this admin and writes
+  # documents/install.lock (which shuts install.php). Upstream's default is admin/admin: no value, no start.
+  DOLI_ADMIN_LOGIN: admin
+  DOLI_ADMIN_PASSWORD: ${ADMIN_PASSWORD:?ADMIN_PASSWORD missing from .env}
+  DOLI_INSTALL_AUTO: "1"
+  DOLI_INIT_DEMO: "0"
+  # Salt/key Dolibarr encrypts stored passwords with (upstream falls back to a PUBLIC default). NEVER change it.
+  DOLI_INSTANCE_UNIQUE_ID: ${DOLI_INSTANCE_UNIQUE_ID:?DOLI_INSTANCE_UNIQUE_ID missing from .env}
+  # Scheduled jobs (module Cron, turned on at install) run as admin with this per-pod key.
+  DOLI_ENABLE_MODULES: Cron
+  DOLI_CRON_KEY: ${DOLI_CRON_KEY:?DOLI_CRON_KEY missing from .env}
+  DOLI_CRON_USER: admin
+services:
+  dolibarr:
+    image: ${DOLIBARR_IMAGE}
+    restart: unless-stopped
+    # The cockpit preview forwards ONLY port 3000 → map Apache's 80 onto 3000.
+    ports: [ "3000:80" ]
+    # Upstream's entrypoint, wrapped so an image upgrade migrates the database and Apache never serves
+    # without install.lock (start.sh says how).
+    entrypoint: [ "/podway-start.sh" ]
+    environment:
+      <<: *doli-env
+      DOLI_CRON: "0"
+    volumes: [ "documents:/var/www/documents", "custom:/var/www/html/custom", "./start.sh:/podway-start.sh:ro" ]
+    depends_on: [ mariadb ]
+  cron:
+    image: ${DOLIBARR_IMAGE}
+    restart: unless-stopped
+    environment:
+      <<: *doli-env
+      DOLI_CRON: "1"
+    volumes: [ "documents:/var/www/documents", "custom:/var/www/html/custom" ]
+    depends_on: [ dolibarr ]
+  mariadb:
+    # 10.11 LTS (supported to 2028): the app-admin engine's mysql adapter calls mysqldump/mysqladmin, which
+    # MariaDB 11+ images no longer ship under those names.
+    image: mariadb:10.11.19
+    restart: unless-stopped
+    command: [ "--character-set-server=utf8mb4", "--collation-server=utf8mb4_unicode_ci" ]
+    environment:
+      MARIADB_DATABASE: dolibarr
+      MARIADB_USER: dolibarr
+      MARIADB_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD missing from .env}
+      MARIADB_RANDOM_ROOT_PASSWORD: "1"
+      # The engine's dump/restore runs `mysqldump -udolibarr` in this container; the client reads this.
+      MYSQL_PWD: ${DB_PASSWORD:?DB_PASSWORD missing from .env}
+    volumes: [ "db:/var/lib/mysql" ]
+volumes:
+  documents: {}
+  custom: {}
+  db: {}

@@ -26,6 +26,7 @@ function toRecord(row: Row): PodRecord {
     githubRepo: row.githubRepo ?? null,
     agents: (row.agents as PodRecord["agents"]) ?? null,
     agentAuth: (row.agentAuth as PodRecord["agentAuth"]) ?? null,
+    ...(row.chatLead ? { chatLead: row.chatLead } : {}),
     authedAt: row.authedAt ? row.authedAt.toISOString() : null,
     sessionUrl: row.sessionUrl,
     authUrl: row.authUrl ?? null,
@@ -36,12 +37,19 @@ function toRecord(row: Row): PodRecord {
     relentlessHold: row.relentlessHold,
     relentlessWake: row.relentlessWake,
     relentlessAutopick: row.relentlessAutopick,
+    relentlessSettings: (row.relentlessSettings as PodRecord["relentlessSettings"]) ?? null,
     appWatch: row.appWatch,
+    appAutoUpdate: row.appAutoUpdate,
+    appUpdateCheckedAt: row.appUpdateCheckedAt ? row.appUpdateCheckedAt.toISOString() : null,
+    badge: row.badge ?? null,
+    bundleId: row.bundleId ?? null,
     nonpaymentSuspendedAt: row.nonpaymentSuspendedAt ? row.nonpaymentSuspendedAt.toISOString() : null,
     claudeLoginExpiresAt: row.claudeLoginExpiresAt ? row.claudeLoginExpiresAt.toISOString() : null,
     updatingSince: row.updatingSince ? row.updatingSince.toISOString() : null,
     updateQueuedSince: row.updateQueuedSince ? row.updateQueuedSince.toISOString() : null,
+    updateWhenIdleSince: row.updateWhenIdleSince ? row.updateWhenIdleSince.toISOString() : null,
     maintenanceKind: row.maintenanceKind ?? null,
+    ...(row.operation ? { operation: row.operation as unknown as PodRecord["operation"] } : {}),
     updateStage: row.updateStage ?? null,
     t3Control: row.t3Control ?? false,
     t3Since: row.t3Since ? row.t3Since.toISOString() : null,
@@ -93,12 +101,19 @@ export class DrizzlePodStore implements PodStore {
       relentlessHold: record.relentlessHold ?? false,
       relentlessWake: record.relentlessWake ?? false,
       relentlessAutopick: record.relentlessAutopick ?? false,
+      relentlessSettings: record.relentlessSettings ?? null,
       appWatch: record.appWatch ?? true,
+      appAutoUpdate: record.appAutoUpdate ?? true,
+      appUpdateCheckedAt: record.appUpdateCheckedAt ? new Date(record.appUpdateCheckedAt) : null,
+      badge: record.badge ?? null,
+      bundleId: record.bundleId ?? null,
       nonpaymentSuspendedAt: record.nonpaymentSuspendedAt ? new Date(record.nonpaymentSuspendedAt) : null,
       claudeLoginExpiresAt: record.claudeLoginExpiresAt ? new Date(record.claudeLoginExpiresAt) : null,
       updatingSince: record.updatingSince ? new Date(record.updatingSince) : null,
       updateQueuedSince: record.updateQueuedSince ? new Date(record.updateQueuedSince) : null,
+      updateWhenIdleSince: record.updateWhenIdleSince ? new Date(record.updateWhenIdleSince) : null,
       maintenanceKind: record.maintenanceKind ?? null,
+      operation: (record.operation ?? null) as never,
       updateStage: record.updateStage,
       t3Control: record.t3Control ?? false,
       t3Since: record.t3Since ? new Date(record.t3Since) : null,
@@ -165,7 +180,13 @@ export class DrizzlePodStore implements PodStore {
     if (patch.relentlessHold !== undefined) set.relentlessHold = patch.relentlessHold;
     if (patch.relentlessWake !== undefined) set.relentlessWake = patch.relentlessWake;
     if (patch.relentlessAutopick !== undefined) set.relentlessAutopick = patch.relentlessAutopick;
+    if (patch.relentlessSettings !== undefined) set.relentlessSettings = patch.relentlessSettings;
     if (patch.appWatch !== undefined) set.appWatch = patch.appWatch;
+    if (patch.appAutoUpdate !== undefined) set.appAutoUpdate = patch.appAutoUpdate;
+    if (patch.appUpdateCheckedAt !== undefined)
+      set.appUpdateCheckedAt = patch.appUpdateCheckedAt ? new Date(patch.appUpdateCheckedAt) : null;
+    if (patch.badge !== undefined) set.badge = patch.badge;
+    if (patch.bundleId !== undefined) set.bundleId = patch.bundleId;
     if (patch.nonpaymentSuspendedAt !== undefined)
       set.nonpaymentSuspendedAt = patch.nonpaymentSuspendedAt
         ? new Date(patch.nonpaymentSuspendedAt)
@@ -176,7 +197,10 @@ export class DrizzlePodStore implements PodStore {
       set.updatingSince = patch.updatingSince ? new Date(patch.updatingSince) : null;
     if (patch.updateQueuedSince !== undefined)
       set.updateQueuedSince = patch.updateQueuedSince ? new Date(patch.updateQueuedSince) : null;
+    if (patch.updateWhenIdleSince !== undefined)
+      set.updateWhenIdleSince = patch.updateWhenIdleSince ? new Date(patch.updateWhenIdleSince) : null;
     if (patch.maintenanceKind !== undefined) set.maintenanceKind = patch.maintenanceKind;
+    if (patch.operation !== undefined) set.operation = patch.operation as never;
     if (patch.updateStage !== undefined) set.updateStage = patch.updateStage;
     if (patch.t3Control !== undefined) set.t3Control = patch.t3Control;
     if (patch.t3Since !== undefined) set.t3Since = patch.t3Since ? new Date(patch.t3Since) : null;

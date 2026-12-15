@@ -1,29 +1,43 @@
+/* The docs follow the SITE theme (next-themes stamps data-theme on <html>: light / dark / podway), so
+   fumadocs' colours map onto the app's semantic tokens from globals.css — never literals. Fumadocs' own
+   forced-dark provider can't apply: the root ThemeProvider is already mounted and next-themes ignores a
+   nested one, which left fumadocs' light defaults under the app's navy body (QA 2026-11-23).
+   <DocsDarkClass> adds `.dark` for every non-light theme so fumadocs' dark: variants (code) follow. */
+:root,
 .dark {
-  --color-fd-background: #0b1220;
-  --color-fd-foreground: #eef2f8;
-  --color-fd-muted: #121c2e;
-  --color-fd-muted-foreground: #93a1b8;
-  --color-fd-popover: #121c2e;
-  --color-fd-popover-foreground: #eef2f8;
-  --color-fd-card: #101a2b;
-  --color-fd-card-foreground: #eef2f8;
-  --color-fd-border: rgba(122, 170, 249, 0.15);
-  --color-fd-primary: #7aaaf9;
-  --color-fd-primary-foreground: #08111f;
-  --color-fd-secondary: #17243a;
-  --color-fd-secondary-foreground: #eef2f8;
-  --color-fd-accent: rgba(47, 107, 255, 0.16);
-  --color-fd-accent-foreground: #c9dbff;
-  --color-fd-ring: #4d82ff;
+  --color-fd-background: var(--background);
+  --color-fd-foreground: var(--foreground);
+  --color-fd-muted: var(--muted);
+  --color-fd-muted-foreground: var(--muted-foreground);
+  --color-fd-popover: var(--popover);
+  --color-fd-popover-foreground: var(--popover-foreground);
+  --color-fd-card: var(--card);
+  --color-fd-card-foreground: var(--card-foreground);
+  --color-fd-border: var(--border);
+  --color-fd-primary: var(--link-accent);
+  --color-fd-primary-foreground: var(--background);
+  --color-fd-secondary: var(--secondary);
+  --color-fd-secondary-foreground: var(--secondary-foreground);
+  --color-fd-accent: var(--accent);
+  --color-fd-accent-foreground: var(--accent-foreground);
+  --color-fd-ring: var(--ring);
 }
 
-.dark #nd-sidebar {
-  --color-fd-muted: #152138;
-  --color-fd-secondary: #192741;
-  --color-fd-muted-foreground: #9ba9bf;
+/* Beats fumadocs' `.dark #nd-sidebar` greys (same specificity, later). */
+:root #nd-sidebar {
+  --color-fd-muted: var(--muted);
+  --color-fd-secondary: var(--secondary);
+  --color-fd-muted-foreground: var(--muted-foreground);
   background:
-    radial-gradient(circle at 16% 0%, rgba(47, 107, 255, 0.12), transparent 28rem),
-    #0d1626;
+    radial-gradient(circle at 16% 0%, color-mix(in srgb, var(--primary) 12%, transparent), transparent 28rem),
+    var(--card);
+}
+
+/* The body carries the landing's fixed navy (--bg); on /docs the columns outside the page panel (TOC,
+   margins) show it, so the body takes the docs background instead. */
+body:has(#nd-docs-layout) {
+  background: var(--color-fd-background);
+  color: var(--color-fd-foreground);
 }
 
 .podway-docs-wordmark {
@@ -34,7 +48,7 @@
 }
 
 .podway-docs-wordmark img {
-  filter: drop-shadow(0 0 14px rgba(47, 107, 255, 0.34));
+  filter: drop-shadow(0 0 14px color-mix(in srgb, var(--primary) 34%, transparent));
 }
 
 .podway-docs-wordmark > span {
@@ -58,7 +72,7 @@
 
 #nd-page {
   background:
-    radial-gradient(circle at 48% -8%, rgba(47, 107, 255, 0.09), transparent 30rem),
+    radial-gradient(circle at 48% -8%, color-mix(in srgb, var(--primary) 9%, transparent), transparent 30rem),
     var(--color-fd-background);
 }
 

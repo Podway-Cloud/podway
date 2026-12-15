@@ -30,10 +30,10 @@ const audits = (db: Database) =>
   db.select().from(landingExperimentAudit).where(eq(landingExperimentAudit.experimentId, EXP.id));
 
 describe("homepage traffic control", () => {
-  it("starts on the coded 50/50 split in period 1", async () => {
+  it("starts on the coded split (agent-computer 100%, A/B/C since 2026-11-10) in period 1", async () => {
     const db = await freshDb();
     const t = await getHomepageTraffic(db);
-    expect(t).toMatchObject({ mode: "split", one: null, period: 1, weights: { "agent-computer": 50, selfhost: 50 } });
+    expect(t).toMatchObject({ mode: "split", one: null, period: 1, weights: { "agent-computer": 100, business: 0, selfhost: 0 } });
   });
 
   it("saves a split atomically with an audit row and a new results period; an unchanged save is a no-op", async () => {
@@ -95,10 +95,12 @@ describe("homepage traffic control", () => {
     expect(p2!.period).toBe(2);
     expect(p2!.rows).toEqual([
       { variant: "agent-computer", visitors: 0, signups: 0, pods: 0 },
+      { variant: "business", visitors: 0, signups: 0, pods: 0 },
       { variant: "selfhost", visitors: 1, signups: 1, pods: 1 },
     ]);
     expect(p1!.rows).toEqual([
       { variant: "agent-computer", visitors: 1, signups: 1, pods: 0 },
+      { variant: "business", visitors: 0, signups: 0, pods: 0 },
       { variant: "selfhost", visitors: 0, signups: 0, pods: 0 },
     ]);
   });
@@ -110,7 +112,7 @@ describe("homepage traffic control", () => {
     const log = await getTrafficChangeLog(db);
     expect(log.map((e) => [e.who, e.what])).toEqual([
       ["Vels", "Only Self-host — split paused"],
-      ["Vels", "Split 30% Agent computer · 70% Self-host — new results period"],
+      ["Vels", "Split 30% Agent computer · 0% Small business · 70% Self-host — new results period"],
     ]);
   });
 
@@ -118,6 +120,6 @@ describe("homepage traffic control", () => {
     const live = { "agent-computer": 10, selfhost: 90 };
     expect(chooseLandingVariant(0.05, EXP, live)).toBe("agent-computer");
     expect(chooseLandingVariant(0.15, EXP, live)).toBe("selfhost");
-    expect(chooseLandingVariant(0.15, EXP)).toBe("agent-computer"); // coded 50/50 when no live split
+    expect(chooseLandingVariant(0.15, EXP)).toBe("agent-computer"); // coded agent-computer 100% when no live split
   });
 });

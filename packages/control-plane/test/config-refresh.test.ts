@@ -64,6 +64,24 @@ describe("refreshPodConfig — live config refresh", () => {
     expect(provider.refreshConfigCalls).toHaveLength(2);
   });
 
+  it("wake schedule + question setting: stored, validated, delivered with the old switches an old pod-agent reads", async () => {
+    const id = await runningPod();
+    // Never saved → the spec carries only the old switches (the pod-agent keeps the old behaviour).
+    await svc.setAgenticBehavior("u1", id, { hold: false, wake: true, autopick: false });
+    expect(provider.specPatches.get(id)?.relentless).toEqual({ hold: false, wake: true, autopick: false });
+    const schedule = { steps: [20, 60, 240], afterLast: "repeat", days: [1, 2, 3, 4, 5], quiet: { from: "22:00", to: "08:00" }, tz: "Europe/Paris" };
+    await svc.setAgenticBehavior("u1", id, { hold: false, wake: true, schedule, questions: { mode: "pick", pickAfterMin: 10, asksAfterMin: 20 } });
+    const rec = await store.get(id);
+    expect(rec?.relentlessSettings).toEqual({ schedule, questions: { mode: "pick", pickAfterMin: 10, asksAfterMin: 20 } });
+    expect(rec?.relentlessAutopick).toBe(true); // "pick" ⇒ autopick, so an old pod-agent still picks
+    expect(provider.specPatches.get(id)?.relentless).toEqual({ hold: false, wake: true, autopick: true, schedule, questions: rec?.relentlessSettings?.questions });
+    // Garbage is never stored: the saved schedule stays, autopick follows the (valid) new mode.
+    await svc.setAgenticBehavior("u1", id, { hold: false, wake: true, schedule: { steps: "x" }, questions: { mode: "wait", pickAfterMin: 10, asksAfterMin: 20 } });
+    const after = await store.get(id);
+    expect(after?.relentlessSettings?.schedule).toEqual(schedule);
+    expect(after?.relentlessAutopick).toBe(false);
+  });
+
   it("surfaces an older-image note (refreshed:false) without throwing", async () => {
     const id = await runningPod();
     provider.refreshConfigResult = { refreshed: false, note: "refresh script not present" };

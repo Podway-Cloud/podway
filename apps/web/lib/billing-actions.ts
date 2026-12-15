@@ -1,8 +1,7 @@
 "use server";
 
 import { requireUser, editionOss } from "./session";
-import { requireApprovedUser } from "./access";
-import { getBillingService } from "./pod-service";
+import { getBillingService, getPodService } from "./pod-service";
 import { stripeConfigured, stripePublishableKey } from "@podway/control-plane";
 import { syncOwnerBilling } from "./billing-sync";
 
@@ -37,12 +36,15 @@ export async function getPaymentMethod() {
   return getBillingService().getPaymentMethod(user.id);
 }
 
-/** Remove (detach) the owner's card. No-op when billing is off. Best-effort; refresh reflects it. */
+/** Remove (detach) the owner's card. No-op when billing is off. An account with any pod that isn't deleted
+ * must keep a card: its only card is refused (BillingService.detachPaymentMethod, ONLY_CARD_ERROR). */
 export async function removeCard(): Promise<{ ok: boolean; error?: string }> {
   if (billingOff()) return { ok: false, error: "Billing isn't enabled." };
   const user = await requireUser();
   try {
-    await getBillingService().detachPaymentMethod(user.id);
+    const deleted = ["gone", "destroyed", "destroying"];
+    const hasPods = (await getPodService().listPods(user.id)).some((p) => !deleted.includes(p.status));
+    await getBillingService().detachPaymentMethod(user.id, { hasPods });
     return { ok: true };
   } catch (e) {
     return { ok: false, error: e instanceof Error ? e.message : "Couldn't remove the card." };
@@ -81,9 +83,7 @@ export async function startAddCard(): Promise<
   if (billingOff()) return { error: "Billing isn't enabled." };
   const pubKey = stripePublishableKey();
   if (!pubKey) return { error: "Card payments aren't fully configured yet." };
-  // requireApprovedUser, not requireUser: creating Stripe customer/SetupIntent state is a mutation an
-  // unapproved user must not reach (pre-alpha security audit H2).
-  const user = await requireApprovedUser();
+  const user = await requireUser();
   try {
     const { clientSecret } = await getBillingService().createSetupIntent(user.id, user.email);
     // email is returned so the client can prime Stripe Link (one-click for returning Link users).
@@ -97,9 +97,7 @@ export async function startAddCard(): Promise<
  * webhook is the authoritative confirmation). */
 export async function markCardSaved(): Promise<void> {
   if (billingOff()) return;
-  // requireApprovedUser, not requireUser: this grants signup/referral CREDIT (money) — an unapproved
-  // user must not be able to self-grant it (pre-alpha security audit H2).
-  const user = await requireApprovedUser();
+  const user = await requireUser();
   const billing = getBillingService();
   await billing.setHasCard(user.id, true);
   // First card on file → grant the one-time signup credit + the referred-side referral credit (both

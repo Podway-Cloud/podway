@@ -13,16 +13,18 @@ const refreshLib = path.join(podBase, "refresh-common.sh");
 const cliDriftCanary = path.resolve(podBase, "../../../scripts/incus/cli-drift-canary.sh");
 
 describe("CLI drift canary", () => {
-  it("installs the exact requested candidates as root and fails closed", async () => {
+  // The CLIs ride the app bundle (fast-ship-loop D3a): the canary builds + gates a BUNDLE with the exact
+  // candidates, and fails closed when it cannot resolve them or the bundle carries other versions.
+  it("builds a bundle with the exact requested candidates, gates it, and fails closed", async () => {
     const src = await fs.readFile(cliDriftCanary, "utf8");
     expect(src).toContain('CLAUDE_CANDIDATE="${CLAUDE_CANDIDATE:-latest}"');
     expect(src).toContain('CODEX_CANDIDATE="${CODEX_CANDIDATE:-latest}"');
-    expect(src).toContain(
-      'incus exec "$NAME" -- npm i -g "@anthropic-ai/claude-code@$CLAUDE_CANDIDATE" "@openai/codex@$CODEX_CANDIDATE"',
-    );
-    expect(src).not.toMatch(/su - dev -c ['"]npm i -g/);
-    expect(src).not.toMatch(/npm i -g[^\n]+\|\| true/);
-    expect(src).toContain("candidate version mismatch");
+    expect(src).toContain('CLAUDE_CODE_VERSION="$CL_NEW" CODEX_VERSION="$CX_NEW" bash "$HERE/build-bundle.sh"');
+    expect(src).toContain('IMAGE=pod-base OUT="$OUT" bash "$HERE/bundle-gate.sh"');
+    expect(src).not.toMatch(/npm i(nstall)? -g/);
+    expect(src).not.toMatch(/build-bundle\.sh[^\n]+\|\| true/);
+    expect(src.match(/candidate version mismatch/g)?.length).toBe(2);
+    expect(src).toContain("CANARY_RESULT pass=$PASS claude_old=");
   });
 });
 
@@ -54,6 +56,36 @@ describe("pod-base first-boot init", () => {
     expect(src).not.toMatch(/ANTHROPIC_API_KEY|OAUTH_TOKEN|AUTH_TOKEN=/);
     // The credential-injection phase is gone: no /etc/podway/credentials handling.
     expect(src).not.toContain("/etc/podway/credentials");
+  });
+
+  // 2026-10-19: an update erased the afisha crawler's work in /tmp (Claude's default temp folder).
+  it("keeps Claude's temp folder on the home volume: private, dev-owned, pruned, for login shells too", async () => {
+    const src = await fs.readFile(initSh, "utf8");
+    const agentMain = await fs.readFile(path.join(podBase, "..", "..", "pod-agent", "src", "main.ts"), "utf8");
+    expect(src).toContain("CLAUDE_TMP=/home/dev/.cache/claude-tmp");
+    expect(src).toContain('chmod 700 "$CLAUDE_TMP"');
+    expect(src).toMatch(/find "\$CLAUDE_TMP" -mindepth 1 -type f -mtime \+14 -delete/);
+    expect(src).toContain("export CLAUDE_CODE_TMPDIR=$CLAUDE_TMP\" > /etc/profile.d/podway-claude-tmp.sh");
+    expect(agentMain).toContain("CLAUDE_CODE_TMPDIR: `${home}/.cache/claude-tmp`");
+  });
+
+  // 2026-11-13: Jest + Node caches in /tmp filled the 9.6 GB root disk (ogo.co.il dev at 85%).
+  it("puts dev's temp files (TMPDIR) on the home volume, for dev only, pruned", async () => {
+    const src = await fs.readFile(initSh, "utf8");
+    const agentMain = await fs.readFile(path.join(podBase, "..", "..", "pod-agent", "src", "main.ts"), "utf8");
+    expect(src).toContain("DEV_TMP=/home/dev/.cache/tmp");
+    expect(src).toMatch(/find "\$DEV_TMP" -mindepth 1 -type f -mtime \+14 -delete/);
+    expect(src).toContain('export TMPDIR=$DEV_TMP; fi" > /etc/profile.d/podway-tmpdir.sh');
+    expect(agentMain).toContain("TMPDIR: `${home}/.cache/tmp`");
+  });
+
+  // 2026-10-19: create-next-app now wires Tailwind THROUGH next.config.ts; replacing the file dropped it
+  // and the v0.8.62 build failed ("@apply unknown"). The image must patch the file, never overwrite it.
+  it("patches the starter's next.config.ts (keeps Tailwind) instead of replacing it", async () => {
+    const df = await fs.readFile(path.join(podBase, "Dockerfile"), "utf8");
+    expect(df).toContain("sed -i 's|const nextConfig: NextConfig = {|");
+    expect(df).toContain("grep -q allowedDevOrigins next.config.ts");
+    expect(df).not.toMatch(/printf '[^']*NextConfig[^']*' > next\.config\.ts/);
   });
 
   it("locks the app-secrets file 0600 dev-owned and wires the universal loader", async () => {
@@ -768,6 +800,149 @@ describe("pod-base runtime-literacy layer", () => {
     });
   });
 
+  describe("template node_modules — bind only while the app's packages match the template (Keep it, 2026-10-16)", () => {
+    it("same deps → bind; changed deps → drifted; lockfile picks the app's own package manager", async () => {
+      const src = await fs.readFile(initSh, "utf8");
+      const block = src.split(">>> podway:nm-drift")[1]?.split("<<< podway:nm-drift")[0];
+      expect(block, "sentinel-delimited nm-drift block must exist").toBeTruthy();
+      const dir = await fs.mkdtemp(path.join(os.tmpdir(), "podway-nm-"));
+      try {
+        const tpl = path.join(dir, "tpl.json");
+        await fs.writeFile(tpl, JSON.stringify({ name: "t", dependencies: { next: "16.0.0", react: "19.2.3" }, devDependencies: { typescript: "5" } }));
+        const run = (cmd: string) =>
+          execFileSync("bash", ["-c", `${block.slice(block.indexOf("\n") + 1)}\n${cmd}`]).toString().trim();
+        const app = path.join(dir, "app.json");
+        // Same deps in another key order + a different name/scripts: still the template → bind.
+        await fs.writeFile(app, JSON.stringify({ name: "mine", scripts: { dev: "next dev" }, devDependencies: { typescript: "5" }, dependencies: { react: "19.2.3", next: "16.0.0" } }));
+        expect(run(`pb_nm_drifted "${app}" "${tpl}" && echo DRIFT || echo SAME`)).toBe("SAME");
+        // An added package → drifted.
+        await fs.writeFile(app, JSON.stringify({ dependencies: { next: "16.0.0", react: "19.2.3", expo: "~57" }, devDependencies: { typescript: "5" } }));
+        expect(run(`pb_nm_drifted "${app}" "${tpl}" && echo DRIFT || echo SAME`)).toBe("DRIFT");
+        // No package.json yet (first boot, before the source copy) → not drifted → bind.
+        expect(run(`pb_nm_drifted "${path.join(dir, "missing.json")}" "${tpl}" && echo DRIFT || echo SAME`)).toBe("SAME");
+        // The app's own package manager, by lockfile.
+        expect(run(`pb_pkg_install_cmd "${dir}"`)).toBe("pnpm install");
+        await fs.writeFile(path.join(dir, "package-lock.json"), "{}");
+        expect(run(`pb_pkg_install_cmd "${dir}"`)).toBe("npm install");
+        await fs.writeFile(path.join(dir, "pnpm-lock.yaml"), "");
+        expect(run(`pb_pkg_install_cmd "${dir}"`)).toBe("pnpm install");
+      } finally {
+        await fs.rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("a cloned repo's packages are installed before the first dev-server start (BYO, 2026-10-17)", async () => {
+      // Policy check (order inside the background setup subshell): the install must come before
+      // start_dev_server, with the repo's own package manager. No runtime seam for the clone path.
+      const src = await fs.readFile(initSh, "utf8");
+      const setup = src.slice(src.indexOf('echo "podway: setup starting'));
+      const install = setup.indexOf('install_cmd=$(pb_pkg_install_cmd "$WORK")');
+      expect(install).toBeGreaterThan(0);
+      expect(install).toBeLessThan(setup.indexOf("    start_dev_server\n"));
+    });
+
+    it("the drifted branch skips the bind-mount, and the image build gives the templates to dev", async () => {
+      const src = await fs.readFile(initSh, "utf8");
+      const branch = src.split('pb_nm_drifted "$WORK/package.json"')[1]?.split("elif ")[0] ?? "";
+      expect(branch).toContain("node_modules stays on the volume");
+      expect(branch).not.toContain("mount --bind");
+      const prov = await fs.readFile(path.resolve(podBase, "../../../scripts/incus/provision-pod-base.sh"), "utf8");
+      expect(prov).toMatch(/tar --no-same-owner[^\n]*\n(#[^\n]*\n)*chown -R 1000:1000 \/opt\/env-templates/);
+    });
+  });
+
+  it("a second init run never starts a second setup beside a running one (male-zebra-5d96, 2026-12-01)", async () => {
+    const src = await fs.readFile(initSh, "utf8");
+    const fn = src.match(/^pb_setup_lock\(\) \{.*\}$/m)?.[0];
+    expect(fn, "pb_setup_lock must exist in init.sh").toBeTruthy();
+    // The setup subshell takes the lock before anything else, and lets go before the long-lived dev server.
+    const setup = src.slice(src.indexOf("  (\n    set +e\n"));
+    expect(setup.indexOf("if ! pb_setup_lock; then")).toBeGreaterThan(0);
+    expect(setup.indexOf("if ! pb_setup_lock; then")).toBeLessThan(setup.indexOf('echo "podway: setup starting'));
+    expect(setup.indexOf("exec 9>&-")).toBeLessThan(setup.indexOf("    start_dev_server\n"));
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "setup-lock-"));
+    try {
+      const env = { ...process.env, PB_SETUP_LOCK: path.join(dir, "lock") };
+      const tryLock = () => execFileSync("bash", ["-c", `${fn}\npb_setup_lock && echo GOT || echo BUSY`], { env, encoding: "utf8" }).trim();
+      const { spawn } = await import("node:child_process");
+      const holder = spawn("bash", ["-c", `${fn}\npb_setup_lock && echo held && sleep 3`], { env });
+      await new Promise((r) => holder.stdout.once("data", r));
+      expect(tryLock()).toBe("BUSY");
+      holder.kill();
+      await new Promise((r) => holder.once("exit", r));
+      expect(tryLock()).toBe("GOT");
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("setup moves into its own scope so a pod-agent restart cannot kill it (compact-swift-6dca, 2026-12-13)", async () => {
+    const src = await fs.readFile(initSh, "utf8");
+    const fn = src.match(/^pb_own_scope\(\) \{[\s\S]*?^\}$/m)?.[0];
+    expect(fn, "pb_own_scope must exist in init.sh").toBeTruthy();
+    // Called right after the lock, before any setup work.
+    const setup = src.slice(src.indexOf("  (\n    set +e\n"));
+    const call = setup.indexOf('pb_own_scope "$BASHPID"');
+    expect(call).toBeGreaterThan(setup.indexOf("if ! pb_setup_lock; then"));
+    expect(call).toBeLessThan(setup.indexOf('echo "podway: setup starting'));
+    // Runtime: a stub busctl records the transient-scope request. (Real proof — a unit stop leaves the
+    // scoped subshell alive, the unscoped one dies — was run with systemd-run on the Phoenix host.)
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "own-scope-"));
+    try {
+      await fs.writeFile(path.join(dir, "busctl"), `#!/bin/sh\necho "$@" > ${dir}/args\n`, { mode: 0o755 });
+      execFileSync("bash", ["-c", `${fn}\npb_own_scope 4242`], { env: { ...process.env, PATH: `${dir}:${process.env.PATH}` } });
+      const args = await fs.readFile(path.join(dir, "args"), "utf8");
+      expect(args).toContain("StartTransientUnit");
+      expect(args).toMatch(/podway-setup-4242\.scope fail 1 PIDs au 1 4242 0/);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("one OOM kill does not stop the whole pod-agent unit (OOMPolicy=continue)", async () => {
+    // Policy check: the unit is a heredoc in the image script, nothing to invoke here. Runtime proof
+    // was on a test pod: a memory hog in the agent cgroup restarted the unit and killed a sleeper
+    // without this line; with it, NRestarts stayed and the sleeper lived (2026-10-28).
+    const prov = await fs.readFile(path.resolve(podBase, "../../../scripts/incus/provision-pod-base.sh"), "utf8");
+    const unit = prov.split("cat > /etc/systemd/system/podway-agent.service <<'UNIT'")[1]?.split("\nUNIT")[0] ?? "";
+    expect(unit).toMatch(/^OOMPolicy=continue$/m);
+  });
+
+  describe("reboot: the dev server waits for app secrets (Digital_Assistent, 2026-11-01)", () => {
+    async function waitFn(): Promise<string> {
+      const src = await fs.readFile(initSh, "utf8");
+      const m = src.match(/^pb_wait_secrets\(\) \{[\s\S]*?^\}$/m);
+      expect(m, "pb_wait_secrets must exist in init.sh").toBeTruthy();
+      return m![0];
+    }
+    function run(fn: string, dir: string, extra = ""): { out: string; ms: number } {
+      const t = Date.now();
+      const out = execFileSync("bash", ["-c", `${fn}\n${extra}\nPB_SECRETS_KEYS=${dir}/keys PB_SECRETS_ENV=${dir}/env PB_SECRETS_WAIT=5 pb_wait_secrets`]).toString();
+      return { out, ms: Date.now() - t };
+    }
+
+    it("waits until secrets.env arrives when secrets are expected", async () => {
+      const dir = await fs.mkdtemp(path.join(os.tmpdir(), "pbw-"));
+      await fs.writeFile(path.join(dir, "keys"), "GOOGLE_CLIENT_ID\n");
+      const r = run(await waitFn(), dir, `( sleep 1; echo GOOGLE_CLIENT_ID=x > ${dir}/env ) &`);
+      expect(r.ms).toBeGreaterThanOrEqual(900);
+      expect(r.ms).toBeLessThan(4500);
+      expect(r.out).toMatch(/waited \d+s for app secrets/);
+    });
+
+    it("does not wait when no secrets are expected", async () => {
+      const dir = await fs.mkdtemp(path.join(os.tmpdir(), "pbw-"));
+      const r = run(await waitFn(), dir);
+      expect(r.ms).toBeLessThan(900);
+      expect(r.out).toBe("");
+    });
+
+    it("the reboot launch runs the wait, then the dev server and startup commands, in the background", async () => {
+      const src = await fs.readFile(initSh, "utf8");
+      expect(src).toContain('if [ -f "$SETUP_MARKER" ]; then ( pb_wait_secrets; start_dev_server; run_startup_commands ) & fi');
+    });
+  });
+
   describe("guest hostname from the pod name", () => {
     async function sanitize(name: string): Promise<string> {
       const src = await fs.readFile(initSh, "utf8");
@@ -976,6 +1151,9 @@ describe("pod-base runtime-literacy layer", () => {
       expect(info).toContain("relay:");
       expect(info).toContain("PODWAY_RELAY_PROXY");
       expect(info).toMatch(/tools:.*podway msg/);
+      // The built-in Postgres (init.sh starts it every boot) must be discoverable, or an
+      // agent installs a second one.
+      expect(info).toMatch(/db:\s+postgres on localhost:5432.*~\/\.pgdata.*'app'.*DATABASE_URL/);
       expect(run(["preview"]).trim()).toBe("https://brave-otter-4f2a.podway.site");
     } finally {
       await fs.rm(spec, { force: true });
@@ -1004,6 +1182,28 @@ describe("runtime-rules.md names the podway capability surface", () => {
     expect(rules).toContain("podway msg");
     expect(rules).toContain("podway fetch get");
     expect(rules).toContain("podway secrets");
+  });
+  // Moving a project in: an agent asked for 20 env vars key-by-key (one chat message each) when the
+  // owner could have pasted their whole .env once. The rule must name the batch ask + the per-host export.
+  it("moving a project in: find every env name, ONE message, one paste, host config translated", () => {
+    expect(rules).toContain("Moving an existing project in? Ask for ALL its settings at once");
+    expect(rules).toContain("ONE message, no per-key requests");
+    // ogo.co.il dev (2026-10-29) used `dev stop` (a pause) to serve its own production build on :3000.
+    expect(rules).toContain("Serving a production build instead of the dev server");
+    expect(rules).toContain("`podway dev disable` — lasting, survives reboots");
+    // A pod agent told its owner custom domains might not exist (2026-10-28) — they do, in the cockpit.
+    expect(rules).toContain("The owner's own domain");
+    expect(rules).toContain("`/domain`");
+    expect(rules).toContain("?tab=secrets");
+    expect(rules).toContain("vercel env pull .env.production --environment=production");
+    expect(rules).toContain("netlify env:list --plain");
+    expect(rules).toContain("heroku config --shell");
+    expect(rules).toMatch(/Railway.*Raw Editor/);
+    expect(rules).toMatch(/Fly.*can't be read back/);
+    expect(rules).toMatch(/never key-by-key/i);
+    expect(rules).toContain("NEXTAUTH_URL");
+    expect(rules).toMatch(/vercel\.json.*crons.*podway schedule/);
+    expect(rules).toMatch(/Procfile.*podway startup/);
   });
 });
 
@@ -1174,5 +1374,27 @@ describe("relentless gate follows the hold switch", () => {
     expect(run("off")).not.toContain("be relentless");
     expect(run("off")).toContain("keep me");
     expect(run("on")).toContain("be relentless");
+  });
+});
+
+// "Sign in through your pod" (agent-credentials: remote sign-in, 2026-11-01). Policy check: the
+// package list is install-script text with nothing to invoke here — the runtime proof is the image
+// build's own `google-chrome --version && command -v Xvfb && command -v x11vnc` line.
+describe("remote sign-in browser packages", () => {
+  const prov = () => fs.readFile(path.resolve(podBase, "../../../scripts/incus/provision-pod-base.sh"), "utf8");
+  const df = () => fs.readFile(path.join(podBase, "Dockerfile"), "utf8");
+  it("bakes real Google Chrome stable, Xvfb and x11vnc in BOTH the Incus image and the Dockerfile", async () => {
+    for (const src of [await prov(), await df()]) {
+      expect(src).toContain("https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb");
+      expect(src).toMatch(/apt-get install -y[^\n]*--no-install-recommends xvfb x11vnc/);
+    }
+    expect(await prov()).toContain("google-chrome --version && command -v Xvfb && command -v x11vnc");
+  });
+  it("bakes a normal desktop font set (Latin/Greek/Cyrillic + other scripts, metric-compatible Arial/Times, colour emoji) in BOTH", async () => {
+    for (const src of [await prov(), await df()])
+      expect(src).toMatch(/apt-get install -y[^\n]*--no-install-recommends xvfb x11vnc fonts-liberation fonts-noto-core fonts-noto-color-emoji/);
+  });
+  it("does NOT pull Debian's novnc/websockify (~600 MB of Python)", async () => {
+    for (const src of [await prov(), await df()]) expect(src).not.toMatch(/apt-get install[^\n]*\b(novnc|websockify)\b/);
   });
 });

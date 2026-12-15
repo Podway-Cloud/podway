@@ -10,11 +10,14 @@ export default function KeyBar({
   ctrlActive,
   onToggleCtrl,
   onPaste,
+  onText,
 }: {
   onSeq: (seq: string) => void;
   ctrlActive: boolean;
   onToggleCtrl: () => void;
   onPaste: () => void;
+  /** Open the terminal's text in a natively selectable sheet. */
+  onText: () => void;
 }) {
   const delay = useRef<ReturnType<typeof setTimeout> | null>(null);
   const repeat = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -74,6 +77,9 @@ export default function KeyBar({
       </button>
       <button aria-label="Paste" onMouseDown={(e) => e.preventDefault()} onClick={onPaste}>
         📋
+      </button>
+      <button aria-label="Text view" onMouseDown={(e) => e.preventDefault()} onClick={onText}>
+        Text
       </button>
       {/* Device soft-keyboards don't auto-repeat Backspace into xterm, so keep a
           hold-to-repeat ⌫ alongside Paste. */}

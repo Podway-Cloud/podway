@@ -12,7 +12,9 @@ if [ -n "${PODWAY_WG_CONF:-}" ]; then
   echo "[wg-up] configuring wg0"
   umask 077
   mkdir -p /etc/wireguard
-  printf '%s\n' "$PODWAY_WG_CONF" > /etc/wireguard/wg0.conf
+  # wg-narrow.sh: a multi-box config gets box 1's tunnel-net claim narrowed to its /32 (multi-box-us D5).
+  printf '%s\n' "$PODWAY_WG_CONF" | sh /usr/local/bin/wg-narrow.sh > /etc/wireguard/wg0.conf \
+    || printf '%s\n' "$PODWAY_WG_CONF" > /etc/wireguard/wg0.conf  # a broken filter never costs the tunnel
   # The peer config from the secret has no keepalive; without one our Fly-side NAT
   # mapping + WG handshake expire when idle and the box can't push data back, so
   # terminal/preview I/O over the tunnel stalls. [Peer] is the last section, so

@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
+  FailingEpisodes,
+  reportsStartupFailure,
+  STAYED_UP_MS,
   collectDescendants,
   declaredStartupProcesses,
   devServerProcess,
@@ -11,7 +14,10 @@ import {
   pausePath,
   pidfileState,
   respawnStartupProcess,
+  devShell,
+  withSecretsWait,
   shouldCleanNextCache,
+  finishedCleanly,
   type StartupProcess,
   leadingCdPath,
 } from "../src/startup-supervisor.js";
@@ -209,6 +215,8 @@ describe("shouldCleanNextCache — corrupted-.next recovery", () => {
     expect(shouldCleanNextCache(dev, 0)).toBe(false); // first failure: likely a code error, not the cache
     expect(shouldCleanNextCache(dev, 1)).toBe(true); // a failed-to-serve respawn → suspect corruption
     expect(shouldCleanNextCache(worker, 5)).toBe(false); // non-dev process has no build cache to wipe
+    expect(shouldCleanNextCache(dev, 0, true)).toBe(true); // a recovery of the dev server cleans at once
+    expect(shouldCleanNextCache(worker, 0, true)).toBe(false); // a recovery of another entry never wipes ~/work/.next
   });
 
   it("points at the workspace's .next", () => {
@@ -270,13 +278,25 @@ describe("respawnStartupProcess", () => {
       writePidfile: (f, p) => (written[f] = p),
     });
     expect(pid).toBe(555);
-    expect(calls.cmd).toBe("bash");
-    expect(calls.args).toEqual(["-lc", "node worker.js"]);
-    expect(calls.opts).toMatchObject({ cwd: WORK, detached: true, uid: 1000, gid: 1000 });
+    // setpriv --init-groups, not spawn(uid): libuv's uid drop clears supplementary groups,
+    // so a startup command lost dev's `docker` group.
+    expect(calls.cmd).toBe("setpriv");
+    expect(calls.args).toEqual(["--reuid=1000", "--regid=1000", "--init-groups", "bash", "-lc", withSecretsWait("node worker.js")]);
+    expect(calls.opts).toMatchObject({ cwd: WORK, detached: true });
+    expect(calls.opts).not.toHaveProperty("uid");
+    expect(calls.opts).not.toHaveProperty("gid");
     expect((calls.opts!.env as Record<string, string>).HOME).toBe(HOME);
     expect(calls.opts!.stdio).toEqual(["ignore", 7, 7]);
     expect(written["/p/worker.pid"]).toBe(555);
     expect(unrefd).toBe(true);
+  });
+
+  it("devShell: setpriv with dev's groups as root, plain bash -lc otherwise", () => {
+    expect(devShell("docker ps", 1000, 1000)).toEqual([
+      "setpriv",
+      ["--reuid=1000", "--regid=1000", "--init-groups", "bash", "-lc", "docker ps"],
+    ]);
+    expect(devShell("docker ps")).toEqual(["bash", ["-lc", "docker ps"]]);
   });
 
   it("does not write a pidfile when spawn yields no pid", () => {
@@ -325,5 +345,44 @@ describe("leadingCdPath", () => {
 
   it("requires a separator, so a bare cd is not treated as a prefix", () => {
     expect(leadingCdPath("cd /home/dev/work")).toBeNull();
+  });
+});
+
+// crypto sail club, 2026-11-15: timed jobs that end on purpose were restarted, flagged and bug-reported.
+describe("finishedCleanly", () => {
+  it("a startup job that exited 0 is finished; a failure, a kill or the dev server is not", () => {
+    const job = { slug: "t01-shadow" } as Parameters<typeof finishedCleanly>[0];
+    const dev = { slug: "dev-server" } as Parameters<typeof finishedCleanly>[0];
+    expect(finishedCleanly(job, 0)).toBe(true);
+    expect(finishedCleanly(job, 1)).toBe(false);
+    expect(finishedCleanly(job, null)).toBe(false);
+    expect(finishedCleanly(job, undefined)).toBe(false);
+    expect(finishedCleanly(dev, 0)).toBe(false);
+  });
+});
+
+describe("agent-job failures (alerts option B)", () => {
+  it("files a platform bug report only for the dev server, never for an agent's own job", () => {
+    expect(reportsStartupFailure("dev-server")).toBe(true);
+    expect(reportsStartupFailure("t01-shadow")).toBe(false);
+  });
+
+  it("keeps one episode while a job flaps, and ends it only after 10 minutes up", () => {
+    const e = new FailingEpisodes();
+    const t = "startup:t01-shadow";
+    expect(e.failed(t, 1000)).toBe(true);
+    // A recovery respawn reads alive for a tick, then it exits again: SAME problem, same `since`.
+    e.alive(t, 2000);
+    e.dead(t);
+    expect(e.failed(t, 700_000)).toBe(false);
+    expect(e.snapshot()[t]).toBe(1000);
+    // Up for 9 minutes is not fixed…
+    e.alive(t, 800_000);
+    e.alive(t, 800_000 + 9 * 60_000);
+    expect(e.snapshot()[t]).toBe(1000);
+    // …10 minutes is. A later failure is a NEW problem.
+    e.alive(t, 800_000 + STAYED_UP_MS);
+    expect(e.snapshot()[t]).toBeUndefined();
+    expect(e.failed(t, 2_000_000)).toBe(true);
   });
 });

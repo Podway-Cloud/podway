@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
+import { mkdirOwned } from "./owned-fs.js";
 
 /**
  * Supervision for the pod's long-running NON-agent processes: the dev server and the
@@ -154,6 +155,25 @@ export function parseListeningPids(ssOutput: string): number[] {
  * `root`; cycle-safe (a malformed ppid loop can't hang it). Extracted (with an injectable lookup) so
  * the tree-reaping restart is unit-testable without spawning real processes.
  */
+/**
+ * Whether a pid belongs to the pod's user — the only processes the port reaper may kill. A published
+ * Docker port is held by `docker-proxy` (root); reaping it to "free :3000" left the containers running
+ * but localhost:3000 dead, so the supervisor kept restarting a healthy app (ogo.co.il growth, Twenty,
+ * 2026-11-02). Reads the real uid from /proc/<pid>/status; unreadable → not ours (never kill blind).
+ */
+export function isPodUserPid(
+  pid: number,
+  uid = 1000,
+  readStatus: (pid: number) => string = (p) => readFileSync(`/proc/${p}/status`, "utf8"),
+): boolean {
+  try {
+    const m = /^Uid:\s+(\d+)/m.exec(readStatus(pid));
+    return !!m && Number(m[1]) === uid;
+  } catch {
+    return false;
+  }
+}
+
 export function collectDescendants(root: number, children: (pid: number) => number[]): number[] {
   const found: number[] = [];
   const seen = new Set<number>([root]);
@@ -214,8 +234,19 @@ export function nextCacheDir(work: string): string {
  * respawn that came up but never served — the corrupted-`.next` signature. A first failure
  * doesn't trigger it (the cause is usually a code error, not the cache).
  */
-export function shouldCleanNextCache(p: StartupProcess, consecutiveFailedServes: number): boolean {
-  return p.slug === "dev-server" && consecutiveFailedServes >= 1;
+/**
+ * A startup command that exited 0 is FINISHED, not failing: a timed job ending at its deadline. Restarting it
+ * raised "restarted" banners, a "keeps failing" card and a bug report per job on crypto sail club (2026-11-15).
+ * The dev server is a server: it is always kept up.
+ */
+export function finishedCleanly(p: StartupProcess, exitCode: number | null | undefined): boolean {
+  return p.slug !== "dev-server" && exitCode === 0;
+}
+
+export function shouldCleanNextCache(p: StartupProcess, consecutiveFailedServes: number, recovery = false): boolean {
+  // A recovery attempt cleans at once — but still only for the dev server. It used to wipe ~/work/.next on a
+  // recovery of ANY entry: a time-boxed trading probe on crypto sail club wiped the site's cache twice (2026-11-13).
+  return p.slug === "dev-server" && (recovery || consecutiveFailedServes >= 1);
 }
 
 /**
@@ -257,6 +288,41 @@ export interface RespawnDeps {
   spawnFn?: typeof spawn;
   openLog?: (logfile: string) => number;
   writePidfile?: (pidfile: string, pid: number) => void;
+  /** Told the respawned process's exit code (null + signal when killed) — the evidence a crash-loop
+   * finding carries. Only for processes this pod-agent spawned; init.sh's boot launch has none. */
+  onExit?: (code: number | null, signal: string | null) => void;
+}
+
+/**
+ * `bash -lc <cmd>` as dev. As root, drop via `setpriv --init-groups` rather than spawn's
+ * uid/gid: libuv clears supplementary groups on a uid drop, so a user command lost dev's
+ * `docker` group (init.sh's `su - dev` keeps them).
+ */
+/**
+ * Wrap a supervised command so it waits for the app secrets after a restart. A restart wipes
+ * /etc/podway/secrets.env and the control plane re-pushes it seconds later; init.sh's boot launch waits,
+ * but a respawn, `podway dev restart` or `podway startup restart` in that gap started the app without its
+ * keys — on test:1 the pod's own agent saw "NOT serving" and ran `podway dev restart` 43 s after boot
+ * (2026-11-01). Waits only when secrets are EXPECTED (key names kept on the home volume), at most
+ * `maxS` seconds, then loads the file into the command's environment.
+ */
+export function withSecretsWait(
+  cmd: string,
+  paths: { env?: string; keys?: string; maxS?: number } = {},
+): string {
+  const env = paths.env ?? "/etc/podway/secrets.env";
+  const keys = paths.keys ?? "$HOME/.podway/secrets-keys";
+  const max = paths.maxS ?? 120;
+  return (
+    `if [ ! -s "${env}" ] && [ -s "${keys}" ]; then _w=0; ` +
+    `while [ ! -s "${env}" ] && [ "$_w" -lt ${max} ]; do sleep 1; _w=$((_w + 1)); done; ` +
+    `echo "[podway] waited \${_w}s for app secrets"; set -a; . "${env}" 2>/dev/null; set +a; fi; ${cmd}`
+  );
+}
+
+export function devShell(cmd: string, uid?: number, gid?: number): [string, string[]] {
+  if (uid == null) return ["bash", ["-lc", cmd]];
+  return ["setpriv", [`--reuid=${uid}`, `--regid=${gid ?? uid}`, "--init-groups", "bash", "-lc", cmd]];
 }
 
 /**
@@ -273,23 +339,23 @@ export function respawnStartupProcess(p: StartupProcess, deps: RespawnDeps): num
   const openLog =
     deps.openLog ??
     ((f: string) => {
-      mkdirSync(dirname(f), { recursive: true });
+      mkdirOwned(dirname(f), deps.uid, deps.gid);
       return openSync(f, "a");
     });
   const writePid = deps.writePidfile ?? ((f: string, pid: number) => writeFileSync(f, `${pid}\n`));
   const doSpawn = deps.spawnFn ?? spawn;
   const fd = openLog(p.logfile);
   try {
-    const child = doSpawn("bash", ["-lc", p.command], {
+    const [bin, args] = devShell(withSecretsWait(p.command), deps.uid, deps.gid);
+    const child = doSpawn(bin, args, {
       cwd: p.cwd,
       detached: true,
       stdio: ["ignore", fd, fd],
-      ...(deps.uid != null ? { uid: deps.uid } : {}),
-      ...(deps.gid != null ? { gid: deps.gid } : {}),
       // `bash -l` re-derives the login environment (profile, /etc/profile.d — where the
-      // pod's secrets and PATH live); HOME/USER must be seeded since spawn(uid) doesn't.
+      // pod's secrets and PATH live); HOME/USER must be seeded since setpriv doesn't.
       env: { HOME: deps.home, USER: "dev", LOGNAME: "dev", PATH: process.env.PATH ?? "" },
     });
+    if (deps.onExit) child.on?.("exit", (code, signal) => deps.onExit?.(code, signal));
     child.unref();
     if (child.pid) writePid(p.pidfile, child.pid);
     return child.pid ?? 0;
@@ -343,5 +409,85 @@ export function pidfileFromPreviousBoot(p: string): boolean {
     return statSync(p).mtimeMs < boot;
   } catch {
     return false;
+  }
+}
+
+/** The last `n` non-empty lines of a log, each capped — what a crash-loop finding shows. */
+export function tailLines(text: string, n = 10): string[] {
+  return text
+    .split("\n")
+    .map((l) => l.trimEnd())
+    .filter(Boolean)
+    .slice(-n)
+    .map((l) => (l.length > 300 ? `${l.slice(0, 300)}…` : l));
+}
+
+/**
+ * Restart the dev server for a secrets.env change? `prev`/`next` are content fingerprints (undefined =
+ * not looked yet, null = no file/empty). Not on the first look, not when unchanged or wiped (a restart
+ * wipes it; the re-push follows), and not on the first push after boot when the app was WAITING for it
+ * (secrets-keys present: withSecretsWait loads the file itself).
+ */
+export function restartForSecrets(
+  prev: string | null | undefined,
+  next: string | null,
+  o: { keysFileExists: boolean; devRunning: boolean },
+): boolean {
+  if (prev === undefined || prev === next || next === null) return false;
+  if (prev === null && o.keysFileExists) return false;
+  return o.devRunning;
+}
+
+/** A failing job counts as fixed only once it has stayed up this long (alerts option B, rule 3). */
+export const STAYED_UP_MS = 10 * 60_000;
+
+/**
+ * Which backed-off startup jobs file an automatic platform bug report. Only the dev server: every
+ * other `startup:*` job is one the AGENT added, so its crash loop is the agent's bug, not podway's —
+ * those reports were inbox noise (crypto sail club's t01-shadow, 2026-11-15). The agent is told
+ * instead, by one pod message (control-plane agent-job-notice).
+ */
+export function reportsStartupFailure(slug: string): boolean {
+  return slug === "dev-server";
+}
+
+/**
+ * Failing EPISODES of startup jobs: when each problem began, held through flapping. A job that exits
+ * at once is respawned every ~10 min and may read "alive" for one tick, which clears the backed-off
+ * flag — the episode must not restart then, or the agent would be re-told on every retry. It ends only
+ * after the job has stayed up {@link STAYED_UP_MS}, or when its entry is gone.
+ */
+export class FailingEpisodes {
+  private readonly since = new Map<string, number>();
+  private readonly upSince = new Map<string, number>();
+
+  /** The job was backed off. True when this starts a NEW episode. */
+  failed(target: string, now: number): boolean {
+    this.upSince.delete(target);
+    if (this.since.has(target)) return false;
+    this.since.set(target, now);
+    return true;
+  }
+
+  /** The job was seen dead (not yet backed off): the up-streak is broken. */
+  dead(target: string): void {
+    this.upSince.delete(target);
+  }
+
+  /** The job was seen alive. Ends its episode once it has stayed up long enough. */
+  alive(target: string, now: number): void {
+    if (!this.since.has(target)) return;
+    const up = this.upSince.get(target) ?? now;
+    this.upSince.set(target, up);
+    if (now - up >= STAYED_UP_MS) this.forget(target);
+  }
+
+  forget(target: string): void {
+    this.since.delete(target);
+    this.upSince.delete(target);
+  }
+
+  snapshot(): Record<string, number> {
+    return Object.fromEntries(this.since);
   }
 }

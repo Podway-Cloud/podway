@@ -31,10 +31,22 @@ export interface RelayAuthority {
   markConnected(ownerId: string, loginDomains: string[]): Promise<void>;
   /** Keep-alive while the socket is up. */
   heartbeat(ownerId: string): Promise<void>;
+  /** Store the relay's latest health report (an untrusted `relay-health` frame; sanitized here). */
+  recordHealth?(ownerId: string, raw: unknown): Promise<void>;
   /** The socket closed and we know it. */
   markDisconnected(ownerId: string): Promise<void>;
   /** Reap connection rows disconnected longer than `olderThanMs`; returns how many were removed. */
   reapStaleConnections(olderThanMs: number): Promise<number>;
+}
+
+/** A verified bridge token (see @podway/auth/bridge-token), plus — for a preview token close to expiry —
+ * its 1-hour successor, so a box edge can slide the session without holding the secret. */
+export interface TokenCheck {
+  userId: string;
+  podId: string;
+  purpose: "terminal" | "preview";
+  exp: number;
+  renewed?: string;
 }
 
 export interface GatewayConfig {
@@ -48,7 +60,7 @@ export interface GatewayConfig {
   /** Relay registry. Absent → the /relay endpoint 404s and nothing else changes. */
   relays?: import("./relay-registry.js").RelayRegistry;
   /** Public wss:// base a relay dials to reach this gateway, e.g.
-   * "wss://gateway.podway.cloud". Used to build the copy-paste command a pod hands its
+   * "wss://gw.podway.site". Used to build the copy-paste command a pod hands its
    * owner. Absent → the pod-pairing convenience is off (the dashboard still works). */
   relayConnectUrl?: string;
   /** Authority that validates relay pairing codes and records connection state,
@@ -65,7 +77,7 @@ export interface GatewayConfig {
   /** Resolve a running pod's pod-agent WebSocket URL. */
   resolveAgentUrl: (podId: string) => Promise<string>;
   /**
-   * Preview URL base host (e.g. "preview.podway.cloud"). When set, the gateway
+   * Preview URL base host (e.g. "podway.site"). When set, the gateway
    * also serves `<slug>.<previewBase>` by proxying to the pod's app port. Unset
    * (local/dev) → previews disabled, terminal-only.
    */
@@ -79,22 +91,34 @@ export interface GatewayConfig {
    * leaves it unset and every custom-hostname request falls through to the normal 404. Consulted
    * ONLY for a host we do not otherwise recognise, so it costs nothing on the hot paths.
    */
-  resolveCustomHost?: (hostname: string) => Promise<string | null>;
+  resolveCustomHost?: (hostname: string) => Promise<CustomHostRoute>;
   /** Pod app port the preview proxies to (default 3000). */
   previewPort?: number;
-  /** The main app origin (e.g. "https://podway.cloud"). When set, an
+  /** The main app origin (e.g. "https://podway.io"). When set, an
    * unauthenticated BROWSER hitting a private preview is redirected here to sign
    * in (the session cookie is domain-shared, so the retry then works) instead of
    * a bare 401. */
   appOrigin?: string;
+  /** "Made with Podway" badge on/off for a pod (cloud: control-plane loadBadgeOn). Absent (self-host,
+   * tests) → no badge ever. Consulted only for a page load of a PUBLIC preview, cached 60 s per pod;
+   * the script is served from `${appOrigin}/badge.js`, so it also needs appOrigin. */
+  badgeFor?: (pod: { podId: string; ownerId: string }) => Promise<boolean>;
   /** Resolve a running pod's preview origin, e.g. `http://[ip]:3000`. */
   resolvePreviewOrigin?: (podId: string) => Promise<string>;
+  /** Box edge mode (per-box-edge): serve previews + custom domains only — no terminals, relay or
+   * sweeps. The control/auth hooks are then backed by the Fly gateway's /edge/* endpoints. */
+  edge?: boolean;
+  /** Verify a bridge token. Unset → locally with BETTER_AUTH_SECRET (the Fly gateway). A box edge sets
+   * it to ask the Fly gateway, so no box holds the secret. */
+  checkToken?: (token: string) => Promise<TokenCheck | null>;
+  /** Handler for `/edge/*` on our own hosts: the Fly gateway's box-edge authority, or a box edge's
+   * local endpoints (TLS ask). Unset → 404. */
+  edgeEndpoints?: (req: IncomingMessage, res: import("node:http").ServerResponse) => void | Promise<void>;
   host?: string;
   port?: number;
   /** Idle threshold handed to the control-plane idle policy. */
-  /** Pods to re-check per sweep. Bounded so a large fleet rotates instead of
-   * hammering the provider once a minute. */
-  reconcilePerSweep?: number;
+  /** How often every non-terminal pod is reconciled (status + per-pod exchanges). 0 disables. */
+  reconcileSweepMs?: number;
   /** How often the idle sweep runs. */
   tickMs?: number;
   /** How often the provisioner sweep runs (builds "provisioning" pods). Fast so
@@ -112,3 +136,6 @@ export interface GatewayConfig {
    * 0 disables. */
   maintenanceRefreshIdleMs?: number;
 }
+
+/** A custom hostname serves a pod (its slug), redirects to its main name (bare domain + www), or is unknown. */
+export type CustomHostRoute = string | { redirect: string } | null;

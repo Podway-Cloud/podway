@@ -1,12 +1,12 @@
 import { notFound } from "next/navigation";
-import { requireApprovedUser } from "@/lib/access";
-import { editionOss } from "@/lib/session";
+import { editionOss, requireUser } from "@/lib/session";
 import { customDomainsProvisioned } from "@/lib/custom-domain-config";
 import { getPodService } from "@/lib/pod-service";
 import { ControlError } from "@podway/control-plane";
 import DashboardPage from "@/components/dashboard-page";
 import CustomDomainWizard from "@/components/custom-domain-wizard";
 import { cloudflareOAuthConfigured } from "@/lib/cloudflare-oauth";
+import { cloudflareStatus } from "@/lib/cloudflare-connection";
 
 export const dynamic = "force-dynamic";
 
@@ -16,7 +16,7 @@ export const dynamic = "force-dynamic";
  * already loaded + editable.
  */
 export default async function DomainPage({ params }: { params: Promise<{ slug: string }> }) {
-  const user = await requireApprovedUser();
+  const user = await requireUser();
   const { slug } = await params;
   if (editionOss()) notFound(); // cloud-only feature
   // A bookmarked or guessed URL must 404 while the TLS edge is unprovisioned — the hidden Settings
@@ -34,7 +34,11 @@ export default async function DomainPage({ params }: { params: Promise<{ slug: s
 
   return (
     <DashboardPage backHref={`/dashboard/pods/${slug}?tab=settings`} backLabel={name} title="Custom domain">
-      <CustomDomainWizard slug={slug} cloudflareEnabled={cloudflareOAuthConfigured()} />
+      <CustomDomainWizard
+        slug={slug}
+        cloudflareEnabled={cloudflareOAuthConfigured()}
+        cloudflareStatus={cloudflareOAuthConfigured() ? await cloudflareStatus(user.id).catch(() => "none" as const) : "none"}
+      />
     </DashboardPage>
   );
 }

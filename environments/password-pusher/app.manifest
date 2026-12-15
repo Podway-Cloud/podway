@@ -1,0 +1,13 @@
+# Password Pusher per-app config for the shared app-admin engine (environments/_shared/app-admin).
+# ONE container: Rails + Solid Queue worker behind Thruster, SQLite + uploaded files in the `storage` volume.
+APP_PROJECT=password-pusher
+APP_SERVICE=password-pusher
+APP_IMAGE_VAR=PWPUSH_IMAGE
+# Rails' health route: 200 once the server boots (after its own db:migrate).
+APP_HEALTH_URL=http://localhost:3000/up
+DB_TYPE=none
+APP_DATA_VOLUMES="storage"
+# Live SQLite files can be torn by a copy: snapshot with the app stopped.
+APP_SNAPSHOT_STOP=1
+# PWPUSH_MASTER_KEY encrypts every push: a changed key makes the stored ones unreadable.
+KEYGUARD_VAR=PWPUSH_MASTER_KEY

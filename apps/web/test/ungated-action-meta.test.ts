@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
  *
  * A `"use server"` module exports Server Actions — each one is a directly-invocable POST, so a page
  * gate does NOT protect it (pre-Alpha audit H2). EVERY exported async function in such a module MUST
- * therefore enforce its own auth: either an inline `requireUser()/requireApprovedUser()/requireAdmin()`
+ * therefore enforce its own auth: either an inline `requireUser()/requireAdmin()`
  * call, or a call to a local helper that does (e.g. `assertOwnedPod`). The point of THIS test, over
  * the old per-action source-scan, is that it DISCOVERS every action automatically: a newly-added
  * `"use server"` action that ships without a gate fails here, instead of quietly opening a hole.
@@ -73,7 +73,7 @@ describe("ungated-action meta-test — every 'use server' action enforces auth",
       const base = path.basename(file);
       const fns = functions(src);
       // Local helpers (exported or not) that themselves enforce a gate — an action delegating to one
-      // is gated (e.g. custom-domain actions → assertOwnedPod → requireApprovedUser).
+      // is gated (e.g. custom-domain actions → assertOwnedPod → requireUser).
       const gaters = new Set(fns.filter((f) => GATE_TOKEN.test(f.body)).map((f) => f.name));
       const callsAGater = (body: string) =>
         [...gaters].some((g) => new RegExp(`\\b${g}\\s*\\(`).test(body));
@@ -84,7 +84,7 @@ describe("ungated-action meta-test — every 'use server' action enforces auth",
         const gated = GATE_TOKEN.test(fn.body) || callsAGater(fn.body);
         if (!gated && !(key in ALLOWLIST)) {
           violations.push(
-            `${key} — exported "use server" action with no auth gate (add requireApprovedUser()/requireAdmin(), route it through a gating helper, or, if truly public, add it to ALLOWLIST with a reason).`,
+            `${key} — exported "use server" action with no auth gate (add requireUser()/requireAdmin(), route it through a gating helper, or, if truly public, add it to ALLOWLIST with a reason).`,
           );
         }
       }

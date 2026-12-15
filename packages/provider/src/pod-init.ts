@@ -208,10 +208,15 @@ export async function buildInitFiles(
     permissions: input.resolved.permissions,
     network: input.resolved.network,
     setup: input.resolved.setup,
-    repo: input.resolved.repo,
+    // A public-project pod clones the user's link the same way an env's own `repo` is cloned (plain
+    // https, no token, no push access) — so it needs no new pod image. BYO keeps the token path.
+    repo:
+      input.resolved.publicRepo && input.githubRepo
+        ? { url: `https://github.com/${input.githubRepo}.git`, ref: null }
+        : input.resolved.repo,
     // BYO-repo: the USER's chosen repo (distinct from the env's `repo`) to clone
     // into ~/work at first boot; init.sh uses the PODWAY_GH_CLONE_TOKEN secret.
-    githubRepo: input.githubRepo,
+    githubRepo: input.resolved.publicRepo ? undefined : input.githubRepo,
     kickoff: input.resolved.kickoff,
     // OFF unless the owner asks. A pod must never inherit an enforcement wall, and `wake` must
     // never start spending on its own.

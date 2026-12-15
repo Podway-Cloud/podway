@@ -37,11 +37,30 @@ lifecycle: always-on
 
 preview: private
 
+# listmonk makes the first visitor its Super Admin unless the install creates one. ADMIN_PASSWORD:
+# Podway makes it at pod creation (Secrets tab); compose passes it to `--install` (LISTMONK_ADMIN_USER/
+# PASSWORD), which creates user admin before the server answers. A pod without the secret gets a local
+# random one in .env. The public subscription form is for newsletter subscribers, not admin accounts.
+secrets:
+  - key: ADMIN_PASSWORD
+    description: "listmonk sign-in password (user: admin). Change it in listmonk after you sign in."
+    generate: true
+    signIn: { user: admin }
+
 setup:
   - >-
-    if [ ! -f .env ]; then printf 'LISTMONK_IMAGE=%s\nDB_PASSWORD=%s\n' "listmonk/listmonk:v6.2.0" "$(openssl rand -hex 24)" > .env; chmod 600 .env; fi
+    if [ ! -f .env ]; then printf 'LISTMONK_IMAGE=%s\nDB_PASSWORD=%s\nADMIN_PASSWORD=%s\n' "listmonk/listmonk:v6.2.0" "$(openssl rand -hex 24)" "${ADMIN_PASSWORD:-$(openssl rand -hex 12)}" > .env; chmod 600 .env; fi
   - chmod +x bin/app-admin.sh
   - APP_ADMIN_DIR="$PWD" bin/app-admin.sh deploy
+  # Root URL (Settings > General) builds the confirm, unsubscribe and archive links in every email; listmonk
+  # installs it as http://localhost:9000 and reads it ONLY from its settings table (LISTMONK_app__root_url is
+  # ignored). Set it to the pod's preview URL, only while it is still that default (an owner's value stays),
+  # then restart so listmonk reloads it. Idempotent: a re-run matches no row and changes nothing.
+  - >-
+    URL="$(podway preview 2>/dev/null | grep -o 'https://[^ )]*' | head -1)"; URL="${URL%/}";
+    if [ -n "$URL" ] && docker compose -p listmonk exec -T postgres psql -U listmonk -d listmonk -tAc
+    "UPDATE settings SET value=to_jsonb('$URL'::text) WHERE key='app.root_url' AND value=to_jsonb('http://localhost:9000'::text) RETURNING key" | grep -q app.root_url;
+    then docker compose -p listmonk restart listmonk && echo "listmonk root URL -> $URL"; fi
 
 kickoff: |
   You are the always-on ADMIN for this person's own listmonk instance, deployed on THIS pod with
@@ -54,13 +73,21 @@ kickoff: |
   - Secrets (if any) live in ~/work/.env — NEVER commit or echo them.
   - The maintenance engine is ~/work/bin/app-admin.sh. Always run it with `APP_ADMIN_DIR=~/work`.
 
+  Email links: setup set Settings > General > Root URL to the pod's preview URL (it builds the confirm,
+  unsubscribe and archive links). If the owner adds a custom domain, change Root URL there to match.
+
+  Safety (keep it this way): the Super Admin (user `admin`, password = the ADMIN_PASSWORD secret)
+  was created at the first install, so no visitor can become admin. Add people in Admin → Users.
+
   First turn:
   1. Confirm health: `APP_ADMIN_DIR=~/work bin/app-admin.sh status` and open the preview. If it is up,
      tell the owner their listmonk is live and give them the preview link.
-  2. Offer, don't assume: back up now? Keep it to 1-2 sharp questions.
+  2. Give the owner the first sign-in: user `admin`; the password is the ADMIN_PASSWORD secret. Send
+     the Secrets-tab link (`cockpit:` from `podway info`, plus `?tab=secrets`), where they click Reveal.
+  3. Offer, don't assume: back up now? Keep it to 1-2 sharp questions.
 
   Ongoing duties:
-  - LOG every change you make to the app (config, plugins, fixes, restarts): `APP_ADMIN_DIR=~/work bin/app-admin.sh log "<what>" "<who asked / why>" "<how to undo>"`. The engine logs its own snapshots, upgrades and restores; ~/work/admin-log.md is the owner's record. A weekly report + upkeep job runs on Mondays (podway schedule "Weekly app report").
+  - LOG every change you make to the app (config, plugins, fixes, restarts): `APP_ADMIN_DIR=~/work bin/app-admin.sh log "<what>" "<who asked / why>" "<how to undo>"`. The engine logs its own snapshots, upgrades and restores; ~/work/admin-log.md is the owner's record. On Mondays a script job cleans up (podway schedule "App upkeep": old images, old snapshots, Postgres vacuum) and a report job asks you to report to the owner (podway schedule "Weekly app report").
   - BEFORE ANY UPGRADE run `APP_ADMIN_DIR=~/work bin/app-admin.sh check-upgrade` and follow its ADVICE (SAFE / WAIT / REVIEW / RISKY = ask the owner). Tell the owner in plain words why you upgrade now or wait.
   - BACKUPS before any risky change: `APP_ADMIN_DIR=~/work bin/app-admin.sh snapshot`.
   - UPGRADES: NEVER just `docker compose pull`. Use

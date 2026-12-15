@@ -1,4 +1,5 @@
 import http from "node:http";
+import net from "node:net";
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { WebSocket } from "ws";
 import { AgentServer } from "@podway/pod-agent";
@@ -10,7 +11,8 @@ import type {
   PodStatus,
   SandboxProvider,
 } from "@podway/provider";
-import { GatewayServer } from "../src/server.js";
+import { GatewayServer, clientIp, forwardedHeaders } from "../src/server.js";
+import { createLogger } from "@podway/shared/log";
 import { mintBridgeToken, verifyBridgeToken } from "@podway/auth/bridge-token";
 
 const info = (id: string, status: PodStatus): PodInfo => ({
@@ -27,6 +29,8 @@ const provider: SandboxProvider = {
     return info(i.id, "running");
   },
   async getPod(id) {
+    // Simulated far box (Phoenix from Frankfurt): every live Incus read costs providerDelayMs.
+    if (providerDelayMs) await new Promise((r) => setTimeout(r, providerDelayMs));
     return info(id, "running");
   },
   async listPods() {
@@ -84,6 +88,7 @@ const provider: SandboxProvider = {
   },
 };
 
+let providerDelayMs = 0;
 let agent: AgentServer;
 let agentPort: number;
 let store: InMemoryPodStore;
@@ -91,6 +96,7 @@ let gateway: GatewayServer;
 let gwPort: number;
 let previewTarget: http.Server;
 let previewOrigin: string;
+let previewSaw: http.IncomingHttpHeaders = {};
 const clients: WebSocket[] = [];
 
 beforeEach(async () => {
@@ -99,6 +105,7 @@ beforeEach(async () => {
 
   // A stand-in for the pod's app on port 3000; the gateway proxies previews here.
   previewTarget = http.createServer((req, res) => {
+    previewSaw = req.headers;
     res.writeHead(200, { "content-type": "text/plain" });
     res.end(`PREVIEW_OK ${req.url}`);
   });
@@ -127,6 +134,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  providerDelayMs = 0;
   for (const c of clients.splice(0)) c.terminate();
   await gateway.close();
   await agent.close();
@@ -260,6 +268,45 @@ describe("preview proxy", () => {
     expect(res.body).toBe("PREVIEW_OK /foo?bar=1");
   });
 
+  it("tells the app the public address it was asked for (X-Forwarded-*), keeping the pod's own Host", async () => {
+    await seed("brave-otter-4f2a", "u1");
+    expect((await previewGet("brave-otter-4f2a", { user: "u1" })).status).toBe(200);
+    expect(previewSaw.host).toBe(new URL(previewOrigin).host);
+    expect(previewSaw["x-forwarded-host"]).toBe("brave-otter-4f2a.preview.test");
+    expect(previewSaw["x-forwarded-proto"]).toBe("https");
+    expect(previewSaw["x-forwarded-for"]).toBe("127.0.0.1");
+    expect(previewSaw["x-real-ip"]).toBe("127.0.0.1");
+  });
+
+  it("never passes a client-sent X-Forwarded-For / X-Real-IP / Forwarded / Fly-Client-IP to the app", async () => {
+    await seed("brave-otter-4f2a", "u1", { previewPublic: true });
+    const res = await new Promise<http.IncomingMessage>((resolve, reject) => {
+      const r = http.request(
+        {
+          host: "127.0.0.1",
+          port: gwPort,
+          path: "/",
+          headers: {
+            host: "brave-otter-4f2a.preview.test",
+            "x-forwarded-for": "6.6.6.6",
+            "x-real-ip": "6.6.6.6",
+            forwarded: "for=6.6.6.6",
+            "fly-client-ip": "6.6.6.6", // not from Fly's proxy (the peer is loopback), so not trusted
+          },
+        },
+        resolve,
+      );
+      r.on("error", reject);
+      r.end();
+    });
+    res.resume();
+    expect(res.statusCode).toBe(200);
+    expect(previewSaw["x-forwarded-for"]).toBe("127.0.0.1");
+    expect(previewSaw["x-real-ip"]).toBe("127.0.0.1");
+    expect(previewSaw.forwarded).toBeUndefined();
+    expect(previewSaw["fly-client-ip"]).toBeUndefined();
+  });
+
   it("does NOT treat the gateway's OWN host as a preview (gw.<base> vs <slug>.<base> collision)", async () => {
     // When the gateway host shares the preview base (gw.podway.site vs <slug>.podway.site), the
     // preview wildcard would otherwise match "gw" as a slug and proxy /healthz + WSS to a pod "gw".
@@ -370,6 +417,46 @@ describe("preview proxy", () => {
     expect((await previewGet("brave-otter-4f2a", { user: "u2" })).status).toBe(404);
   });
 
+  it("logs preview_ws_non_http when a pod answers a WebSocket upgrade with non-HTTP bytes", async () => {
+    const lines: string[] = [];
+    let upgrade = "";
+    const raw = net.createServer((c) => c.once("data", (d) => ((upgrade = d.toString()), c.end("\x00\x01garbage"))));
+    await new Promise<void>((r) => raw.listen(0, "127.0.0.1", r));
+    await gateway.close();
+    gateway = new GatewayServer({
+      control: new PodService(provider, store, { environmentsRoot: "/tmp" }),
+      authenticate: async () => null,
+      resolveAgentUrl: async () => `ws://127.0.0.1:${agentPort}`,
+      previewBase: "preview.test",
+      resolvePreviewOrigin: async () => `http://127.0.0.1:${(raw.address() as net.AddressInfo).port}`,
+      host: "127.0.0.1",
+      port: 0,
+      tickMs: 60_000,
+      provisionIntervalMs: 0,
+      appOrigin: "https://app.test",
+      logger: createLogger("gateway", (l) => lines.push(l)),
+    });
+    gwPort = (await gateway.listen()).port;
+    await seed("brave-otter-4f2a", "u1", { previewPublic: true });
+    const sock = net.connect(gwPort, "127.0.0.1");
+    sock.write(
+      "GET /_next/webpack-hmr?x=1 HTTP/1.1\r\nHost: brave-otter-4f2a.preview.test\r\nConnection: Upgrade\r\n" +
+        "Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+        "X-Forwarded-For: 6.6.6.6\r\nX-Real-IP: 6.6.6.6\r\nForwarded: for=6.6.6.6\r\nFly-Client-IP: 6.6.6.6\r\n\r\n",
+    );
+    await new Promise((r) => setTimeout(r, 500));
+    sock.destroy();
+    raw.close();
+    const hit = lines.map((l) => JSON.parse(l)).find((e) => e.event === "preview_ws_non_http");
+    expect(hit).toMatchObject({ slug: "brave-otter-4f2a", path: "/_next/webpack-hmr" });
+    // the WebSocket path carries the public address too
+    expect(upgrade).toMatch(/\r\nx-forwarded-host: brave-otter-4f2a\.preview\.test\r\n/i);
+    expect(upgrade).toMatch(/\r\nx-forwarded-proto: https\r\n/i);
+    expect(upgrade).toMatch(/\r\nx-forwarded-for: 127\.0\.0\.1\r\n/i);
+    expect(upgrade).toMatch(/\r\nx-real-ip: 127\.0\.0\.1\r\n/i);
+    expect(upgrade).not.toContain("6.6.6.6"); // client-sent address headers never reach the app
+  });
+
   it("allows anonymous access when the pod is public", async () => {
     await seed("brave-otter-4f2a", "u1", { previewPublic: true });
     const res = await previewGet("brave-otter-4f2a");
@@ -417,34 +504,38 @@ describe("preview proxy", () => {
 });
 
 describe("status reconcile sweep", () => {
-  it("rotates through pods a slice at a time instead of reconciling everything", async () => {
-    // Nothing else refreshes Incus pod status on a timer, so this sweep is what keeps
-    // the control sweep, the idle policy and fleet health from acting on stale rows.
-    // It must cover the fleet WITHOUT reconciling every pod every minute.
+  it("covers every pod in one pass, at most 6 at a time, and never runs two passes at once", async () => {
+    // The ONE timed reconcile (main.ts used to run a second full pass on its own timer, 2026-12-04).
+    const ids = Array.from({ length: 14 }, (_, i) => `p${i}`);
     const seen: string[] = [];
+    let inFlight = 0;
+    let peak = 0;
     const fakeControl = {
-      listReconcilableIds: async () => ["a", "b", "c", "d", "e"],
+      listReconcilableIds: async () => ids,
       reconcile: async (id: string) => {
+        inFlight++;
+        peak = Math.max(peak, inFlight);
+        await new Promise((r) => setTimeout(r, 5));
         seen.push(id);
+        inFlight--;
         return {} as never;
       },
     } as unknown as PodService;
-
     const gw = new GatewayServer({
       control: fakeControl,
       authenticate: async () => null,
       resolveAgentUrl: async () => "ws://127.0.0.1:1",
       host: "127.0.0.1",
       port: 0,
-      tickMs: 60_000,
-      reconcilePerSweep: 2,
     });
 
-    expect(await gw.sweepReconcile()).toEqual(["a", "b"]);
-    expect(await gw.sweepReconcile()).toEqual(["c", "d"]);
-    // Wraps around, so no pod is starved at the end of the list.
-    expect(await gw.sweepReconcile()).toEqual(["e", "a"]);
-    expect(seen).toEqual(["a", "b", "c", "d", "e", "a"]);
+    const [first, overlapping] = await Promise.all([gw.sweepReconcile(), gw.sweepReconcile()]);
+    expect(first).toEqual(ids);
+    expect(overlapping).toEqual([]); // a pass already running → this tick is skipped
+    expect([...seen].sort()).toEqual([...ids].sort());
+    expect(peak).toBeLessThanOrEqual(6);
+    // And the next tick runs normally once the first pass is done.
+    expect(await gw.sweepReconcile()).toEqual(ids);
   });
 
   it("does nothing, quietly, when there is nothing to reconcile", async () => {
@@ -471,8 +562,124 @@ describe("status reconcile sweep", () => {
       resolveAgentUrl: async () => "ws://127.0.0.1:1",
       host: "127.0.0.1",
       port: 0,
-      reconcilePerSweep: 2,
     });
     await expect(gw.sweepReconcile()).resolves.toEqual(["bad", "good"]);
+  });
+});
+
+// Bare domain + www on one pod (2026-10-18): the second name redirects to the main one, path kept.
+describe("custom domain: the app sees the public address", () => {
+  it("forwards X-Forwarded-Host/Proto/For for a custom host (the trusted client only, never the client's X-Forwarded-For)", async () => {
+    await seed("brave-otter-4f2a", "u1", { previewPublic: true });
+    const gw = new GatewayServer({
+      control: new PodService(provider, store, { environmentsRoot: "/tmp" }),
+      authenticate: async () => null,
+      resolveAgentUrl: async () => `ws://127.0.0.1:${agentPort}`,
+      previewBase: "preview.test",
+      resolvePreviewOrigin: async () => previewOrigin,
+      resolveCustomHost: async (h) => (h === "observatory.example.net" ? "brave-otter-4f2a" : null),
+      host: "127.0.0.1",
+      port: 0,
+      tickMs: 60_000,
+      provisionIntervalMs: 0,
+      appOrigin: "https://app.test",
+    });
+    const port = (await gw.listen()).port;
+    try {
+      const res = await new Promise<http.IncomingMessage>((resolve, reject) => {
+        const r = http.request(
+          { host: "127.0.0.1", port, path: "/", headers: { host: "observatory.example.net", "x-forwarded-for": "203.0.113.7", "x-real-ip": "203.0.113.7", "x-forwarded-proto": "https" } },
+          resolve,
+        );
+        r.on("error", reject);
+        r.end();
+      });
+      res.resume();
+      expect(res.statusCode).toBe(200);
+      expect(previewSaw.host).toBe(new URL(previewOrigin).host);
+      expect(previewSaw["x-forwarded-host"]).toBe("observatory.example.net");
+      expect(previewSaw["x-forwarded-proto"]).toBe("https");
+      expect(previewSaw["x-forwarded-for"]).toBe("127.0.0.1");
+      expect(previewSaw["x-real-ip"]).toBe("127.0.0.1");
+    } finally {
+      await gw.close();
+    }
+  });
+});
+
+describe("custom domain: the second name of a pair redirects", () => {
+  it("answers 308 to the main hostname, keeping the path", async () => {
+    const control = new PodService(provider, store, { environmentsRoot: "/tmp" });
+    const gw = new GatewayServer({
+      control,
+      authenticate: async () => null,
+      resolveAgentUrl: async () => `ws://127.0.0.1:${agentPort}`,
+      previewBase: "preview.test",
+      resolvePreviewOrigin: async () => previewOrigin,
+      resolveCustomHost: async (h) => (h === "acme.com" ? { redirect: "www.acme.com" } : null),
+      host: "127.0.0.1",
+      port: 0,
+      tickMs: 60_000,
+      provisionIntervalMs: 0,
+      appOrigin: "https://app.test",
+    });
+    const port = (await gw.listen()).port;
+    try {
+      const res = await new Promise<http.IncomingMessage>((resolve, reject) => {
+        const r = http.request({ host: "127.0.0.1", port, path: "/pricing?x=1", headers: { host: "acme.com" } }, resolve);
+        r.on("error", reject);
+        r.end();
+      });
+      res.resume();
+      expect(res.statusCode).toBe(308);
+      expect(res.headers.location).toBe("https://www.acme.com/pricing?x=1");
+    } finally {
+      await gw.close();
+    }
+  });
+});
+
+describe("clientIp: the visitor address comes only from a source a client cannot forge", () => {
+  const req = (peer: string, headers: http.IncomingHttpHeaders) =>
+    ({ socket: { remoteAddress: peer }, headers }) as unknown as http.IncomingMessage;
+  const spoof = { "x-forwarded-for": "6.6.6.6", "x-real-ip": "6.6.6.6" };
+
+  it("on Fly, trusts Fly-Client-IP only when the peer is Fly's proxy", () => {
+    const viaFly = req("::ffff:172.16.26.50", { ...spoof, "fly-client-ip": "198.51.100.9" });
+    expect(clientIp(viaFly, true)).toBe("198.51.100.9");
+    expect(forwardedHeaders(viaFly, true)).toMatchObject({ "x-forwarded-for": "198.51.100.9", "x-real-ip": "198.51.100.9" });
+  });
+
+  it("on Fly, a direct connection (WireGuard / private network) cannot forge Fly-Client-IP", () => {
+    expect(clientIp(req("10.77.0.5", { ...spoof, "fly-client-ip": "198.51.100.9" }), true)).toBe("10.77.0.5");
+    expect(clientIp(req("fdaa:0:1::3", { "fly-client-ip": "198.51.100.9" }), true)).toBe("fdaa:0:1::3");
+    expect(clientIp(req("::ffff:172.16.26.50", { "fly-client-ip": "not-an-ip" }), true)).toBe("172.16.26.50");
+  });
+
+  it("off Fly (self-host), uses the socket peer and ignores every client header", () => {
+    expect(clientIp(req("::ffff:192.0.2.4", { ...spoof, "fly-client-ip": "198.51.100.9" }), false)).toBe("192.0.2.4");
+  });
+});
+
+describe("hot paths never await a live Incus check (Phoenix latency)", () => {
+  // A running pod whose owner hasn't signed in to Claude (sessionUrl null) used to be
+  // re-verified against Incus on EVERY preview request and terminal connect — 7-12 s on a far box.
+  const SLOW = 3_000;
+
+  it("a preview answers from the DB status without awaiting the provider", async () => {
+    await seed("slow-app-1234", "u1", { sessionUrl: null });
+    providerDelayMs = SLOW;
+    const t0 = Date.now();
+    const res = await previewGet("slow-app-1234", { user: "u1" });
+    expect(res.status).toBe(200);
+    expect(Date.now() - t0).toBeLessThan(1_000);
+  });
+
+  it("a terminal connect opens without awaiting the provider", async () => {
+    await seed("slow-pod-1234", "u1", { sessionUrl: null });
+    providerDelayMs = SLOW;
+    const t0 = Date.now();
+    await connect("slow-pod-1234", "u1");
+    expect(Date.now() - t0).toBeLessThan(1_000);
   });
 });

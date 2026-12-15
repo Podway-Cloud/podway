@@ -101,5 +101,5 @@ export function openInboxCount(inboxPath: string, donePath: string): number {
 export function withUnreadMessages(nudge: string, open: number): string {
   if (open <= 0) return nudge;
   // "open", not "unread": the count is every message not marked done, old ones included (test:1, 2026-10-07).
-  return `${nudge} Podway: your inbox has ${open} open message${open === 1 ? "" : "s"} from your other pods — run \`podway msg inbox\`, then mark handled ones done.`;
+  return `${nudge} [podway] ${open} message${open === 1 ? "" : "s"} still open: podway msg inbox`;
 }

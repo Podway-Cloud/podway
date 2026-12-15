@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-import WebSocket from "ws";
 import { spawn } from "node:child_process";
-import { writeFileSync, readFileSync, existsSync, unlinkSync, mkdirSync } from "node:fs";
+import { writeFileSync, readFileSync, existsSync, unlinkSync, mkdirSync, realpathSync } from "node:fs";
+import { homedir, userInfo } from "node:os";
 import { fileURLToPath } from "node:url";
 import {
   load,
@@ -11,22 +11,26 @@ import {
   profileDir,
   pidFile,
   dashboardRuntimeFile,
+  supervisorFile,
+  exitNoteFile,
+  serviceFile,
+  serviceLogFile,
   isDomainBlocked,
   isPodPaused,
   revokeLoginDomain,
   RelayConfig,
 } from "./config.js";
-import { RelayClient } from "./relay-client.js";
-import { RelayTunnel } from "./relay-tunnel.js";
-import { keepAwake } from "./keep-awake.js";
-import { BrowserFetcher } from "./browser-fetcher.js";
-import { RelayEventStore, type RelaySource } from "./audit.js";
-import { serveDashboard } from "./dashboard.js";
-import { RelayRuntime } from "./runtime.js";
-import { attachHeartbeat } from "./heartbeat.js";
 import { DISCLOSURE } from "./disclosure.js";
 import { c, rows } from "./colors.js";
 import { normalizeDomain } from "./domain.js";
+import type { RelaySource } from "./audit.js";
+import { stopPid } from "./stop.js";
+import { acquireLock, supervise, EXIT, type SupervisorState } from "./supervisor.js";
+import { detectKind, install, uninstall, readRecord, realHost, serviceActive, isNpxPath, KIND_LABEL, type Cmd } from "./service.js";
+import { ago, renderStatus, statusData, WINDOWS, type StatusWindow } from "./status.js";
+// Only `start` (the daemon) and `dashboard` need the transport, browser and dashboard modules.
+// They load lazily so `relay stop` / `relay status` stay quick on a slow NAS CPU (a DS118 runs the
+// boot task's `relay stop` before every start).
 
 /**
  * `relay` — one command starts a background relay; login/dashboard/stop modify it
@@ -35,7 +39,7 @@ import { normalizeDomain } from "./domain.js";
  */
 process.stdout.on("error", (e: NodeJS.ErrnoException) => { if (e.code === "EPIPE") process.exit(0); });
 const log = (s = ""): void => { try { process.stdout.write(s + "\n"); } catch { /* EPIPE */ } };
-const die = (s: string): never => { process.stderr.write(`relay: ${s}\n`); process.exit(1); };
+const die = (s: string, code = 1): never => { process.stderr.write(`relay: ${s}\n`); process.exit(code); };
 const arg = (a: string[], f: string) => { const i = a.indexOf(f); return i >= 0 ? a[i + 1] : undefined; };
 
 function isRunning(): number | null {
@@ -85,14 +89,25 @@ async function waitForDashboardUrl(timeoutMs = 2000): Promise<string | null> {
 
 async function cmdStart(a: string[]): Promise<void> {
   if (a.includes("__daemon")) return runDaemon(a);
-  if (isRunning()) die("a relay is already running (relay stop to stop it).");
+  if (a.includes("__supervise")) return runSupervisor(a);
+  const foreground = a.includes("--foreground");
+  const running = isRunning();
+  // Idempotent: cron runs `relay start` every 5 minutes. A foreground start (systemd/launchd) fails
+  // instead, so the service manager retries until a manually started relay is gone.
+  if (running) {
+    if (foreground) die(`a relay is already running (pid ${running}); retrying until it stops.`);
+    return log(c.dim(`relay already running (pid ${running}).`));
+  }
 
   const cfg = load();
-  const gateway = arg(a, "--gateway") ?? cfg.gatewayUrl ?? die("need --gateway wss://…");
+  // Unpaired under a service manager exits REPAIR: the unit's RestartPreventExitStatus stops systemd
+  // retrying every 10 s forever after the gateway rejected the pairing (and the token was dropped).
+  const unpaired = foreground ? EXIT.REPAIR : 1;
+  const gateway = arg(a, "--gateway") ?? cfg.gatewayUrl ?? die("need --gateway wss://…", unpaired);
   // A code is only needed for FIRST pairing; a stored reconnect token lets a plain
   // `relay start` bring the relay back up (e.g. after a reboot) with no new code.
   const code = arg(a, "--code") ?? "";
-  if (!code && !cfg.reconnectToken) die("need --code (from your pod dashboard) to pair the first time");
+  if (!code && !cfg.reconnectToken) die("need --code (from your pod dashboard) to pair the first time", unpaired);
 
   if (!cfg.consentedAt) {
     log(DISCLOSURE);
@@ -106,17 +121,24 @@ async function cmdStart(a: string[]): Promise<void> {
   save(cfg);
   try { unlinkSync(dashboardRuntimeFile()); } catch {}
 
-  // Spawn ourselves detached: one command, then it runs in the background.
+  // Spawn the supervisor detached: one command, then it runs in the background and restarts the
+  // daemon whenever it exits. The supervisor writes the pidfile itself (an exclusive lock), so two
+  // racing `relay start`s cannot both run.
   mkdirSync(profileDir().replace(/\/profile$/, ""), { recursive: true });
   const self = fileURLToPath(import.meta.url);
-  const daemonArgs = [self, "start", "__daemon", "--gateway", gateway, "--code", code];
+  const daemonArgs = ["--gateway", gateway, "--code", code];
   if (cfg.keepAwake) daemonArgs.push("--keep-awake");
-  const child = spawn(process.execPath, daemonArgs, {
+  for (const flag of ["--max-rss-mb", "--link-timeout-min"]) { const v = arg(a, flag); if (v) daemonArgs.push(flag, v); }
+  // Under a service manager the supervisor runs right here, in the foreground, and the manager restarts it.
+  if (foreground) return runSupervisor(daemonArgs);
+  const child = spawn(process.execPath, [self, "start", "__supervise", ...daemonArgs], {
     detached: true,
     stdio: "ignore",
   });
   child.unref();
-  writeFileSync(pidFile(), String(child.pid), { mode: 0o600 });
+  const deadline = Date.now() + 10_000;
+  while (isRunning() !== child.pid && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
+  if (isRunning() !== child.pid) die("the relay did not start (is another one starting? relay status).");
   const commandCenter = await waitForDashboardUrl();
   log("");
   log(`  ${c.green(c.bold("✓ relay running"))} ${c.dim(`(pid ${child.pid}, in the background)`)}`);
@@ -132,34 +154,90 @@ async function cmdStart(a: string[]): Promise<void> {
   log("");
 }
 
+/** The background parent: holds the pidfile lock and restarts the daemon (see supervisor.ts). */
+async function runSupervisor(a: string[]): Promise<void> {
+  if (!acquireLock(pidFile())) process.exit(1);
+  const self = fileURLToPath(import.meta.url);
+  const rest = a.filter((x) => x !== "__supervise");
+  const sup = supervise({
+    spawnDaemon: ({ restarts, lastExitReason }) => spawn(process.execPath, [self, "start", "__daemon", ...rest], {
+      stdio: "ignore",
+      env: { ...process.env, RELAY_RESTARTS: String(restarts), RELAY_LAST_EXIT: lastExitReason ?? "" },
+    }),
+    readExitNote: () => {
+      try {
+        const note = readFileSync(exitNoteFile(), "utf8").trim();
+        unlinkSync(exitNoteFile());
+        return note || undefined;
+      } catch { return undefined; }
+    },
+    onState: (state) => { try { writeFileSync(supervisorFile(), JSON.stringify(state), { mode: 0o600 }); } catch { /* status is best-effort */ } },
+  });
+  process.on("SIGTERM", () => void sup.stop());
+  process.on("SIGINT", () => void sup.stop());
+  const final = await sup.done;
+  try { unlinkSync(pidFile()); } catch {}
+  try { unlinkSync(dashboardRuntimeFile()); } catch {}
+  process.exit(final.state === "repair-needed" ? EXIT.REPAIR : 0);
+}
+
 async function runDaemon(a: string[]): Promise<void> {
+  const [{ default: WebSocket }, { RelayClient }, { RelayTunnel }, { keepAwake }, { BrowserFetcher }, { RelayEventStore }, { serveDashboard }, { RelayRuntime }, { attachHeartbeat }] = await Promise.all([
+    import("ws"), import("./relay-client.js"), import("./relay-tunnel.js"), import("./keep-awake.js"), import("./browser-fetcher.js"),
+    import("./audit.js"), import("./dashboard.js"), import("./runtime.js"), import("./heartbeat.js"),
+  ]);
+  const { watchHealth, healthLimits, healthReport } = await import("./health.js");
+  const startedAt = Date.now();
+  const restarts = Number(process.env.RELAY_RESTARTS) || 0;
+  const lastExitReason = process.env.RELAY_LAST_EXIT || null;
   const gateway = arg(a, "--gateway")!;
   const code = arg(a, "--code") ?? "";
+  const cfgAtStart = load();
+  const store = new RelayEventStore({ retentionDays: cfgAtStart.retentionDays ?? 30 }).init();
+  const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string };
   const browser = new BrowserFetcher({
     profileDir: profileDir(),
     // Re-read config each fetch: `relay login` writes there and we pick it up live.
     isSessionDomain: (host) => load().loginDomains.some((d) => host === d || host.endsWith(`.${d}`)),
+    version,
   });
-  const cfgAtStart = load();
-  const store = new RelayEventStore({ retentionDays: cfgAtStart.retentionDays ?? 30 }).init();
-  const runtime = new RelayRuntime({ version: "0.1.7" });
+  const runtime = new RelayRuntime({ version });
   // Opt-in: keep the Mac from idle-sleeping the relay (a 24/7 host). Released on stop AND — via
   // caffeinate's `-w <pid>` — automatically if we crash, so it never gets stuck holding the Mac awake.
   const releaseKeepAwake =
     a.includes("--keep-awake") || cfgAtStart.keepAwake ? keepAwake(log) : () => {};
   let stopping = false;
   let dashboardClose: (() => void) | undefined;
-  const stop = async () => {
+  // `code` tells the supervisor what to do next (supervisor.ts EXIT); `note` is the specific reason
+  // it records for `relay status` and the health report.
+  const stop = async (code: number = EXIT.STOPPED, note?: string) => {
     if (stopping) return;
     stopping = true;
+    if (note) try { writeFileSync(exitNoteFile(), note, { mode: 0o600 }); } catch { /* reason is best-effort */ }
+    // Never hang on the way out: whatever the cleanup does, the process is gone in 4 s.
+    setTimeout(() => process.exit(code), 4000).unref();
     releaseKeepAwake();
     runtime.clearActive();
     dashboardClose?.();
-    await browser.close();
-    try { unlinkSync(pidFile()); } catch {}
+    await Promise.race([browser.close().catch(() => undefined), new Promise((r) => setTimeout(r, 3000))]);
+    // The pidfile belongs to the supervisor, which removes it when it stops.
     try { unlinkSync(dashboardRuntimeFile()); } catch {}
-    process.exit(0);
+    process.exit(code);
   };
+  // Crash: record a coarse reason (no message — it can hold a URL, and it is reported to the gateway).
+  const crash = (e: unknown) => {
+    try { writeFileSync(exitNoteFile(), `crashed (${e instanceof Error ? e.name : "error"})`, { mode: 0o600 }); } catch {}
+    process.exit(1);
+  };
+  process.on("uncaughtException", crash);
+  process.on("unhandledRejection", crash);
+  watchHealth({
+    linkUp: () => runtime.snapshot().gateway === "connected",
+    limits: healthLimits(a),
+    onUnhealthy: (code, reason) => void stop(code, reason),
+  });
+  const reportHealth = (send: (j: string) => void) =>
+    send(JSON.stringify(healthReport({ version, startedAt, restarts, lastExitReason })));
   try {
     const dashboard = await serveDashboard(7373, {
       store,
@@ -210,6 +288,10 @@ async function runDaemon(a: string[]): Promise<void> {
       backoff = 1000;
       runtime.setGateway("connected");
       sink.send(JSON.stringify({ type: "relay-online", loginDomains: load().loginDomains }));
+      // Health for the owner's and admin's dashboards: on connect, then every minute.
+      reportHealth(sink.send);
+      const healthTimer = setInterval(() => reportHealth(sink.send), 60_000);
+      ws.on("close", () => clearInterval(healthTimer));
       // Detect a zombie link (slept laptop / network change): without this a half-open
       // socket never fires `close`, so the reconnect below never runs. The heartbeat
       // terminate()s a silent link → `close` fires → reconnect. ~15s worst-case detection
@@ -244,11 +326,13 @@ async function runDaemon(a: string[]): Promise<void> {
       if (stopping) return;
       runtime.setGateway(c === 4401 ? "unavailable" : "reconnecting");
       // 4401 = the credential was rejected. If we were using a token that expired/was
-      // revoked, fall back to the code ONCE (re-pair); if the code itself is rejected,
-      // give up — retrying is pointless.
+      // revoked, fall back to the code ONCE (re-pair); if there is no code, or the code itself
+      // is rejected, give up — retrying is pointless, and the supervisor must not restart us
+      // either (EXIT.REPAIR). A rejected token is forgotten so a later start doesn't retry it.
       if (c === 4401) {
-        if (token) { token = undefined; setTimeout(connect, 500); return; }
-        return void stop();
+        if (token && code) { token = undefined; setTimeout(connect, 500); return; }
+        if (token) { const cfg = load(); delete cfg.reconnectToken; save(cfg); }
+        return void stop(EXIT.REPAIR, "pairing rejected — re-pair with a new code");
       }
       // Otherwise a blip or a slept laptop — reconnect with backoff so the relay
       // survives without the owner restarting it.
@@ -340,6 +424,9 @@ async function cmdDashboard(a: string[]): Promise<void> {
       return;
     }
   }
+  const [{ RelayEventStore }, { RelayRuntime }, { serveDashboard }] = await Promise.all([
+    import("./audit.js"), import("./runtime.js"), import("./dashboard.js"),
+  ]);
   const cfg = load();
   const store = preview ? undefined : new RelayEventStore({ retentionDays: cfg.retentionDays ?? 30 }).init();
   const runtime = preview ? undefined : new RelayRuntime({ daemon: "stopped" });
@@ -352,25 +439,44 @@ async function cmdDashboard(a: string[]): Promise<void> {
   await new Promise(() => {}); // stay up until Ctrl-C
 }
 
-async function cmdStatus(): Promise<void> {
+async function cmdStatus(a: string[] = []): Promise<void> {
+  const flag = (n: string) => a.includes(n);
+  const sinceArg = a[a.indexOf("--since") + 1];
+  const window: StatusWindow = a.includes("--since") && sinceArg && sinceArg in WINDOWS ? (sinceArg as StatusWindow) : "24h";
   const pid = isRunning();
   const cfg = load();
-  // Pad wider than the longest label ("dashboard", 9) so every value has a gutter —
-  // padEnd(9) left "dashboard" flush against its URL.
-  const label = (s: string) => c.dim(s.padEnd(11));
+  let startedAt: string | undefined;
+  try { startedAt = (JSON.parse(readFileSync(dashboardRuntimeFile(), "utf8")) as DashboardRuntimeRecord).startedAt; } catch {}
+  // audit.js is fs-only; reload() reads the saved history without pruning or writing.
+  const { RelayEventStore } = await import("./audit.js");
+  const store = new RelayEventStore({ retentionDays: 30 });
+  store.reload();
+  // Streamed from disk, not the daemon's bounded window: a busy relay's 7-day counts stay exact.
+  const data = statusData(store.scan(Date.now() - WINDOWS[window]), { state: pid ? "running" : "stopped", startedAt, link: pid ? await gatewayLinkState() : undefined }, window);
+  const sup = supervisorState();
+  const supervisor = sup && {
+    pid: pid && sup.supervisorPid === pid ? pid : null,
+    daemonPid: pid && sup.supervisorPid === pid ? sup.daemonPid : null,
+    state: pid ? sup.state : sup.state === "repair-needed" ? sup.state : "stopped",
+    restarts: sup.restarts,
+    lastExitReason: sup.lastExitReason,
+    lastExitAt: sup.lastExitAt,
+  };
+  const svc = readRecord(serviceFile());
+  const service = svc ? { kind: svc.kind, active: serviceActive(host(), svc, !!pid) } : null;
+  if (flag("--json")) return log(JSON.stringify({ ...data, pid, supervisor, service, gateway: cfg.gatewayUrl ?? null, asYou: cfg.loginDomains }, null, 2));
+  log(renderStatus(data, { limit: flag("--all") ? Infinity : 10 }));
+  if (supervisor) {
+    const exit = supervisor.lastExitReason ? `last exit: ${supervisor.lastExitReason}${supervisor.lastExitAt ? `, ${ago(Date.now() - Date.parse(supervisor.lastExitAt))}` : ""}` : "no restarts";
+    log("");
+    log(c.dim(`supervisor ${supervisor.pid ?? "—"} · daemon ${supervisor.daemonPid ?? "—"} · restarts ${supervisor.restarts} · ${exit}`));
+    if (supervisor.state === "repair-needed") log(c.yellow("re-pair needed: the gateway rejected this relay's pairing — run relay start --code <new code> (from your Podway settings)."));
+  }
   log("");
-  log(`${label("relay")}${pid ? c.green(`running`) + c.dim(` (pid ${pid})`) : c.yellow("not running")}`);
-  // The PROCESS being alive is not the same as the gateway LINK being up — a slept host
-  // leaves a dead link the process can't see. Ask the daemon's own dashboard for the
-  // live state so status stops reporting "running" over a dead link.
-  if (pid) log(`${label("link")}${await gatewayLinkState()}`);
-  log(`${label("gateway")}${cfg.gatewayUrl ? c.cyan(cfg.gatewayUrl) : c.dim("(unset)")}`);
-  log(`${label("dashboard")}${dashboardUrl() ? c.cyan(dashboardUrl()!) : c.dim("relay dashboard opens saved history")}`);
-  log(
-    `${label("as-you")}${
-      cfg.loginDomains.length ? cfg.loginDomains.join(", ") : c.dim("no sites signed in — all fetches are clean")
-    }`,
-  );
+  log(service
+    ? c.dim(`service: installed (${KIND_LABEL[service.kind]}) · ${service.active ? "running" : "not running"}`)
+    : c.dim("service: not installed — run relay install-service to start it at boot"));
+  log(c.dim(`gateway ${cfg.gatewayUrl ?? "(unset)"} · as-you ${cfg.loginDomains.length ? cfg.loginDomains.join(", ") : "none"} · --since 1h|24h|7d · --all · --json`));
   log("");
 }
 
@@ -380,18 +486,15 @@ async function cmdStatus(): Promise<void> {
  * link that dropped (host asleep/offline) instead of just "the process is alive". */
 async function gatewayLinkState(): Promise<string> {
   const base = dashboardUrl();
-  if (!base) return c.dim("unknown (dashboard not up yet)");
+  if (!base) return "starting";
   try {
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), 1500);
     const res = await fetch(`${base}/data`, { signal: ac.signal }).finally(() => clearTimeout(timer));
     const data = (await res.json()) as { state?: string };
-    if (data.state === "connected") return c.green("connected");
-    if (data.state === "reconnecting") return c.yellow("reconnecting… (host asleep or offline)");
-    if (data.state === "stopped") return c.yellow("stopped");
-    return c.dim("unknown");
+    return data.state === "connected" || data.state === "reconnecting" || data.state === "stopped" ? data.state : "unknown";
   } catch {
-    return c.yellow("unreachable — the relay daemon isn't responding (try: relay restart)");
+    return "unreachable"; // the daemon isn't answering — relay restart
   }
 }
 
@@ -400,9 +503,7 @@ async function gatewayLinkState(): Promise<string> {
 async function cmdRestart(a: string[]): Promise<void> {
   const pid = isRunning();
   if (pid) {
-    process.kill(pid, "SIGTERM");
-    try { unlinkSync(pidFile()); } catch {}
-    await new Promise((r) => setTimeout(r, 600)); // let it release the pid + dashboard port
+    await stopPid(pid, { graceMs: STOP_GRACE_MS, files: [pidFile(), dashboardRuntimeFile()] }); // waits until it is gone
     log(c.dim("restarting the relay…"));
   } else {
     log(c.dim("no relay was running — starting it."));
@@ -410,12 +511,54 @@ async function cmdRestart(a: string[]): Promise<void> {
   return cmdStart(a);
 }
 
-function cmdStop(): void {
+/** The pidfile holds the supervisor, which stops its daemon (≤ 4.5 s) before exiting itself. */
+const STOP_GRACE_MS = 8_000;
+
+function supervisorState(): SupervisorState | null {
+  try { return JSON.parse(readFileSync(supervisorFile(), "utf8")) as SupervisorState; } catch { return null; }
+}
+
+async function cmdStop(): Promise<void> {
   const pid = isRunning();
   if (!pid) return log(c.dim("no relay running."));
-  process.kill(pid, "SIGTERM");
-  try { unlinkSync(pidFile()); } catch {}
-  log(`${c.green("✓")} relay stopped.`);
+  const how = await stopPid(pid, { graceMs: STOP_GRACE_MS, files: [pidFile(), dashboardRuntimeFile()] });
+  log(how === "killed"
+    ? `${c.green("✓")} relay stopped ${c.dim("(it did not exit within 5 s, so it was killed)")}.`
+    : `${c.green("✓")} relay stopped.`);
+  const svc = readRecord(serviceFile());
+  if (svc && svc.kind !== "cron") log(c.dim(`the ${KIND_LABEL[svc.kind]} service starts it again in ~10 s — relay uninstall-service to stop it for good.`));
+  else if (svc) log(c.dim("cron starts it again within 5 minutes — relay uninstall-service to stop it for good."));
+}
+
+const host = () => realHost({ platform: process.platform, uid: process.getuid?.() ?? -1, user: userInfo().username, home: homedir() });
+
+async function cmdInstallService(): Promise<void> {
+  const main = realpathSync(fileURLToPath(import.meta.url));
+  if (isNpxPath(main)) die("this relay runs from the npx cache, which npx may wipe (ENOTEMPTY). Install it first:\n  npm i -g @podway/relay@latest\nthen run: relay install-service");
+  const cfg = load();
+  if (!cfg.consentedAt || !cfg.reconnectToken || !cfg.gatewayUrl) die("pair the relay once first: relay start --code <code> --accept (the code is in your Podway relay settings).");
+  const cmd: Cmd = { node: process.execPath, main, relayHome: process.env.PB_RELAY_HOME, logFile: serviceLogFile() };
+  const h = host();
+  // The service runs its own relay: hand over from a manually started one (cron just finds it running).
+  const pid = isRunning();
+  const svc = readRecord(serviceFile());
+  if (pid && !svc && detectKind(h) !== "cron") {
+    log(c.dim("stopping the running relay so the service can take over…"));
+    await stopPid(pid, { graceMs: STOP_GRACE_MS, files: [pidFile(), dashboardRuntimeFile()] });
+  }
+  let res;
+  try { res = install(h, cmd, serviceFile()); } catch (e) { return die((e as Error).message); }
+  if (!res.record) { for (const n of res.notes) log(n); process.exitCode = 1; return; }
+  if (res.kind === "cron" && !isRunning()) await cmdStart([]);
+  log(`${c.green("✓")} relay service installed (${KIND_LABEL[res.kind]})${res.record.file ? c.dim(` — ${res.record.file}`) : ""}. It starts at boot and restarts if it stops.`);
+  for (const n of res.notes) log(c.yellow(n));
+  log(c.dim(`logs: ${res.kind === "systemd-user" ? "journalctl --user -u podway-relay" : res.kind === "systemd-system" ? "journalctl -u podway-relay" : serviceLogFile()}`));
+}
+
+async function cmdUninstallService(): Promise<void> {
+  const rec = uninstall(host(), serviceFile());
+  if (!rec) return log(c.dim("no relay service installed."));
+  log(`${c.green("✓")} relay service removed (${KIND_LABEL[rec.kind]}).${rec.kind === "cron" && isRunning() ? c.dim(" The relay still runs until relay stop.") : ""}`);
 }
 
 async function dispatch(a: string[]): Promise<void> {
@@ -423,9 +566,11 @@ async function dispatch(a: string[]): Promise<void> {
     case "start": return cmdStart(a.slice(1));
     case "login": return cmdLogin(a.slice(1));
     case "dashboard": return cmdDashboard(a.slice(1));
-    case "status": return cmdStatus();
+    case "status": return cmdStatus(a.slice(1));
     case "stop": return cmdStop();
     case "restart": return cmdRestart(a.slice(1));
+    case "install-service": return cmdInstallService();
+    case "uninstall-service": return cmdUninstallService();
     case "reset": resetProfile(); return log(`${c.green("✓")} wiped the relay's sessions, logins, and pairing.`);
     default:
       return usage();
@@ -447,6 +592,8 @@ function usage(): void {
       ["status", "is it running, is the gateway link up, and for which sites"],
       ["stop", "stop the relay"],
       ["restart", "stop then start it (e.g. after the host slept)"],
+      ["install-service", "start it at boot (systemd / launchd / cron)"],
+      ["uninstall-service", "remove that again"],
       ["reset", "forget all sessions, logins, and pairing"],
     ]),
   );

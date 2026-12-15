@@ -16,10 +16,9 @@ export interface LineupApp {
 }
 
 export const LINEUP: readonly LineupApp[] = [
-  { slug: "n8n", name: "n8n", logo: "/selfhost-apps/n8n.svg", minSize: "s", benefit: "Connect your tools and automate recurring work.", replaces: "Zapier" },
   { slug: "ghost", name: "Ghost", logo: "/selfhost-apps/ghost.png", minSize: "mini", benefit: "Publish a site, newsletter and paid memberships.", replaces: "Substack" },
   { slug: "umami", name: "Umami", logo: "/selfhost-apps/umami.svg", minSize: "mini", benefit: "See website traffic with privacy-friendly analytics.", replaces: "Plausible" },
-  { slug: "nocodb", name: "NocoDB", logo: "/selfhost-apps/nocodb.svg", minSize: "mini", benefit: "Work with your data in a collaborative spreadsheet.", replaces: "Airtable" },
+  { slug: "baserow", name: "Baserow", logo: "/selfhost-apps/baserow.svg", minSize: "s", benefit: "Work with your data in a collaborative spreadsheet.", replaces: "Airtable" },
   { slug: "twenty", name: "Twenty", logo: "/selfhost-apps/twenty.svg", minSize: "s", benefit: "Manage contacts, deals and customer work.", replaces: "Salesforce" },
   { slug: "listmonk", name: "Listmonk", logo: "/selfhost-apps/listmonk.svg", minSize: "mini", benefit: "Send newsletters and manage subscriber lists.", replaces: "Mailchimp" },
   { slug: "uptime-kuma", name: "Uptime Kuma", logo: "/selfhost-apps/uptime-kuma.svg", minSize: "mini", benefit: "Monitor your services and get outage alerts.", replaces: "Better Stack" },
@@ -28,19 +27,21 @@ export const LINEUP: readonly LineupApp[] = [
   { slug: "docmost", name: "Docmost", logo: "/selfhost-apps/docmost.svg", minSize: "s", benefit: "Write and share your team's documentation.", replaces: "Confluence" },
   { slug: "stirling-pdf", name: "Stirling-PDF", logo: "/selfhost-apps/stirling-pdf.svg", minSize: "s", benefit: "Edit, convert and organize PDFs.", replaces: "Adobe Acrobat Pro" },
   { slug: "actual-budget", name: "Actual Budget", logo: "/selfhost-apps/actual-budget.svg", minSize: "mini", benefit: "Track spending and plan a budget.", replaces: "YNAB" },
+  { slug: "documenso", name: "Documenso", logo: "/selfhost-apps/documenso.svg", minSize: "mini", benefit: "Send documents out for e-signature.", replaces: "DocuSign" },
 ];
 
 export function appPriceUsd(app: Pick<LineupApp, "minSize">): number {
   return POD_TIERS[app.minSize].monthlyUsd;
 }
 
+/** Does the app's smallest pod fit the free pod (`freeGb`, the early-access Small)? Then its card says the
+ * create page's free line instead of a price (QA F02: "From $7/mo" on Twenty, "Free" on the next page). */
+export function freeToStart(app: Pick<LineupApp, "minSize">, freeGb: number): boolean {
+  return POD_TIERS[app.minSize].memoryGb <= freeGb;
+}
+
 /** "The tax on self-hosting" — verbatim, linked public reports (checked 2026-10-06). */
 export const MAINTENANCE_REPORTS = [
-  {
-    quote: "Many of my workflows stopped running on May 22nd (after upgrading to version 2.21.7).",
-    source: "github.com/n8n-io/n8n #31100",
-    href: "https://github.com/n8n-io/n8n/issues/31100",
-  },
   {
     quote: "Can't upgrade 6.26 to 6.27 or later because of a migration foreign key fail",
     source: "github.com/TryGhost/Ghost #27652",

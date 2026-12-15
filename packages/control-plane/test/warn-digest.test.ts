@@ -14,8 +14,9 @@ describe("formatWarnDigest", () => {
       { podId: "p2", podName: null, title: "Disk running low" },
     ]);
     expect(out).toContain("4 in the last 24h across 2 pods");
-    expect(out).toContain("• makore: 2× Memory pressure, A child process was OOM-killed");
-    expect(out).toContain("• p2: Disk running low"); // falls back to podId when unnamed
+    expect(out).toContain("• makore [p1]: 2× Memory pressure, A child process was OOM-killed");
+    expect(out).toContain("• [p2]: Disk running low"); // slug only when unnamed
+    expect(out).toMatch(/\nWhat to do: Nothing — Podway handled these\./);
   });
 
   it("singular pod wording", () => {

@@ -12,6 +12,7 @@ import type {
   CloneResult,
   GhDeviceStart,
   GhDevicePoll,
+  BundleApplyResult,
 } from "../provider.js";
 import {
   ProviderError,
@@ -348,9 +349,15 @@ export class LocalProvider implements SandboxProvider {
    * re-apply via `/opt/podway/podway-refresh` — no container recreate, no agent restart. Mirrors the
    * incus implementation via docker exec / file writes. Degrades gracefully on an image without the
    * refresh script. Never throws. */
+  /** App bundles are cloud-only for now (fast-ship-loop D6): self-host updates by image. A later step can
+   * apply the same bundle with `docker cp` + restart, fetched from the public mirror and minisign-checked. */
+  async applyBundle(): Promise<BundleApplyResult> {
+    return { ok: false, reason: "unsupported", detail: "app bundles are not supported on self-host yet; update the image" };
+  }
+
   async refreshConfig(
     id: string,
-    opts: { claudeFiles?: { guest_path: string; raw_value: string }[]; permissions?: unknown; relentless?: { hold: boolean; wake: boolean } },
+    opts: { claudeFiles?: { guest_path: string; raw_value: string }[]; permissions?: unknown; relentless?: { hold: boolean; wake: boolean; autopick?: boolean; schedule?: unknown; questions?: unknown } },
   ): Promise<{ refreshed: boolean; note?: string }> {
     try {
       const cur = await this.exec(id, ["cat", "/etc/podway/pod-spec.json"]);
@@ -534,10 +541,13 @@ export class LocalProvider implements SandboxProvider {
       agentStatus: h?.agentStatus ?? null,
       codexStatus: h?.codexStatus ?? null,
       agentWaitingFor: h?.agentWaitingFor ?? null,
+      agentBackgroundTasks: typeof h?.agentBackgroundTasks === "number" ? h.agentBackgroundTasks : 0,
       idleMs: h?.idleMs ?? null,
       lastActivityMs: h?.lastActivityMs ?? null,
+      firstOwnerTurnMs: h?.firstOwnerTurnMs ?? null,
       setupProgress: h?.setupProgress ?? null,
       ...(typeof h?.appListening === "boolean" ? { appListening: h.appListening } : {}),
+      ...(Array.isArray(h?.updateHolds) ? { updateHolds: h.updateHolds } : {}),
     };
   }
 
@@ -598,8 +608,10 @@ export class LocalProvider implements SandboxProvider {
   }
 
   async sendAgentInput(id: string, agent: string, text: string): Promise<void> {
-    const ok = await this.agentPost(id, "/agent/input", { agent, text });
-    if (!ok) throw new ProviderError("agent input failed (pod unreachable?)", "transient");
+    // agentJson, not agentPost: a refused Codex link answers with WHY (state_mismatch, expired…), and the
+    // cockpit turns that into owner copy.
+    const j = await this.agentJson(id, "/agent/input", "POST", { agent, text });
+    if (Number(j.__status) >= 400) throw new ProviderError(String(j.error ?? "agent input failed"), "invalid");
   }
 
   async runDoctor(id: string, mode: DoctorMode): Promise<DoctorReport> {
@@ -646,7 +658,7 @@ export class LocalProvider implements SandboxProvider {
     id: string,
     image: string,
     onStage?: UpdateStage,
-    opts?: { claudeFiles?: { guest_path: string; raw_value: string }[]; permissions?: unknown; relentless?: { hold: boolean; wake: boolean } },
+    opts?: { claudeFiles?: { guest_path: string; raw_value: string }[]; permissions?: unknown; relentless?: { hold: boolean; wake: boolean; autopick?: boolean; schedule?: unknown; questions?: unknown } },
   ): Promise<PodInfo> {
     // Self-host image update = recreate on the new pod-base, REUSING the /home/dev volume so the
     // pod's work, agent login, secrets vault decryption, and gh token all survive. The container

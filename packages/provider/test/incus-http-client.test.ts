@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import net from "node:net";
 import { IncusApi, IncusApiError } from "../src/incus/http-client.js";
 
 /**
@@ -62,5 +63,25 @@ describe("IncusApi error-body parsing", () => {
     await apiReturning(body)
       .listInstances()
       .catch((e) => expect(e).toBeInstanceOf(IncusApiError));
+  });
+});
+
+describe("IncusApi against a server that accepts and never answers (2026-12-11)", () => {
+  it("times out, and after resetConnections a new request dials a NEW connection", async () => {
+    const conns: net.Socket[] = [];
+    const server = net.createServer((s) => void conns.push(s)); // never speaks TLS back
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const port = (server.address() as net.AddressInfo).port;
+    // Empty cert/key: Node skips the client cert, and the handshake never completes anyway.
+    const api = new IncusApi({ baseUrl: `https://127.0.0.1:${port}`, clientCertPem: "", clientKeyPem: "" });
+    try {
+      await expect(api.serverConfig(200)).rejects.toThrow(/timed out after 200ms/);
+      api.resetConnections();
+      await expect(api.serverConfig(200)).rejects.toThrow(/timed out/);
+      expect(conns.length).toBe(2);
+    } finally {
+      for (const c of conns) c.destroy();
+      await new Promise((r) => server.close(r));
+    }
   });
 });

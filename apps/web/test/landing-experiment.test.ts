@@ -23,6 +23,8 @@ import {
   LANDING_EXPERIMENT,
   AGENT_COMPUTER_LANDING_2026_08,
   AGENT_COMPUTER_LANDING,
+  COMPUTER_VS_SELFHOST_LANDING,
+  BUSINESS_ABC_LANDING,
   AGENT_COMPUTER_LANDING_TAXONOMY_2026_08,
   JULY_LANDING_EXPERIMENT,
   AUGUST_LANDING_EXPERIMENT,
@@ -33,7 +35,7 @@ import {
   isLandingVariant,
   isLandingVisitorId,
 } from "../lib/landing-experiment-config";
-import { middleware } from "../middleware";
+import { proxy as middleware } from "../proxy";
 
 let close: (() => Promise<void>) | null = null;
 
@@ -51,11 +53,14 @@ async function freshDb(): Promise<Database> {
 
 describe("landing experiment configuration", () => {
   it("has stable semantic assignment boundaries and strict allowlists", () => {
-    // Active experiment is the measured A/B: 50/50 [agent-computer, selfhost].
+    // Active experiment is the A/B/C with agent-computer at 100% by default (owner, 2026-11-10).
     expect(chooseLandingVariant(0)).toBe("agent-computer");
-    expect(chooseLandingVariant(0.49)).toBe("agent-computer");
-    expect(chooseLandingVariant(0.5)).toBe("selfhost");
-    expect(chooseLandingVariant(0.99)).toBe("selfhost");
+    expect(chooseLandingVariant(0.99)).toBe("agent-computer");
+    // The previous measured A/B: 50/50 [agent-computer, selfhost].
+    expect(chooseLandingVariant(0.49, COMPUTER_VS_SELFHOST_LANDING)).toBe("agent-computer");
+    expect(chooseLandingVariant(0.5, COMPUTER_VS_SELFHOST_LANDING)).toBe("selfhost");
+    // A live admin split moves traffic to the other arms.
+    expect(chooseLandingVariant(0.5, LANDING_EXPERIMENT, { business: 0, "agent-computer": 50, selfhost: 50 })).toBe("selfhost");
     // agent-home is still a valid variant globally (kept for history), just not in the active split.
     expect(chooseLandingVariant(0.5, AUGUST_LANDING_EXPERIMENT)).toBe("agent-computer");
     expect(AUGUST_LANDING_EXPERIMENT.variants).toEqual([
@@ -109,7 +114,7 @@ describe("landing experiment request assignment", async () => {
     const first = await middleware(new NextRequest("https://podway.cloud/"));
     const variant = first.cookies.get(LANDING_EXPERIMENT.cookie.variant)?.value;
     const visitor = first.cookies.get(LANDING_EXPERIMENT.cookie.visitor)?.value;
-    expect(variant).toBe("selfhost"); // 0.75 → the second arm, selfhost (measured: it is SERVED)
+    expect(variant).toBe("agent-computer"); // the coded default: agent-computer 100% (measured: it is SERVED)
     expect(isLandingVisitorId(visitor)).toBe(true);
 
     const repeat = await middleware(
@@ -119,10 +124,11 @@ describe("landing experiment request assignment", async () => {
         },
       }),
     );
-    expect(repeat.cookies.getAll()).toHaveLength(0);
+    // pw_ft (first-touch referrer) is a separate, first-visit cookie; this checks the landing cookies.
+    expect(repeat.cookies.getAll().filter((c) => c.name !== "pw_ft")).toHaveLength(0);
     expect(
       repeat.headers.get(`x-middleware-request-${LANDING_EXPERIMENT.requestHeaders.variant}`),
-    ).toBe("selfhost");
+    ).toBe("agent-computer");
   });
 
   it("recovers invalid cookies, excludes crawlers, and leaves previews untouched", async () => {
@@ -150,12 +156,15 @@ describe("landing experiment request assignment", async () => {
     const preview = await middleware(
       new NextRequest("https://podway.cloud/preview/landing/outcomes"),
     );
-    expect(preview.cookies.getAll()).toHaveLength(0);
+    // pw_ft (first-touch referrer) is a separate, first-visit cookie; this checks the landing cookies.
+    expect(preview.cookies.getAll().filter((c) => c.name !== "pw_ft")).toHaveLength(0);
 
     // A DIRECT visit to /agent-computer is counted for that landing even at 0% of the home split.
     const direct = await middleware(new NextRequest("https://podway.io/agent-computer"));
     expect(direct.cookies.get(LANDING_EXPERIMENT.cookie.variant)?.value).toBe("agent-computer");
     expect(direct.cookies.get(LANDING_EXPERIMENT.cookie.visitor)?.value).toBeTruthy();
+    const business = await middleware(new NextRequest("https://podway.io/business"));
+    expect(business.cookies.get(LANDING_EXPERIMENT.cookie.variant)?.value).toBe("business");
   });
 });
 
@@ -355,6 +364,8 @@ describe("landing experiment persistence", () => {
     expect((await listExperimentSummaries(db)).map((entry) => entry.id)).toEqual([
       SELFHOST_HOMEPAGE_CONTROL.id,
       LANDING_EXPERIMENT.id,
+      BUSINESS_ABC_LANDING.id,
+      COMPUTER_VS_SELFHOST_LANDING.id,
       AGENT_COMPUTER_LANDING.id,
       AGENT_COMPUTER_LANDING_TAXONOMY_2026_08.id,
       AGENT_COMPUTER_LANDING_2026_08.id,
@@ -367,7 +378,7 @@ describe("landing experiment persistence", () => {
     const db = await freshDb();
     await db.insert(landingExperimentAssignments).values(
       Array.from({ length: 30 }, (_, index) => ({
-        experimentId: LANDING_EXPERIMENT.id,
+        experimentId: COMPUTER_VS_SELFHOST_LANDING.id,
         visitorId: `visitor_balance_${String(index).padStart(4, "0")}`,
         variant: "selfhost" as const,
         eligible: true,
@@ -376,7 +387,7 @@ describe("landing experiment persistence", () => {
       })),
     );
 
-    const detail = await getExperimentDetail(LANDING_EXPERIMENT.id, db);
+    const detail = await getExperimentDetail(COMPUTER_VS_SELFHOST_LANDING.id, db);
     expect(detail?.assignmentBalance.status).toBe("warning");
     expect(detail?.acquisition[0]).toMatchObject({
       variant: "selfhost",
@@ -420,5 +431,37 @@ describe("first-touch ref cookie", () => {
       new NextRequest("https://podway.io/start?ref=selfhost-landing", { headers: { "sec-fetch-dest": "document" } }),
     );
     expect(page.cookies.get(REF_COOKIE)?.value).toBe("selfhost-landing");
+  });
+});
+
+describe("first-touch referrer + landing path cookie (pw_ft)", () => {
+  it("the first page load stores referrer (no query) + path; a later visit never replaces it", async () => {
+    const { FIRST_TOUCH_COOKIE, parseFirstTouch } = await import("@podway/shared");
+    const first = await middleware(
+      new NextRequest("https://podway.io/blog/dispatch?utm_source=x", {
+        headers: { referer: "https://www.reddit.com/r/ClaudeAI/comments/abc?share=1", host: "podway.io", "sec-fetch-dest": "document" },
+      }),
+    );
+    expect(parseFirstTouch(first.cookies.get(FIRST_TOUCH_COOKIE)?.value)).toEqual({
+      referrer: "https://www.reddit.com/r/ClaudeAI/comments/abc",
+      landingPath: "/blog/dispatch",
+    });
+    const later = await middleware(
+      new NextRequest("https://podway.io/pricing", {
+        headers: { referer: "https://google.com/", host: "podway.io", cookie: `${FIRST_TOUCH_COOKIE}=p=%2Fblog%2Fdispatch&r=` },
+      }),
+    );
+    expect(later.cookies.get(FIRST_TOUCH_COOKIE)).toBeUndefined();
+  });
+  it("same-site referrer is empty; a fetch/prefetch or a redirect stores nothing", async () => {
+    const { FIRST_TOUCH_COOKIE, parseFirstTouch } = await import("@podway/shared");
+    const same = await middleware(
+      new NextRequest("https://podway.io/selfhost", { headers: { referer: "https://podway.io/", host: "podway.io" } }),
+    );
+    expect(parseFirstTouch(same.cookies.get(FIRST_TOUCH_COOKIE)?.value)).toEqual({ referrer: null, landingPath: "/selfhost" });
+    const fetched = await middleware(new NextRequest("https://podway.io/start", { headers: { "sec-fetch-dest": "empty" } }));
+    expect(fetched.cookies.get(FIRST_TOUCH_COOKIE)).toBeUndefined();
+    const redirected = await middleware(new NextRequest("https://podway.io/blog/"));
+    expect(redirected.cookies.get(FIRST_TOUCH_COOKIE)).toBeUndefined();
   });
 });

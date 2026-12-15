@@ -10,5 +10,7 @@ services:
     volumes: [ "data:/configs" ]
     environment:
       - SECURITY_ENABLELOGIN=false
+      # No anonymous usage stats to Stirling (PostHog/Scarf); docs.stirlingpdf.com/Server/Analytics-and-Telemetry/.
+      - SYSTEM_ENABLEANALYTICS=false
 volumes:
   data: {}

@@ -1,6 +1,6 @@
 /**
  * Pure access rules — no DB, no server-only, so they unit-test directly.
- * A user is allowed if approved, OR their email is an admin, OR pre-approved.
+ * Every signed-in user is allowed (open sign-up, owner 2026-11-02); admins are an email allowlist.
  */
 type Env = Record<string, string | undefined>;
 
@@ -15,12 +15,4 @@ function set(csv?: string): Set<string> {
 
 export function isAdmin(email: string, env: Env = process.env): boolean {
   return set(env.ADMIN_EMAILS).has(email.toLowerCase());
-}
-
-export function isPreapproved(email: string, env: Env = process.env): boolean {
-  return set(env.PREAPPROVE_EMAILS).has(email.toLowerCase());
-}
-
-export function isAllowed(u: { email: string; approved: boolean }, env: Env = process.env): boolean {
-  return u.approved || isAdmin(u.email, env) || isPreapproved(u.email, env);
 }

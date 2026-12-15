@@ -31,7 +31,10 @@ export class PtySession {
 
   constructor(opts: PtySessionOptions) {
     this.sessionName = opts.sessionName;
-    const args = ["new", "-A", "-s", opts.sessionName];
+    // -T hyperlinks: pass OSC 8 links through to the web terminal. Claude Code marks its sign-in
+    // URL that way — the exact URL, whatever the screen width or box (2026-10-22). Without it tmux
+    // strips the mark and the browser must guess the URL from wrapped text.
+    const args = ["-T", "hyperlinks", "new", "-A", "-s", opts.sessionName];
     if (opts.bootCommand) args.push(opts.bootCommand);
     this.p = pty.spawn("tmux", args, {
       name: "xterm-256color",
@@ -60,7 +63,14 @@ export class PtySession {
   }
 
   resize(cols: number, rows: number): void {
-    if (cols > 0 && rows > 0) this.p.resize(cols, rows);
+    // A resize can arrive after the PTY exited (the client lost its tmux server). node-pty then throws
+    // ioctl EBADF from a WebSocket handler, an uncaught exception that takes the whole agent down.
+    if (this.exited || cols <= 0 || rows <= 0) return;
+    try {
+      this.p.resize(cols, rows);
+    } catch {
+      /* the PTY died between the check and the ioctl; the exit handler reports it */
+    }
   }
 
   onData(l: (d: string) => void): () => void {

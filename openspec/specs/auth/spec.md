@@ -23,6 +23,26 @@ Podway SHALL NOT store passwords (cloud). Cloud auth counts as configured when a
 - **WHEN** a previously-linked GitHub account signs in again
 - **THEN** the same Podway user SHALL be resolved (no duplicate user), with a new session
 
+### Requirement: One account per verified email across GitHub and Google
+
+A sign-in with a provider the user has not used before SHALL land on their EXISTING Podway user when
+the emails match case-insensitively, linking a second account row to that user. It SHALL link only
+when the provider verified the incoming email (Google `email_verified`, GitHub's `/user/emails`
+`verified` flag) AND the existing user's email is verified; otherwise the sign-in SHALL be refused
+with `account_not_linked`, and the sign-in page SHALL explain it in words. No provider is "trusted"
+past the verified check (better-auth `trustedProviders` stays unset: in 1.6 it skips that check). In
+OSS, linking can only reach the single owner; a different email still cannot create a second owner.
+
+#### Scenario: GitHub first, then Google (or the reverse)
+
+- **WHEN** a user who signed up with GitHub signs in with Google using the same verified email (any case)
+- **THEN** they SHALL land on the same user id, now with both a `github` and a `google` account row
+
+#### Scenario: An unverified email never links
+
+- **WHEN** the incoming provider email is unverified, or the existing user's email is unverified
+- **THEN** no account SHALL be linked and the sign-in SHALL return to `/signin?error=account_not_linked`
+
 ### Requirement: Session management
 
 An authenticated session SHALL persist across requests and SHALL be endable by sign-out. Session

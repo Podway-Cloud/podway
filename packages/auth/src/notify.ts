@@ -41,6 +41,9 @@ async function sendTelegram(token: string, chatId: string, text: string, f: type
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ chat_id: chatId, text }),
+      // A hung send must not hang its caller: on 2026-12-11 the domain-uptime round that raised a platform
+      // alert never finished, so no later round ran (and nothing re-alerted) until the gateway restarted.
+      signal: AbortSignal.timeout(10_000),
     });
     await assertAccepted("telegram", res, { chatId });
   } catch (e) {
@@ -58,8 +61,12 @@ export async function notifyOps(text: string, deps: NotifyDeps = {}): Promise<vo
   const token = deps.token ?? process.env.TELEGRAM_OPS_BOT_TOKEN;
   const chatId = deps.chatId ?? process.env.TELEGRAM_OPS_CHAT_ID;
   if (!token || !chatId) return;
-  await sendTelegram(token, chatId, text, deps.fetchImpl ?? fetch);
+  // Every alert names its sender: pods post to the same chat, and an unsigned line was a guess (owner, 2026-11-26).
+  await sendTelegram(token, chatId, `${OPS_SENDER}\n${text}`, deps.fetchImpl ?? fetch);
 }
+
+/** The first line of every platform ops alert. */
+export const OPS_SENDER = "🛰 Podway platform";
 
 export async function notifySignup(
   u: { name?: string | null; email: string },
@@ -169,13 +176,8 @@ export async function sendEmail(to: string, subject: string, content: EmailConte
   }
 }
 
-/**
- * Notify the OPERATOR that a new access request arrived, with ONE-CLICK Approve (the button) and
- * Later links carrying an AES-encrypted, unforgeable action token (see admin/quick); this function just
- * mails the URLs the caller minted.
- */
-/** Open sign-up: tell the operator a new account was created (already approved). Its campaign `ref`
- * and the app it came for are on /admin/users once they open their link. */
+/** Tell the operator a new account was created. Its campaign `ref` and the app it came for are on
+ * /admin/users once they open their link. */
 export async function sendNewAccountEmail(
   to: string,
   account: { name?: string | null; email: string },
@@ -189,71 +191,17 @@ export async function sendNewAccountEmail(
       name: null,
       heading: "New account",
       paragraphs: [
-        `${who} just signed up. They are in already — no approval needed.`,
+        `${who} just signed up and can use Podway right away.`,
         `Name: ${account.name || "(none)"} · Email: ${account.email}`,
       ],
       button: { label: "See all users", url: "https://podway.io/admin/users" },
-      footer: "You're getting this because sign-ups are open and you asked to be notified.",
+      footer: "You're getting this because you get new-account alerts for Podway.",
     },
     deps,
   );
 }
 
-export async function sendNewRequestEmail(
-  to: string,
-  requester: { name?: string | null; email: string },
-  links: { approveUrl: string; laterUrl: string },
-  deps: EmailDeps = {},
-): Promise<void> {
-  const who = (requester.name ?? "").trim() || requester.email;
-  await sendEmail(
-    to,
-    `New Podway access request: ${who}`,
-    {
-      name: null,
-      heading: "New access request",
-      paragraphs: [
-        `${who} asked for access to Podway.`,
-        `Name: ${requester.name || "(none)"} · Email: ${requester.email}`,
-        { label: "Set aside for later", url: links.laterUrl },
-        { label: "Review everyone", url: "https://podway.io/admin" },
-      ],
-      button: { label: "Approve", url: links.approveUrl },
-      footer: "You're getting this because you approve Podway access requests.",
-    },
-    deps,
-  );
-}
 
-/**
- * Tell an APPROVED user they're in — the email the /pending page promises. Copy of record:
- * docs/strategy/alpha-invite-copy.md §1 (keep in sync).
- */
-/** `startPath`: the /start link (app + ref) they signed up through — the button returns them there, so
- * they land in the wizard with their app picked instead of the bare dashboard. */
-export async function sendApprovalEmail(
-  u: { name?: string | null; email: string },
-  deps: EmailDeps = {},
-  startPath?: string | null,
-): Promise<void> {
-  const url = startPath?.startsWith("/start") ? `https://podway.io${startPath}` : "https://podway.io/signin";
-  await sendEmail(
-    u.email,
-    "You're in — your Podway spot is live",
-    {
-      name: u.name,
-      heading: "You're in",
-      paragraphs: [
-        "Podway gives your coding agent a real computer in the cloud — isolated, yours, and still working after you close the laptop.",
-        "Launch your first environment. It takes about a minute to reach a working project.",
-        "You're one of a small first group, so I'll actually read what you send back. Reply to this email with anything — a bug, a rough edge, an idea, or just what you built.",
-      ],
-      button: { label: "Launch your first pod", url },
-      footer: "You're getting this because you asked for access to Podway.",
-    },
-    deps,
-  );
-}
 
 /**
  * The non-payment safety net's daily reminder: during the grace period, add a card or credit before the

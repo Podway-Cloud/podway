@@ -1,0 +1,87 @@
+---
+title: Get started
+description: Create a pod, connect Claude, and continue in the Claude app.
+---
+
+{/* Sources (checked 2026-11-24): components/first-pod-picker.tsx; components/launch-configure.tsx (cloud: no
+    Codex at create, "You can add Codex later"); components/connect-agent.tsx BRAND.claude (Sign in with Claude,
+    steps, Paste code; "Other ways to connect" only for Claude); openspec/specs/dashboard "An app pod opens on
+    its running app; Claude is optional"; components/pod-cockpit.tsx (tabs and rows). */}
+
+First, [create your account](/docs/getting-started/account). It takes one click with GitHub or Google.
+
+## 1. Create a pod
+
+Your first time in, you see **Start your first pod**. Choose **Start my workspace** for an empty
+workspace, or pick a popular app. Later, use **Create a pod** in the dashboard. It has two tabs:
+
+- **Workspaces**: for building and changing software with an AI agent.
+  - **Your own project:** connect GitHub and pick a repository (a project's code folder on GitHub).
+    Claude reads the code, gets it running, and can push changes back. It asks first. You can also
+    start empty and connect GitHub later.
+  - **Any public GitHub project:** paste a link. Claude sets it up and explains it. No GitHub account needed.
+  - **Starters** such as Next.js: the tools for a new app, ready to go.
+- **Apps**: a ready-made app such as Ghost, Umami or Vaultwarden. Podway installs it and keeps it
+  running. You don't need a Claude plan. Skip the rest of this page and read
+  [Hosting an app](/docs/hosting-an-app).
+
+Each workspace pod also comes with [skills](/docs/reference/glossary#skill): tested instructions for
+the kind of work it was made for.
+
+## 2. Connect Claude
+
+A workspace pod needs your own Claude Pro or Max plan (from $20 a month, paid to Anthropic). Podway
+uses your plan and adds no markup.
+
+When the pod is ready:
+
+1. Choose **Sign in with Claude**. A Claude page opens.
+2. Sign in and tap **Authorize**.
+3. Copy the code Claude shows, and come back to the Podway tab.
+4. Choose **Paste code**.
+
+You do this once per pod. App pods have no Connect step.
+
+Want OpenAI's Codex instead, or as well? See [Connect ChatGPT (Codex)](/docs/getting-started/connect-codex).
+
+### Other ways to connect
+
+Under the sign-in steps, **Other ways to connect** helps with Claude Team and Enterprise plans. On
+these plans, Remote Control is off until an Owner of your Claude organization turns it on in the
+Claude Code admin settings. Remote Control is what links the pod to the Claude app. The dialog has a
+link you can send them.
+
+### Your network blocks claude.ai
+
+Some company networks block claude.ai, so the sign-in page will not open. Add `?remote_signin=1` to
+the address of the create page or the pod page, for example `podway.io/dashboard/create?remote_signin=1`.
+The sign-in step then opens a browser that runs on your pod. Sign in there. There is no code to
+paste. This only helps with a blocked network.
+
+## 3. Continue in the Claude app
+
+After sign-in, choose **Continue in Claude**. The pod's session opens in the Claude desktop or mobile
+app. Start on your laptop, pick it up on your phone. Later, use **Open in Claude** on the pod's page.
+
+## 4. Ask for a real result
+
+> Get this project running: install what it needs, start the database, run the tests and send me the
+> link. Tell me what you changed.
+
+The AI does the setup and tells you when it works. It asks when it needs something only you can
+give, like a missing API key ([secrets](/docs/core-concepts/secrets)).
+
+## The pod page
+
+Each pod has these tabs:
+
+- **Control**: your AI agents. Open the session, reconnect, add Codex (**Enable Codex…**) and pair
+  it. Also **Agentic behavior** (see [Working with your AI](/docs/working-with-ai)).
+- **Settings**: size, who can see the preview, custom domain, the Podway badge, and under **Advanced**
+  **Include in pod updates** and **Claude settings**. App pods also have **Watch app** and **Automatic app updates**.
+- **Secrets**: API keys and passwords for this pod.
+- **Insights**: **Metrics** (CPU, memory, disk), **Activity** and **Details**.
+- **Admin**: **Software** (updates), **Pod health**, **Restart app** (app pods), **Terminal**,
+  **Suspend** and **Delete this pod**.
+
+The browser terminal is a recovery tool. Normal work happens in the Claude app.

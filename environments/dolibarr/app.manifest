@@ -1,0 +1,18 @@
+# Dolibarr per-app config for the shared app-admin engine (environments/_shared/app-admin).
+# The web app + a cron container on the same image (scheduled jobs) + MariaDB, as upstream's examples/with-cron.
+APP_PROJECT=dolibarr
+APP_SERVICE=dolibarr
+APP_IMAGE_VAR=DOLIBARR_IMAGE
+# The login page: 200 once Apache serves, which the image does only after its install/upgrade step.
+APP_HEALTH_URL=http://localhost:3000/index.php
+# Everything (third parties, invoices, users, settings) is in MariaDB: a snapshot is a mysqldump of it,
+# plus the documents volume (generated PDFs, attachments, install.lock) and custom modules.
+DB_TYPE=mysql
+DB_SERVICE=mariadb
+DB_USER=dolibarr
+DB_NAME=dolibarr
+APP_DATA_VOLUMES="documents custom"
+# DOLI_INSTANCE_UNIQUE_ID is the key Dolibarr encrypts stored passwords with: a changed one makes them unreadable.
+KEYGUARD_VAR=DOLI_INSTANCE_UNIQUE_ID
+# First boot creates ~400 tables before Apache starts (upstream gives it 300 s): wait up to 5 min.
+APP_HEALTH_RETRIES=100

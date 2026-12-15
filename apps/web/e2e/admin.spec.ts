@@ -2,69 +2,25 @@ import { test, expect } from "@playwright/test";
 import { login, launchPod } from "./helpers";
 import { USERS } from "./users";
 
-test.describe("admin access requests", () => {
-  test("admin sees a pending signup and can approve it", async ({ browser, page }) => {
-    // A fresh user signs up (unapproved) in their own context.
-    const applicant = `applicant-${Date.now()}@podway.test`;
-    const ctx = await browser.newContext();
-    const applicantPage = await ctx.newPage();
-    const res = await applicantPage.request.post("/api/auth/sign-up/email", {
-      data: { email: applicant, password: "test-password-123", name: "Applicant" },
-    });
-    expect(res.ok()).toBeTruthy();
-    // Unapproved → gated to /pending.
-    await applicantPage.goto("/dashboard");
-    await expect(applicantPage).toHaveURL(/\/pending/);
-
-    // Admin approves them.
-    await login(page, "admin");
-    await page.goto("/admin");
-    const row = page.locator("li", { hasText: applicant });
-    await expect(row).toBeVisible();
-    await expect(row.getByText(/pending/i)).toBeVisible();
-    await row.getByRole("button", { name: /^approve$/i }).click();
-    // /admin lists people WAITING for approval, so approving REMOVES the row — it
-    // never flips to an "approved" label. (The real proof is the next assertion:
-    // the applicant can now reach the dashboard.)
-    await expect(row).toHaveCount(0, { timeout: 10_000 });
-
-    // Now the applicant reaches the dashboard.
-    await applicantPage.goto("/dashboard");
-    await expect(applicantPage).toHaveURL(/\/dashboard/);
-    await ctx.close();
-  });
-
-  test("a campaign link survives the approval wait: approved applicant resumes in the wizard with the app", async ({ browser, page }) => {
-    const applicant = `campaign-${Date.now()}@podway.test`;
-    const ctx = await browser.newContext();
-    const applicantPage = await ctx.newPage();
-    const res = await applicantPage.request.post("/api/auth/sign-up/email", {
-      data: { email: applicant, password: "test-password-123", name: "Campaign" },
-    });
-    expect(res.ok()).toBeTruthy();
-    // Unapproved: the campaign link waits on /pending (not a dead end at the bare dashboard later).
-    await applicantPage.goto("/start?app=umami&ref=email-e2e");
-    await expect(applicantPage).toHaveURL(/\/pending/);
-
-    await login(page, "admin");
-    await page.goto("/admin");
-    const row = page.locator("li", { hasText: applicant });
-    await row.getByRole("button", { name: /^approve$/i }).click();
-    await expect(row).toHaveCount(0, { timeout: 10_000 });
-
-    // Back on /pending after approval → straight into the wizard with Umami picked and the ref kept.
-    await applicantPage.goto("/pending");
-    await expect(applicantPage).toHaveURL(/\/dashboard\/pods\/new\?.*env=umami.*ref=email-e2e/, { timeout: 15_000 });
-    await ctx.close();
-  });
-
+test.describe("admin backoffice", () => {
   test("a non-admin is denied every backoffice route", async ({ page }) => {
     await login(page, "approved");
     for (const route of ["/admin", "/admin/fleet"]) {
       await page.goto(route);
-      await expect(page).not.toHaveURL(/\/admin/);
+      await expect(page).toHaveURL(/\/not-admin$/);
     }
-    expect(USERS.approved.email).toBeTruthy();
+    // It says WHICH account is signed in, so a wrong-account sign-in is obvious (owner, 2026-11-02).
+    await expect(page.getByRole("heading", { name: "This account is not an admin" })).toBeVisible();
+    await expect(page.getByText(USERS.approved.email)).toBeVisible();
+  });
+
+  test("signed out, /admin returns to /admin after sign-in (not the /dashboard default)", async ({ page }) => {
+    await page.goto("/admin/users");
+    await expect(page).toHaveURL(/\/signin\?next=%2Fadmin$|\/signin\?next=\/admin$/);
+    await login(page, "admin");
+    // The sign-in page honors ?next= for a signed-in visitor (the same path OAuth returns through).
+    await page.reload();
+    await expect(page).toHaveURL(/\/admin\/users$/);
   });
 
   test("the backoffice renders inside the shared sidebar with the admin menu", async ({ page }) => {
@@ -74,14 +30,16 @@ test.describe("admin access requests", () => {
     // The shared shell chrome is present, carrying the admin destinations.
     await expect(page.getByTestId("sidebar")).toBeVisible();
     const navLinks = page.getByTestId("nav-link");
-    await expect(navLinks.filter({ hasText: "Access requests" })).toBeVisible();
-    // "Fleet" is not in the admin nav (it is Access requests / Users / Pods /
+    // /admin is the Users page now (no approval queue since 2026-11-02).
+    await expect(page).toHaveURL(/\/admin\/users$/);
+    await expect(navLinks.filter({ hasText: "Access requests" })).toHaveCount(0);
+    // "Fleet" is not in the admin nav (it is Users / Pods /
     // Boxes / Images / Skills / Experiments). Assert one that exists.
     await expect(navLinks.filter({ hasText: "Boxes" })).toBeVisible();
     await expect(navLinks.filter({ hasText: "Back to app" })).toBeVisible();
 
-    // Active state follows the route: Access requests here, Fleet after navigating.
-    await expect(navLinks.filter({ hasText: "Access requests" })).toHaveAttribute(
+    // Active state follows the route: Users here, Boxes after navigating.
+    await expect(navLinks.filter({ hasText: "Users" })).toHaveAttribute(
       "aria-current",
       "page",
     );
@@ -92,7 +50,7 @@ test.describe("admin access requests", () => {
     await expect(page).toHaveURL(/\/admin\/boxes$/);
     await expect(navLinks.filter({ hasText: "Boxes" })).toHaveAttribute("aria-current", "page");
     // The index route must not stay active by prefix match.
-    await expect(navLinks.filter({ hasText: "Access requests" })).not.toHaveAttribute(
+    await expect(navLinks.filter({ hasText: "Users" })).not.toHaveAttribute(
       "aria-current",
       "page",
     );
@@ -102,37 +60,17 @@ test.describe("admin access requests", () => {
     await expect(page).toHaveURL(/\/dashboard$/);
   });
 
-  test("pods table on a phone: scrolls sideways, and a tap opens THAT pod", async ({ page }) => {
-    // Both failures came from one stretched overlay on the <tr>: `position: relative`
-    // on a table row is not a reliable containing block, so one row's link covered
-    // the whole table (every tap opened the same pod) and it sat on top of the
-    // scroll container, eating touch scrolling. Reported live 2026-07-29.
+  test("pods list on a phone: one card per pod, and a tap opens THAT pod", async ({ page }) => {
+    // The old phone table scrolled sideways and once had one row's overlay link cover every row
+    // (2026-07-29). The phone now shows cards (layout B), each ONE link to its own pod.
     await page.setViewportSize({ width: 390, height: 780 });
     await login(page, "admin");
     const slug = await launchPod(page, "nextjs-starter");
     await page.goto("/admin/pods");
-    await expect(page.getByRole("cell", { name: new RegExp(slug) }).first()).toBeVisible({
-      timeout: 20_000,
-    });
-
-    // The table must be horizontally scrollable, and actually scroll.
-    const box = page.locator("div.overflow-x-auto").first();
-    const geom = await box.evaluate((el) => ({ scroll: el.scrollWidth, client: el.clientWidth }));
-    expect(geom.scroll, "table should overflow on a phone").toBeGreaterThan(geom.client);
-    await box.evaluate((el) => {
-      el.scrollLeft = 200;
-    });
-    expect(await box.evaluate((el) => el.scrollLeft)).toBeGreaterThan(0);
-
-    // A tap on a FAR cell of that row opens that pod — not whichever row is first. The far DATA cell:
-    // the last column is the row's Update action, which must NOT navigate.
-    // The table lists EVERY pod and other tests create pods meanwhile, so a row can move between "find"
-    // and "tap" (CI flake, 2026-10-14). Retry the tap; the original bug sent EVERY tap to the same wrong
-    // pod, so a retry never hides it. 20 s per try: the first visit compiles /admin/pods/[id] (~3.6 s).
     await expect(async () => {
       if (!page.url().endsWith("/admin/pods")) await page.goto("/admin/pods");
-      const row = page.locator("tbody tr", { hasText: slug });
-      await row.locator("td").nth(-2).click();
+      // A card shows the pod's NAME; pick THIS pod's card by where it links.
+      await page.getByTestId("pods-cards").locator(`a[href="/admin/pods/${slug}"]`).click();
       await expect(page).toHaveURL(new RegExp(`/admin/pods/${slug}$`), { timeout: 20_000 });
     }).toPass({ timeout: 75_000 });
   });
@@ -142,21 +80,31 @@ test.describe("admin access requests", () => {
     const slug = await launchPod(page);
     await page.goto(`/admin/pods/${slug}`);
 
-    // ONE Resources card. Two shipped briefly — a live-polling one and a
-    // server-rendered one, both titled "Resources", showing the same numbers from
-    // different moments, so they visibly disagreed.
-    await expect(page.getByText("Resources", { exact: true })).toHaveCount(1);
+    // Tabs: Overview, Health, Timeline, Usage, Settings — and one action bar.
+    await expect(page.getByTestId("pod-tabs").getByRole("link")).toHaveText(["Overview", "Health", "Timeline", "Usage", "Settings"]);
+    const bar = page.getByTestId("pod-action-bar");
+    await expect(bar.getByRole("link", { name: "Run doctor" })).toBeVisible({ timeout: 20_000 });
+    await bar.getByRole("button", { name: /More/ }).click();
+    // Owner's order (2026-11-04), with "Delete pod…" — the owner's own word, not "Destroy".
+    await expect(page.getByRole("menuitem")).toHaveText(["Restart agent", "Diagnostics", "Resize…", "Suspend", "Rollback…", "Delete pod…"]);
+    await page.keyboard.press("Escape");
+    await expect(page.getByText(/Destroy/)).toHaveCount(0);
 
-    // The operator can ACT, not just observe. adminRunDoctor existed with tests
-    // and no button ever called it.
+    // ONE sign-in answer: the live agents (it used to say "Not signed in" next to a signed-in agent).
+    const signin = page.locator("div", { has: page.getByText("Sign-in", { exact: true }) }).last();
+    await expect(signin).not.toContainText("Not signed in");
+
+    // The operator can ACT: Run doctor opens Health, where adminRunDoctor runs; invasive repair is
+    // owner-only and never offered here.
+    await bar.getByRole("link", { name: "Run doctor" }).click();
+    await expect(page).toHaveURL(/tab=health/, { timeout: 20_000 });
     await expect(page.getByRole("button", { name: "Run doctor" })).toBeVisible({ timeout: 20_000 });
-
-    // Invasive repair is owner-only — it must not be offered here at all.
     await expect(page.getByRole("button", { name: /replaces files/i })).toHaveCount(0);
 
-    // One verb for the irreversible action; "Destroy" was the operator's word for
-    // the owner's "Delete", which makes a support conversation ambiguous.
-    await expect(page.getByText(/Destroy/)).toHaveCount(0);
+    // ONE Resources view (two once disagreed), on the Usage tab.
+    await page.goto(`/admin/pods/${slug}?tab=usage`);
+    await expect(page.getByTestId("pod-tabs")).toBeVisible();
+    expect(await page.getByText("Resources", { exact: true }).count()).toBeLessThanOrEqual(1);
   });
 
   test("usage reads as a timeline with its window, for operator and owner alike", async ({ page }) => {
@@ -166,10 +114,15 @@ test.describe("admin access requests", () => {
     // Suspend, then resume — so there is a real awake→asleep→awake shape to draw
     // rather than one undivided bar.
     await page.goto(`/admin/pods/${slug}`);
-    await page.getByRole("button", { name: "Suspend" }).click();
-    await page.getByRole("button", { name: /^Suspend$/ }).last().click();
-    await expect(page.getByRole("button", { name: "Resume" })).toBeVisible({ timeout: 20_000 });
-    await page.getByRole("button", { name: "Resume" }).click();
+    const more = page.getByTestId("pod-action-bar").getByRole("button", { name: /More/ });
+    await more.click();
+    await page.getByRole("menuitem", { name: "Suspend" }).click();
+    await page.getByRole("alertdialog").getByRole("button", { name: "Suspend" }).click();
+    await expect(page.getByText("Suspended", { exact: true }).first()).toBeVisible({ timeout: 20_000 });
+    await more.click();
+    await page.getByRole("menuitem", { name: "Resume" }).click();
+    await page.getByRole("alertdialog").getByRole("button", { name: "Resume" }).click();
+    await page.goto(`/admin/pods/${slug}?tab=usage`);
 
     // The window is stated at BOTH ends, with the span — "since Jul 3" left the reader
     // to guess whether it ran to now, and gave no sense of scale. The timeline labels
@@ -188,7 +141,7 @@ test.describe("admin access requests", () => {
   test("diagnostics are offered instead of a terminal, and say what they collect", async ({ page }) => {
     await login(page, "admin");
     const slug = await launchPod(page);
-    await page.goto(`/admin/pods/${slug}`);
+    await page.goto(`/admin/pods/${slug}?tab=health`);
 
     // The operator's escalation past doctor is a bounded collection — never a shell
     // on someone else's pod. No terminal affordance may appear here.

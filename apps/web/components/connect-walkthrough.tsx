@@ -78,11 +78,17 @@ export default function ConnectWalkthrough({
    * walkthrough), reusing all the coach-mark positioning. Custom steps still honour `agent`. */
   steps?: Step[];
 }) {
-  // Steps for an agent this pod does not run are dropped, not skipped-at-runtime.
+  // Steps for an agent this pod does not run are dropped, not skipped-at-runtime. Keyed by the agents'
+  // CONTENT: callers pass a fresh array each render, and a new `steps` re-ran the scroll effect below,
+  // yanking the page back to the target on every cockpit re-render.
+  const agentsKey = agents.join(",");
   const steps = useMemo(
-    () => (customSteps ?? STEPS).filter((s) => !s.agent || agents.includes(s.agent)),
-    [agents, customSteps],
+    () => (customSteps ?? STEPS).filter((s) => !s.agent || agentsKey.split(",").includes(s.agent)),
+    [agentsKey, customSteps],
   );
+  // Same for `onDone` (an inline arrow at the call site): read it through a ref, not as an effect dep.
+  const onDoneRef = useRef(onDone);
+  onDoneRef.current = onDone;
   const [i, setI] = useState(0);
   const [pos, setPos] = useState<Pos | null>(null);
   const cardRef = useRef<HTMLDivElement>(null);
@@ -124,13 +130,13 @@ export default function ConnectWalkthrough({
       let n = i + 1;
       while (n < steps.length && !document.querySelector(`[data-tour="${steps[n]!.tour}"]`)) n++;
       if (n < steps.length) setI(n);
-      else onDone();
+      else onDoneRef.current();
     };
     tick();
     return () => {
       cancelled = true;
     };
-  }, [i, place, onDone, steps]);
+  }, [i, place, steps]);
 
   // Re-place once the card has a real height, and whenever the page scrolls/resizes.
   useLayoutEffect(() => {

@@ -1,0 +1,41 @@
+---
+title: Your data and leaving
+description: How to take your code, database, files and secrets with you, and how to delete a pod or your account.
+---
+
+{/* Sources (checked 2026-11-24): core-concepts/secrets.mdx + Secrets tab "Export .env"; pod-cockpit.tsx
+    ("Delete this pod", Terminal); core-concepts/security.mdx (what delete removes; nightly copies are not
+    erased at once); app/terms/page.tsx §12 and app/privacy/page.tsx §8 (account deletion by email to
+    support@podway.io); billing/index.mdx (billing stops when the pod is deleted). */}
+
+Your work is yours. There is no lock-in: a pod is a normal Linux computer, and everything on it can
+leave. Export first, then delete.
+
+## Take your data with you
+
+- **Code.** Ask the AI to push it to a GitHub repository you own. It asks before it pushes.
+- **A database.** Ask the AI to export the database to a file (a "dump") and push it or hand it to
+  you. Say which database, if the pod has more than one.
+- **Files.** Ask the AI to pack the files you need into one archive and hand it over, for example in
+  a private GitHub repository.
+- **Secrets.** On the **Secrets** tab, use **Export .env** to download or copy every secret on the pod.
+- **An app's data.** Use the app's own export or backup feature, if it has one. With an AI admin
+  connected, you can also ask it for a full export of the app's database and files.
+
+Prefer to do it yourself? The **Terminal** on the **Admin** tab is a full command line on the pod.
+
+## Delete a pod
+
+On the pod's **Admin** tab, choose **Delete this pod**. This removes the pod, its disk with its
+restore points, and its custom domain at once. It cannot be undone. Billing for the pod stops at
+once ([Cancelling and refunds](/docs/billing#cancelling-and-refunds)).
+
+Copies already in the nightly off-site backup are not erased at the same moment. To have those erased
+too, email [support@podway.io](mailto:support@podway.io).
+
+## Delete your account
+
+Email [support@podway.io](mailto:support@podway.io) and ask us to delete your account. We delete your account data, except what we must keep by law. Ask us in the same email
+to erase your pods' backups too. Details are in the [Privacy Policy](/privacy).
+
+Your Claude or ChatGPT plan is separate. Cancel it with Anthropic or OpenAI.

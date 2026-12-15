@@ -1,7 +1,14 @@
 import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   bootCommandForAgent,
+  loginCommandFor,
+  claudeBinPath,
+  headlessCommandForAgent,
+  loginCommandFor,
   kickoffCommandForAgent,
   credentialsPathForAgent,
   sanitizeSessionName,
@@ -65,7 +72,7 @@ describe("boot commands", () => {
 
   it("boot: unauthenticated claude runs the login flow", () => {
     const cmd = bootCommandForAgent("claude-code");
-    expect(cmd).toContain("claude /login");
+    expect(cmd).toContain("| head -1) /login");
     expect(cmd).toContain(credentialsPathForAgent("claude-code"));
   });
 
@@ -74,9 +81,9 @@ describe("boot commands", () => {
     // not hijack the agent with the "use this API key?" prompt. Both /login and
     // the authed launch run under `env -u`.
     const boot = bootCommandForAgent("claude-code");
-    expect(boot).toContain("env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN claude /login");
+    expect(boot).toContain("env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN $(command -v /usr/local/bin/claude /usr/bin/claude claude | head -1) /login");
     // The authed launch carries $C (the --continue switch, resolved at boot).
-    expect(boot).toContain("env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN claude $C --permission-mode");
+    expect(boot).toContain("env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN $(command -v /usr/local/bin/claude /usr/bin/claude claude | head -1) $C --permission-mode");
     // codex strips its OWN app key (OPENAI_*), not the anthropic vars.
     const codexBoot = bootCommandForAgent("codex");
     expect(codexBoot).not.toContain("env -u ANTHROPIC_API_KEY");
@@ -92,7 +99,7 @@ describe("boot commands", () => {
       // Derived from pwd (not hardcoded) — Claude stores transcripts per directory.
       expect(cmd).toContain('D="$HOME/.claude/projects/$(pwd | sed "s|/|-|g")"');
       expect(cmd).toContain('if ls "$D"/*.jsonl >/dev/null 2>&1; then C=--continue; else C=; fi');
-      expect(cmd).toContain("claude $C --permission-mode");
+      expect(cmd).toContain("| head -1) $C --permission-mode");
       // The whole command rides inside bash -lc '...' — expectValidShell (above)
       // already guards the quoting for every agent.
       expectValidShell(cmd);
@@ -133,10 +140,53 @@ describe("boot commands", () => {
     );
   });
 
+  it("codex starts from the image's binary, never a stale ~/.npm-global copy first on PATH", () => {
+    // test:2 (2026-11-04): an old `npm i -g @openai/codex` (0.149) in ~/.npm-global/bin — first on
+    // PATH — hid the image's 0.166, so the agent ran a retired default model and answered nothing.
+    const fake = mkdtempSync(path.join(os.tmpdir(), "stale-codex-"));
+    writeFileSync(path.join(fake, "codex"), "#!/bin/sh\necho STALE\n", { mode: 0o755 });
+    const image = ["/usr/local/bin/codex", "/usr/bin/codex"].find((p) => existsSync(p)) ?? path.join(fake, "codex");
+    for (const cmd of [
+      bootCommandForAgent("codex"),
+      bootCommandForAgent("codex", DEFAULT_PERMISSION_MODE, "api-key"),
+      kickoffCommandForAgent("codex"),
+      headlessCommandForAgent("codex"),
+      loginCommandFor("codex"),
+    ]) {
+      expect(cmd).toContain("/usr/local/bin/codex /usr/bin/codex codex");
+      expect(cmd).not.toMatch(/(^|[;&|(' ])codex (resume|exec|login|-)/); // no bare PATH lookup
+    }
+    // The resolver itself, on a PATH where the stale copy comes first:
+    const got = execFileSync("bash", ["-c", 'printf %s "$(command -v /usr/local/bin/codex /usr/bin/codex codex | head -1)"'], {
+      env: { PATH: `${fake}:/usr/bin:/bin` }, encoding: "utf8",
+    });
+    expect(got).toBe(image);
+  });
+
+  it("claude starts from the image's binary, never a stale ~/.npm-global copy first on PATH", () => {
+    // Same trap as codex (test:2, 2026-11-04): ~/.npm-global/bin is first on PATH.
+    for (const cmd of [
+      bootCommandForAgent("claude-code"),
+      bootCommandForAgent("claude-code", DEFAULT_PERMISSION_MODE, "api-key"),
+      bootCommandForAgent("claude-code", DEFAULT_PERMISSION_MODE, "setup-token"),
+      kickoffCommandForAgent("claude-code"),
+      headlessCommandForAgent("claude-code"),
+      headlessCommandForAgent("claude-code", DEFAULT_PERMISSION_MODE, "setup-token"),
+      loginCommandFor("claude-code"),
+    ]) {
+      expect(cmd).toContain("/usr/local/bin/claude /usr/bin/claude claude | head -1)");
+      expect(cmd).not.toMatch(/(^|[;&|(' ])claude (-|\/|"|\$)/); // no bare PATH lookup
+    }
+    // A direct spawn (remote sign-in) resolves the same way, in JS.
+    expect(claudeBinPath()).toBe(["/usr/local/bin/claude", "/usr/bin/claude"].find((p) => existsSync(p)) ?? "claude"); // PODWAY_CLAUDE_BIN unset here
+  });
+
   it("codex agents get codex commands and codex credentials", () => {
-    // Headless login MUST use --device-auth (bare `codex login` = a localhost browser
-    // flow that can't complete on a pod).
-    expect(bootCommandForAgent("codex")).toContain("codex login --device-auth");
+    // Browser login by default (owner, 2026-11-10): no browser on the pod, ended after 15 min; the owner
+    // pastes the failed page's address back (/agent/input → codex-callback). Device code is the fallback.
+    expect(bootCommandForAgent("codex")).toContain("BROWSER=true timeout 900 ");
+    expect(bootCommandForAgent("codex")).toContain('CODEX_HOME="$D" BROWSER=true'); // a scratch home, never the live one
+    expect(loginCommandFor("codex", "device")).toContain(" login --device-auth");
     expect(credentialsPathForAgent("codex")).toContain(".codex/auth.json");
     expect(kickoffCommandForAgent("codex")).toContain(`"$(cat ${KICKOFF_PATH})"`);
   });
@@ -196,7 +246,7 @@ describe("boot commands", () => {
     it("claude runs ON the BYO key (set for the process) and NEVER logs in", () => {
       const boot = bootCommandForAgent("claude-code", DEFAULT_PERMISSION_MODE, "api-key");
       // Sets the real key from the reserved secret, for this process only…
-      expect(boot).toContain(`env ANTHROPIC_API_KEY="$${RESERVED_ANTHROPIC_KEY}" claude`);
+      expect(boot).toContain(`env ANTHROPIC_API_KEY="$${RESERVED_ANTHROPIC_KEY}" $(command -v /usr/local/bin/claude /usr/bin/claude claude | head -1)`);
       // …and does NOT strip it (the subscription behavior) or run /login.
       expect(boot).not.toContain("env -u ANTHROPIC_API_KEY");
       expect(boot).not.toContain("/login");
@@ -208,7 +258,7 @@ describe("boot commands", () => {
 
     it("codex runs on the BYO OPENAI key and never device-logs-in", () => {
       const boot = bootCommandForAgent("codex", DEFAULT_PERMISSION_MODE, "api-key");
-      expect(boot).toContain(`env OPENAI_API_KEY="$${RESERVED_OPENAI_KEY}" codex`);
+      expect(boot).toContain(`env OPENAI_API_KEY="$${RESERVED_OPENAI_KEY}" $(command -v /usr/local/bin/codex`);
       expect(boot).not.toContain("env -u OPENAI_API_KEY");
       expect(boot).not.toContain("login --device-auth");
       expect(boot).toContain("resume --last"); // resume still works
@@ -216,8 +266,8 @@ describe("boot commands", () => {
 
     it("subscription mode is unchanged (the default)", () => {
       const boot = bootCommandForAgent("claude-code");
-      expect(boot).toContain("env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN claude");
-      expect(boot).toContain("claude /login");
+      expect(boot).toContain("env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN $(command -v /usr/local/bin/claude /usr/bin/claude claude | head -1)");
+      expect(boot).toContain("| head -1) /login");
       expect(boot).not.toContain(RESERVED_ANTHROPIC_KEY);
     });
   });
@@ -259,7 +309,7 @@ describe("boot commands", () => {
 
     it("claude runs ON the 1-year OAuth token and NEVER logs in or gates on a creds file", () => {
       const boot = bootCommandForAgent("claude-code", DEFAULT_PERMISSION_MODE, "setup-token");
-      expect(boot).toContain(`env CLAUDE_CODE_OAUTH_TOKEN="$${RESERVED_CLAUDE_OAUTH_TOKEN}" claude`);
+      expect(boot).toContain(`env CLAUDE_CODE_OAUTH_TOKEN="$${RESERVED_CLAUDE_OAUTH_TOKEN}" $(command -v /usr/local/bin/claude /usr/bin/claude claude | head -1)`);
       expect(boot).not.toContain("/login");
       // The subscription greeter gates on the creds file (`if [ -f …credentials.json ]`); a
       // setup-token pod must NOT — that gate is exactly what dropped it into /login.
@@ -277,7 +327,7 @@ describe("boot commands", () => {
     // The login flow itself must NOT block on setup — setup runs in parallel with
     // the user typing credentials; the post-login respawn is what waits.
     const boot = bootCommandForAgent("claude-code");
-    const loginIdx = boot.indexOf("claude /login");
+    const loginIdx = boot.indexOf("| head -1) /login");
     const waitIdx = boot.indexOf("~/.podway-setup-running");
     expect(loginIdx).toBeGreaterThan(waitIdx); // wait is in the authed branch, before login branch
   });

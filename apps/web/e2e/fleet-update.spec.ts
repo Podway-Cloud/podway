@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { login, launchPod, waitForPodReady } from "./helpers";
+import { login, launchPod, waitForPodReady, waitForHydrated } from "./helpers";
 
 async function dbClient() {
   const { readFileSync } = await import("node:fs");
@@ -47,15 +47,19 @@ test.describe("pod Settings — Auto-update exclude", () => {
     await page.goto(`/dashboard/pods/${slug}?tab=settings`);
 
     // Default: auto-update ON (the switch is checked), included in the bulk action.
-    const toggle = page.getByRole("switch", { name: "Auto-update" });
+    const toggle = page.getByRole("switch", { name: "Include in pod updates" });
     await expect(toggle).toBeVisible();
     await expect(toggle).toBeChecked();
-    await expect(page.getByText(/On — included in the .Update idle pods. bulk action/i)).toBeVisible();
+    // The row says what it does in one state-independent line (the switch carries the state), under
+    // the "rarely needed" heading.
+    await expect(page.getByText(/this pod gets Podway updates with your other pods, only while it is idle/i)).toBeVisible();
+    await expect(page.getByText("Advanced · rarely needed")).toBeVisible();
 
-    // Turn off → the switch + label flip (optimistic).
+    // Turn off → the switch + label flip (optimistic). Only once React owns the switch: a click on the
+    // server HTML before hydration is dropped and the switch stays on (CI flake, 2026-11-17).
+    await waitForHydrated(toggle);
     await toggle.click();
     await expect(toggle).not.toBeChecked();
-    await expect(page.getByText(/Off — skipped by/i)).toBeVisible();
 
     // Wait for the WRITE, not for the network to go quiet.
     //
@@ -72,11 +76,12 @@ test.describe("pod Settings — Auto-update exclude", () => {
 
     // Durable: a reload still shows OFF (persisted to the pod row, not just local state).
     await page.reload();
-    await expect(page.getByRole("switch", { name: "Auto-update" })).not.toBeChecked();
-    await expect(page.getByText(/Off — skipped by/i)).toBeVisible();
+    await expect(page.getByRole("switch", { name: "Include in pod updates" })).not.toBeChecked();
 
     // And back ON.
-    await page.getByRole("switch", { name: "Auto-update" }).click();
-    await expect(page.getByText(/On — included in the .Update idle pods. bulk action/i)).toBeVisible();
+    await waitForHydrated(page.getByRole("switch", { name: "Include in pod updates" })); // after the reload
+    await page.getByRole("switch", { name: "Include in pod updates" }).click();
+    await expect(page.getByRole("switch", { name: "Include in pod updates" })).toBeChecked();
+    await expect.poll(() => podAutoUpdate(slug), { timeout: 15_000 }).toBe("inherit");
   });
 });

@@ -17,25 +17,26 @@ function mdxFiles(directory: string): string[] {
 }
 
 describe("public docs content adapter", () => {
-  it("materializes MDX files for the Fumadocs Core 15 source contract", () => {
-    expect(sourceAdapter).toContain("resolveFiles({ docs, meta })");
-    expect(sourceAdapter).not.toContain("createMDXSource(docs, meta)");
+  // Source scan (policy check): the real proof is `next build` + the /docs e2e pages. Fumadocs 16 / mdx 15
+  // build the source from the generated server collections; the Core 15 `resolveFiles` shim is gone.
+  it("builds the Fumadocs 16 source from the generated server collections", () => {
+    expect(sourceAdapter).toContain("toFumadocsSource(docs, meta)");
+    expect(sourceAdapter).toContain('from "@/.source/server"');
+    expect(sourceAdapter).not.toContain("resolveFiles");
   });
 
-  it("preserves the generated MDX page-data type at the adapter boundary", () => {
-    expect(sourceAdapter).toContain("Source<DocsSourceConfig>");
-    expect(sourceAdapter).toContain('as Source<DocsSourceConfig>["files"]');
-    expect(sourceAdapter).toContain("loader(contentSource");
-  });
-
-  it("keeps agent command syntax out of the human documentation", () => {
+  it("keeps agent command syntax out of the human documentation (except the one CLI reference page)", () => {
     const docsDirectory = fileURLToPath(new URL("../content/docs/", import.meta.url));
     // Matches the CURRENT cli name. It said `podbay` until 2026-09-05, which silently made this
     // guard toothless the moment the cli was renamed: it could no longer catch the very syntax
     // it exists to keep out of human docs.
     const agentCommand = /\bpodway\s+(?:info|preview|link|doctor|dev|secrets|schedule|startup|fetch|relay|msg)\b/;
 
-    for (const filename of mdxFiles(docsDirectory)) {
+    const files = mdxFiles(docsDirectory);
+    // The reference page lists the commands on purpose (owner, 2026-11 docs audit); every other page
+    // describes outcomes, not syntax.
+    expect(files.some((f) => f.endsWith("reference/podway-cli.mdx"))).toBe(true);
+    for (const filename of files.filter((f) => !f.endsWith("reference/podway-cli.mdx"))) {
       expect(readFileSync(filename, "utf8"), filename).not.toMatch(agentCommand);
     }
   });

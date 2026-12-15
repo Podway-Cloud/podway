@@ -4,11 +4,13 @@ This workspace runs a set of recurring JOBS unattended. Treat them as promises t
 
 - **One jobs file, and you own it.** Jobs live at `~/.podway/ops-jobs.json` — an array of
   `{id, name, mode, schedule, enabled, instructions}`. `mode` is `brief` / `watch` / `routine`;
-  `schedule` is `{"times":["HH:MM"],"timezone":"<IANA>"}` or `{"everyMinutes":N}`. The pod injects a
-  `Scheduled job "<name>" (run <id>)` turn at each due time — that is the only thing that runs a job.
+  `schedule` is `{"times":["HH:MM"],"timezone":"<IANA>"}` or `{"everyMinutes":N}`. The pod types a
+  `⏰ <job title> — podway job start` line at each due time — that is the only thing that runs a job.
+  Run `podway job start`: it prints the job, its run id and its instructions.
   Don't invent your own cron.
 - **A scheduled-job turn means RUN THAT JOB, not re-onboard.** Do the job per its `instructions`,
-  then close the run: `POST /api/runs {runId, status, summary}`. A `Dead-man` turn means a run
+  then close the run: `POST /api/runs {runId, status, summary}` (the run id from `podway job start`) and
+  `podway job done`. A `Dead-man` turn means a run
   started but never reported back — check it, and mark it failed if it's stuck.
 - **Idempotent + honest about gaps.** An unreachable source or missing input is a finding, not a
   reason to stall or fabricate. Validate inputs before you conclude (`validate-data`).

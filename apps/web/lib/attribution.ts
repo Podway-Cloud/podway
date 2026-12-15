@@ -1,7 +1,16 @@
 import "server-only";
 import { eq, and, isNull, isNotNull, sql } from "drizzle-orm";
 import { createAppDb, user as userTable } from "@podway/db";
-import { sanitizeRef, FREE_POD_OFFERS, REF_COOKIE, freePodGb } from "@podway/shared";
+import {
+  sanitizeRef,
+  sanitizeUtm,
+  parseFirstTouch,
+  FIRST_TOUCH_COOKIE,
+  FREE_POD_OFFERS,
+  REF_COOKIE,
+  UTM_COOKIE,
+  freePodGb,
+} from "@podway/shared";
 import { cookies } from "next/headers";
 
 /**
@@ -33,22 +42,6 @@ export async function getAccountRef(userId: string): Promise<string | null> {
     .from(userTable)
     .where(eq(userTable.id, userId));
   return rows[0]?.ref ?? null;
-}
-
-/** Remember the /start link (app + ref) an UNAPPROVED account came in through, so approval returns them
- * to it. Latest link wins (they may click a newer campaign link while waiting). Only /start paths. */
-export async function savePendingStart(userId: string, startPath: string): Promise<void> {
-  if (!startPath.startsWith("/start") || startPath.length > 500) return;
-  await createAppDb().update(userTable).set({ pendingStart: startPath }).where(eq(userTable.id, userId));
-}
-
-/** Where an approved account should resume: its saved /start link, if any. */
-export async function getPendingStart(userId: string): Promise<string | null> {
-  const [row] = await createAppDb()
-    .select({ pendingStart: userTable.pendingStart })
-    .from(userTable)
-    .where(eq(userTable.id, userId));
-  return row?.pendingStart?.startsWith("/start") ? row.pendingStart : null;
 }
 
 /**
@@ -90,19 +83,41 @@ export async function accountOffer(userId: string): Promise<string | null> {
   return r?.o ?? null;
 }
 
-/** The free pod's size (GB) billing never charges for this account, card or not (shared/tiers.ts freePodGb). */
-export async function accountFreePodGb(userId: string): Promise<number> {
+/** The account's billing facts: first-touch ref, claimed offer, and when it was created. */
+export async function accountMeta(userId: string): Promise<{ ref: string | null; offer: string | null; createdAt: Date | null }> {
   const [r] = await createAppDb()
     .select({ offer: userTable.freeOffer, ref: userTable.ref, createdAt: userTable.createdAt })
     .from(userTable)
     .where(eq(userTable.id, userId));
-  return freePodGb(r ?? {});
+  return r ?? { ref: null, offer: null, createdAt: null };
+}
+
+/** The free pod's size (GB) billing never charges for this account, card or not (shared/tiers.ts freePodGb). */
+export async function accountFreePodGb(userId: string): Promise<number> {
+  return freePodGb(await accountMeta(userId));
 }
 
 /** Credit the first-touch ref cookie (REF_COOKIE) to this account: set its ref if it has none, and claim
  * an offer the ref names. Both are set-once, so calling it on every /start or dashboard visit is safe. */
 export async function applyRefCookie(userId: string): Promise<void> {
-  const ref = sanitizeRef((await cookies()).get(REF_COOKIE)?.value);
+  const jar = await cookies();
+  // First-touch utm_* tags ride along, set once (GTM, 2026-10-24).
+  const utm = sanitizeUtm(jar.get(UTM_COOKIE)?.value);
+  if (utm) {
+    await createAppDb()
+      .update(userTable)
+      .set({ firstTouchUtm: utm })
+      .where(and(eq(userTable.id, userId), isNull(userTable.firstTouchUtm)));
+  }
+  // First-touch referrer + landing path (pw_ft), set once together (the path is never null once applied).
+  const ft = parseFirstTouch(jar.get(FIRST_TOUCH_COOKIE)?.value);
+  if (ft) {
+    await createAppDb()
+      .update(userTable)
+      .set({ firstTouchReferrer: ft.referrer, firstTouchPath: ft.landingPath })
+      .where(and(eq(userTable.id, userId), isNull(userTable.firstTouchPath)));
+  }
+  const ref = sanitizeRef(jar.get(REF_COOKIE)?.value);
   if (!ref) return;
   await recordFirstTouchRef(userId, ref);
   await claimOffer(userId, ref);

@@ -13,6 +13,10 @@ import { test, expect } from "@playwright/test";
 test("the Commute film follows its timing model", async ({ page }) => {
   test.setTimeout(180_000);
   await page.setViewportSize({ width: 1100, height: 700 });
+  // Fake clock (fast-ship-loop D10): the film schedules every step with requestAnimationFrame +
+  // performance.now, which Playwright's clock drives, so the ~75 s film plays in seconds with the
+  // SAME timestamps the rules below check. Real-time playback cost ~78 s of every e2e run.
+  await page.clock.install();
   await page.goto("/landing/commute-demo.html");
   await page.evaluate(() => {
     const w = window as unknown as { __log: [number, string, string][] };
@@ -32,8 +36,13 @@ test("the Commute film follows its timing model", async ({ page }) => {
       }
     }).observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ["class", "style"] });
   });
-  await page.waitForFunction(() => document.getElementById("end")!.classList.contains("on"), null, { timeout: 150_000 });
-  await page.waitForTimeout(12_000);
+  // Advance film time in small steps (each rAF tick sees ~16 ms) until the end card is up, then 12 s more
+  // to prove it rests there (no auto-replay).
+  for (let ms = 0; ms < 150_000 && !(await page.evaluate(() => document.getElementById("end")!.classList.contains("on"))); ms += 2_000) {
+    await page.clock.runFor(2_000);
+  }
+  expect(await page.evaluate(() => document.getElementById("end")!.classList.contains("on"))).toBe(true);
+  await page.clock.runFor(12_000);
   const log = await page.evaluate(() => (window as unknown as { __log: [number, string, string][] }).__log);
   const words = (t: string) => (t.match(/\S+/g) ?? []).length;
   const fails: string[] = [];

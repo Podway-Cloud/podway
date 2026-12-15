@@ -12,5 +12,9 @@ services:
       - database__client=sqlite3
       - database__connection__filename=/var/lib/ghost/content/data/ghost.db
       - url=http://localhost:3000
+      # Ghost emails a sign-in code to staff on a new device, and this pod has no mail set up, so the
+      # owner could never sign in. The setup step creates the owner (podway.yaml), so this is the only login.
+      # Turn it back on (remove this line) once mail is configured.
+      - security__staffDeviceVerification=false
 volumes:
   data: {}

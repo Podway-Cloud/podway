@@ -1,71 +1,38 @@
 ---
-title: Scheduled work and monitors
-description: Ask Claude to repeat useful work, keep a run history, and surface jobs that stop reporting.
+title: Scheduled jobs
+description: Ask Claude for work that repeats — a script, a report, or a check-in — and it runs on time, even after a restart.
 ---
 
-Some tasks are valuable because they happen again: a morning brief, a source check, a weekly report,
-or a data refresh. Podway lets Claude turn that request into recurring work that uses the same
-project, tools, and context as your normal session.
+Tell Claude what should happen, when (with your timezone), and what is worth telling you:
 
-## What to ask for
+> Every weekday at 08:30 Europe/London, check these sources and update the brief. Tell me only what
+> could affect this week's launch.
 
-Tell Claude the outcome, timing, timezone, and reporting threshold:
+> Every night at 02:00, sync the orders from the shop API into the database.
 
-> Every weekday at 08:30 Europe/London, check our configured sources and update the research brief.
-> Tell me what changed and flag only items that could affect this week's launch.
+> Every Friday at 16:00, write a weekly report of open risks and leave it in the repository.
 
-> Every Friday afternoon, review open project risks, test the current build, and leave a short report
-> in the repository. Do not publish or message anyone.
+> Check this page every two hours and alert me when the price changes.
 
-> Check this page every two hours. Alert me when the price or availability changes, not when the
-> surrounding layout changes.
+Claude creates the job and tells you when it runs next. Jobs are saved on the pod and survive
+restarts and updates. They can run at set times on chosen days, every N minutes, or once.
 
-Claude can create the schedule, verify it, and explain when the next run will happen. You do not need
-to translate the request into a cron expression or a Podway command.
+## Three kinds of job
 
-## What makes recurring work useful
+Claude picks the kind, but it helps to know the difference:
 
-Include:
+| Kind | Good for | Cost |
+| --- | --- | --- |
+| **Script** | A sync, a backup, a health check — no judgement needed | None. You hear about it only if it fails. |
+| **Agent run** | A report or triage that needs thinking but not your conversation | Uses your Claude plan. At most hourly. Posts one summary line. |
+| **Chat turn** | Something that needs you or the ongoing conversation ("every Monday, ask me…") | Uses a turn. Waits until Claude is idle. |
 
-- **when:** local time, timezone, days, or interval;
-- **where to look:** the sources, inbox, database, or project files involved;
-- **what matters:** a threshold or definition of meaningful change;
-- **where the result belongs:** the Claude session, a project file, database, or private dashboard;
-- **what Claude may do:** whether it should only report, prepare a draft, or make a local change;
-- **what still needs approval:** publishing, sending, purchasing, or other external actions.
+For frequent checks, ask for a script. Running the AI every few minutes uses up your plan.
 
-The more often a job runs, the more important it is to define what should be ignored. “Tell me only
-when this changes materially” is usually better than receiving the same status every hour.
+## Good to know
 
-## What Podway keeps track of
-
-Podway records when a run starts. When Claude reports completion, the durable history also records
-whether the run succeeded or failed. If a run stays open during the same pod boot, Podway raises one
-stalled-run warning instead of quietly treating it as successful.
-
-A restart can interrupt work before Claude records the result. That run remains visible in the log,
-but Podway does not currently raise the stalled warning after the pod comes back. For important jobs,
-ask Claude to make the work safe to repeat and to verify the expected output on the next run.
-
-Some environments add a more opinionated monitor workflow: save a baseline, compare new results,
-apply thresholds, avoid duplicate alerts, observe a cooldown, and report recovery. Those prepared
-workflows depend on the selected environment; recurring agent work and its run history are common pod
-capabilities.
-
-## When the pod is off
-
-A suspended pod cannot do work. A missed daily job can catch up after the pod resumes on the same
-local day, but it cannot produce an on-time result while the machine is stopped. Keep the pod running
-when timing matters.
-
-<Callout type="warning" title="A schedule is not blanket permission">
-  Recurring work follows the same boundaries as an interactive request. Scheduling “check our
-  leads” does not silently authorize Claude to email them, change an account, spend money, or publish
-  a result.
-</Callout>
-
-## Related
-
-- [Keep application services running](/docs/automation/services-and-processes)
-- [Let your pods work together](/docs/automation/pod-to-pod)
-- [Give Claude safe access to external services](/docs/core-concepts/secrets)
+- Each run is logged. Ask Claude for the run history or why a run failed.
+- While a script or agent run is in progress, the pod holds off [automatic updates](/docs/core-concepts/pods#updates), so the update doesn't cut the job off.
+- A suspended pod runs nothing. Pods run 24/7 unless you suspend them.
+- A schedule is not permission. A job that "checks the leads" still asks before it emails anyone,
+  spends money or publishes.

@@ -43,7 +43,7 @@ export function reduceRuns(events: RunEvent[], now = Date.now(), graceMs = STALL
       cur.startedAt = e.at;
     } else {
       cur.finishedAt = e.at;
-      cur.status = e.event === "succeeded" ? "succeeded" : "failed";
+      cur.status = e.event === "failed" ? "failed" : "succeeded"; // "attention" (exit 75) ran fine
       if (e.summary) cur.summary = e.summary;
     }
     map.set(e.runId, cur);

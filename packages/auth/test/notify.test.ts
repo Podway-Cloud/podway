@@ -51,5 +51,7 @@ describe("notifyOps (dedicated ops channel)", () => {
     const body = JSON.parse((init as RequestInit).body as string);
     expect(body.chat_id).toBe("999");
     expect(body.text).toContain("out of memory");
+    // Pods post to the same chat: every platform alert opens with who sent it.
+    expect(body.text.split("\n")[0]).toBe("🛰 Podway platform");
   });
 });

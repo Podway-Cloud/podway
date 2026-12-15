@@ -1,8 +1,8 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { readRequests, addRequest, removeRequest } from "../src/secret-requests.js";
+import { readRequests, addRequest, removeRequest, openRequests } from "../src/secret-requests.js";
 
 let dir: string;
 let path: string;
@@ -65,5 +65,13 @@ describe("secret requests", () => {
     const { writeFileSync } = require("node:fs");
     writeFileSync(path, "{ not json");
     expect(readRequests(path)).toEqual([]);
+  });
+
+  it("open requests skip the ones already set (the healthz 'waiting on you' count)", () => {
+    addRequest(path, "STRIPE_KEY", "payments", "2026-10-28T00:00:00Z");
+    addRequest(path, "RESEND_KEY", "email", "2026-10-28T00:00:00Z");
+    const env = join(dir, "secrets.env");
+    writeFileSync(env, "export STRIPE_KEY='sk_x'\nRESEND_KEY=''\n");
+    expect(openRequests(path, env).map((r) => r.key)).toEqual(["RESEND_KEY"]);
   });
 });

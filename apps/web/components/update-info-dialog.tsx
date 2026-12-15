@@ -12,6 +12,7 @@ import {
   DialogTrigger,
 } from "@/components/ui/dialog";
 import { imageVersionName } from "@/lib/pod-image";
+import { QUICK_UPDATE_NOTE, SESSION_INTERRUPT_WARNING } from "@/lib/pod-copy";
 
 export interface ImageMeta {
   digest?: string | null;
@@ -24,6 +25,9 @@ export interface ImageMeta {
 }
 
 export interface UpdateInfo {
+  /** "quick": only the app bundle changes (an in-place switch, the pod keeps running); "full": a new
+   * image (the pod restarts). Absent on callers that predate bundles — no Type row then. */
+  kind?: "quick" | "full";
   targetDigest: string;
   currentDigest: string | null;
   target: ImageMeta | null;
@@ -207,6 +211,12 @@ export function updateHeadline(
   return updateSummaryLine(notes) ?? "An update is ready";
 }
 
+/** The update dialog's Type row (owner-approved UI, 2026-11-02). */
+export const UPDATE_KIND: Record<"quick" | "full", { label: string; className: string }> = {
+  quick: { label: "Quick · about 1–2 minutes", className: "text-success" },
+  full: { label: "Full restart · about 1 minute", className: "text-warning" },
+};
+
 export function shortDigest(d: string | null): string {
   if (!d) return "unknown";
   return d.startsWith("sha256:") ? d.slice(7, 19) : d.slice(0, 12);
@@ -236,6 +246,7 @@ export function UpdateInfoDialog({
   onConfirm,
   confirmLabel = "Update and restart",
   warning,
+  warningTone = "warning",
   busy = false,
   trigger,
 }: {
@@ -245,6 +256,8 @@ export function UpdateInfoDialog({
   confirmLabel?: string;
   /** Consequence callout (session interruption), rendered as its own block. */
   warning?: React.ReactNode;
+  /** "success" for a reassuring note (a quick update keeps the pod running), else the caution tint. */
+  warningTone?: "warning" | "success";
   busy?: boolean;
   /** The control that opens it. Defaults to the ⓘ button for read-only callers. */
   trigger?: React.ReactNode;
@@ -259,6 +272,8 @@ export function UpdateInfoDialog({
   const allBuilds = (info.images && info.images.length > 0 ? info.images : target ? [target] : []).map(
     (img) => ({
       digest: img.digest ?? null,
+      // A bundle carries no image digest: that line is a Quick update, the rest are image builds.
+      quick: !img.digest,
       version: imageVersionName(img.version),
       date: fmtDate(img.builtAt ?? null),
       summary: img.summary?.trim() || null,
@@ -330,6 +345,12 @@ export function UpdateInfoDialog({
               {size && <span className="text-[12px] text-muted-foreground">· {size}</span>}
             </dd>
           </div>
+          {info.kind && (
+            <div className="flex items-baseline gap-2">
+              <dt className="w-24 shrink-0 text-muted-foreground">Type</dt>
+              <dd className={UPDATE_KIND[info.kind].className}>{UPDATE_KIND[info.kind].label}</dd>
+            </div>
+          )}
         </dl>
 
         <div className="mt-1 flex min-h-0 flex-1 flex-col gap-1.5">
@@ -349,7 +370,7 @@ export function UpdateInfoDialog({
             ) : (
               <ul className="flex flex-col">
                 {builds.map((b, bi) => (
-                  <li key={b.digest ?? bi} className="border-b border-border/40 py-3 first:pt-0 last:border-b-0">
+                  <li key={b.digest ?? b.version ?? bi} className="border-b border-border/40 py-3 first:pt-0 last:border-b-0">
                     {/* A build header only when there's MORE than one build to tell
                         apart — a single-build changelog needs no date divider. */}
                     {builds.length > 1 && (
@@ -358,6 +379,7 @@ export function UpdateInfoDialog({
                           {b.date ?? "a build"}
                         </span>
                         {b.version && <span className="text-muted-foreground">{b.version}</span>}
+                        <span className={b.quick ? "text-success" : "text-warning"}>{b.quick ? "Quick" : "Image"}</span>
                       </div>
                     )}
                     {b.summary ? (
@@ -384,7 +406,13 @@ export function UpdateInfoDialog({
           // always sit under the (scrolling) list — never overlapping it.
           <div className="-mx-6 -mb-6 flex flex-none flex-col gap-2 border-t border-border/60 bg-background px-6 pt-3 pb-6">
             {warning && (
-              <p className="rounded-lg border border-warning/40 bg-warning/[0.06] px-3 py-2 text-[12.5px] leading-relaxed text-warning">
+              <p
+                className={`rounded-lg border px-3 py-2 text-[12.5px] leading-relaxed ${
+                  warningTone === "success"
+                    ? "border-success/35 bg-success/[0.06] text-success"
+                    : "border-warning/40 bg-warning/[0.06] text-warning"
+                }`}
+              >
                 {warning}
               </p>
             )}
@@ -409,6 +437,49 @@ export function UpdateInfoDialog({
         )}
       </DialogContent>
     </Dialog>
+  );
+}
+
+/**
+ * The cockpit Software row's ONE Update button and its dialog (owner-approved UI, 2026-11-02): the same
+ * button for a quick (bundle) or full (image) update — the dialog's Type row tells them apart. The
+ * footer note: a running job's hold warning wins; a quick update gets the calm success note; a full one
+ * keeps the session-interrupt warning.
+ */
+export function UpdateAction({
+  info,
+  onConfirm,
+  busy = false,
+  updating = false,
+  holdWarning = null,
+}: {
+  info: UpdateInfo;
+  onConfirm: () => void;
+  busy?: boolean;
+  updating?: boolean;
+  holdWarning?: string | null;
+}) {
+  const quick = !holdWarning && info.kind === "quick";
+  return (
+    <UpdateInfoDialog
+      info={info}
+      busy={busy}
+      onConfirm={onConfirm}
+      confirmLabel="Update"
+      warning={holdWarning ?? (quick ? QUICK_UPDATE_NOTE : SESSION_INTERRUPT_WARNING)}
+      warningTone={quick ? "success" : "warning"}
+      trigger={
+        <Button
+          pending={updating} pendingLabel="Updating…"
+          variant="outline"
+          size="sm"
+          className="border-warning/40 text-warning hover:bg-warning/10 hover:text-warning"
+          disabled={busy}
+        >
+          Update
+        </Button>
+      }
+    />
   );
 }
 

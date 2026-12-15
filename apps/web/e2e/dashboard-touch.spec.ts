@@ -10,7 +10,7 @@ test("on a phone: a tap opens the pod; a long-press + move reorders", async ({ p
   test.setTimeout(300_000);
   await login(page, "approved");
   // Unique per attempt: a retry must not find the first attempt's cards too (strict-mode clash, CI 2026-10-08).
-  const tag = `t${test.info().retry}`;
+  const tag = `t${test.info().repeatEachIndex}r${test.info().retry}`; // and per --repeat-each run
   await launchPod(page, "nextjs-starter", { name: `touch-a${tag}` });
   await launchPod(page, "nextjs-starter", { name: `touch-b${tag}` });
   const phone = await browser.newContext({ ...devices["iPhone 13"], baseURL: test.info().project.use.baseURL });
@@ -41,9 +41,10 @@ test("on a phone: a tap opens the pod; a long-press + move reorders", async ({ p
   await expect.poll(names).toEqual([before[1], before[0]]);
   await expect(m).toHaveURL(/\/dashboard\/?$/); // the drag did not open a pod
 
-  // A plain tap opens the pod.
-  const box = (await cardOf(before[0]!).boundingBox())!;
-  await m.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2);
+  // A plain tap opens the pod. Tap the card's own link: Playwright scrolls it into view first. The old raw
+  // touchscreen.tap at the bounding-box centre missed whenever the moved card sat below the fold — the shared
+  // test user has a dozen other specs' pods on this list, and CI tapped y=713 on a 664 px phone (2026-11-17).
+  await cardOf(before[0]!).getByRole("link", { name: `Open ${before[0]}` }).tap();
   // 30 s: the first visit to the pod page compiles it on the CI dev server (cold compile > 10 s seen in CI).
   await expect(m).toHaveURL(/\/dashboard\/pods\//, { timeout: 30_000 });
   await phone.close();

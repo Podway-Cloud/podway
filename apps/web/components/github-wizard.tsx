@@ -203,8 +203,8 @@ export default function GithubWizard({
             </>
           ) : (
             <div>
-              <Button variant="outline" onClick={connect} disabled={busy}>
-                {busy ? "Connecting…" : "Connect GitHub"}
+              <Button pending={busy} pendingLabel="Connecting…" variant="outline" onClick={connect} disabled={busy}>
+                Connect GitHub
               </Button>
             </div>
           )}
@@ -246,8 +246,8 @@ export default function GithubWizard({
                 onChange={setChosenRepo}
                 placeholder={repos === null ? "Loading your repositories…" : "Search repositories…"}
               />
-              <Button className="self-end" disabled={!chosenRepo || cloning} onClick={() => clone()}>
-                {cloning ? "Cloning…" : "Clone to ~/work"}
+              <Button pending={cloning} pendingLabel="Cloning…" className="self-end" disabled={!chosenRepo || cloning} onClick={() => clone()}>
+                Clone to ~/work
               </Button>
             </div>
           )}
@@ -262,8 +262,8 @@ export default function GithubWizard({
                 <code className="rounded bg-muted px-1 py-0.5 text-[11px]">~/work</code>, including anything not pushed to git.
               </p>
               <div className="mt-2 flex items-center gap-2">
-                <Button variant="destructive" size="sm" disabled={cloning} onClick={() => clone(true)}>
-                  {cloning ? "Replacing…" : "Replace ~/work"}
+                <Button pending={cloning} pendingLabel="Replacing…" variant="destructive" size="sm" disabled={cloning} onClick={() => clone(true)}>
+                  Replace ~/work
                 </Button>
                 <Button variant="ghost" size="sm" disabled={cloning} onClick={() => setConfirmOverwrite(false)}>
                   Cancel

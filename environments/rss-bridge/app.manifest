@@ -1,0 +1,9 @@
+# RSS-Bridge per-app config for the shared app-admin engine (environments/_shared/app-admin).
+APP_PROJECT=rss-bridge
+APP_SERVICE=rss-bridge
+APP_IMAGE_VAR=RSS_BRIDGE_IMAGE
+# ?action=health runs through PHP (nginx alone serving a static file would mask a dead php-fpm).
+APP_HEALTH_URL=http://localhost:3000/?action=health
+# Stateless: no database, and the feed cache is disposable, so there is nothing to snapshot but .env.
+DB_TYPE=none
+APP_DATA_VOLUMES=""

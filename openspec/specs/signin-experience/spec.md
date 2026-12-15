@@ -5,6 +5,22 @@ Defines the branded sign-in page: a focused, responsive surface that explains th
 
 ## Requirements
 
+### Requirement: Pages hydrate on iOS 15 browsers
+The web app's client JavaScript SHALL parse on Safari 15 / iOS 15 (WebKit 15, e.g. an iPad Air 2 on
+iOS 15.8, where Chrome uses the same engine), so sign-in and every other page become interactive
+there. `apps/web/package.json` `browserslist` SHALL include `safari >= 15` and `ios_saf >= 15`
+(Next applies it to app code AND its own client runtime), and `pnpm build` SHALL fail when any
+emitted chunk in `.next/static` contains a class static block, RegExp lookbehind, the RegExp `v`
+flag, or an un-feature-detected iOS-15-missing API (`apps/web/scripts/check-legacy-syntax.mjs`).
+
+#### Scenario: Visitor opens sign-in on iOS 15
+- **WHEN** a visitor on iOS 15 Safari opens `/signin`
+- **THEN** the page SHALL hydrate and the sign-in buttons SHALL respond
+
+#### Scenario: A dependency ships newer syntax
+- **WHEN** a production build emits a client chunk with a class `static {}` block
+- **THEN** the build SHALL fail and name the chunk
+
 ### Requirement: Focused branded sign-in surface
 The `/signin` page SHALL present a substantial, branded authentication surface that clearly
 continues the public Podway experience without reproducing the full landing page. It SHALL use a
@@ -29,10 +45,10 @@ new visitor request private-alpha access. It SHALL describe the post-authenticat
 promising immediate approval.
 
 #### Scenario: New visitor evaluates the GitHub action
-- **GIVEN** the visitor does not yet have approved Podway access
+- **GIVEN** the visitor does not yet have a Podway account
 - **WHEN** the visitor reads the sign-in panel
-- **THEN** the page SHALL make clear that GitHub authentication submits the access request and that
-  unapproved accounts continue to the existing pending state
+- **THEN** the page SHALL make clear that GitHub authentication only creates their Podway account, which
+  can use the product at once (sign-up is open, 2026-11-02)
 
 #### Scenario: Returning user evaluates the GitHub action
 - **GIVEN** the visitor already has a Podway account
@@ -97,6 +113,13 @@ Podway landing page. External or protocol-relative destinations SHALL NOT be acc
 - **WHEN** GitHub OAuth is initiated
 - **THEN** that internal destination SHALL be passed as the callback destination
 
+#### Scenario: A signed-out gated deep link carries its destination
+- **GIVEN** a signed-out visitor opens a gated page (`/dashboard/*`, `/pods/*`), e.g. `/dashboard/settings`
+- **WHEN** the page's `requireUser` redirects to sign-in
+- **THEN** the redirect SHALL be `/signin?next=<that path + query>` (the proxy passes the path to the
+  page in a request header it overwrites; the value goes through the same same-origin validation), and
+  after sign-in the visitor lands on that page; a bare `/dashboard` redirects to plain `/signin`
+
 #### Scenario: Unsafe destination is supplied
 - **GIVEN** the `next` value is external, protocol-relative, or otherwise not a safe local path
 - **WHEN** the sign-in page resolves its callback destination
@@ -144,6 +167,20 @@ GitHub OAuth authenticates Claude Code, Codex, repositories, or model subscripti
 - **THEN** GitHub SHALL be described only as the Podway account sign-in method, separate from code
   access and Claude or Codex authentication
 
+### Requirement: Social sign-in reports how it ended
+
+A Google/GitHub sign-in SHALL return to `/signin` with better-auth's `?error=` code when the provider or
+better-auth refuses or the visitor cancels, and the page SHALL say that sign-in did not finish. The first
+page load after the round trip SHALL send one `sign_in_result` event: `ok` when it lands anywhere but
+`/signin`, `error` (with the code only) when it lands back on `/signin?error=`. No email, token or user id
+in the event. The post-deploy smoke SHALL check the social endpoint without starting a real OAuth flow
+(no OAuth state row), so deploys never look like abandoned logins.
+
+#### Scenario: The visitor cancels at GitHub
+- **WHEN** GitHub returns `access_denied`
+- **THEN** the visitor lands on `/signin` with a "did not finish" message and a `sign_in_result` error event
+  with `error=access_denied` is sent
+
 ### Requirement: Sign-in does not depend on analytics
 
 The sign-in control SHALL start authentication regardless of whether the analytics client is
@@ -167,8 +204,8 @@ attribution at login, so it survives beyond the transient carrier.
 
 #### Scenario: A first-time visitor keeps the selection through OAuth
 
-- **WHEN** an unauthenticated visitor opens `/start?app=n8n&ref=hn` and completes GitHub sign-in
-- **THEN** after the OAuth redirect they SHALL land on the create wizard prefilled for n8n, and their
+- **WHEN** an unauthenticated visitor opens `/start?app=baserow&ref=hn` and completes GitHub sign-in
+- **THEN** after the OAuth redirect they SHALL land on the create wizard prefilled for Baserow, and their
   account SHALL carry the first-touch `ref=hn`
 
 #### Scenario: Missing app+ref is a normal sign-in
@@ -181,7 +218,11 @@ attribution at login, so it survives beyond the transient carrier.
 On cloud, a signed-out visitor opening `/start?app=<app>` SHALL see that app's create wizard (size,
 name, the "free" label) without an account. "Create" SHALL send them to `/signin?next=/start?…`, and the
 wizard's saved draft SHALL bring their choices back after sign-in. No pod SHALL be created before
-sign-in. Self-host, the catalog link (`/start?tab=apps`) and BYO-repo environments keep sign-in first.
+sign-in. Self-host and the catalog link (`/start?tab=apps`) keep sign-in first. A BYO-repo link shows the
+wizard first too since its repo became optional (#512; GTM, 2026-10-24: email visitors saw no offer before
+the sign-in ask). With billing on and a free allowance, the page is titled "Create your free pod" and says
+"During early access, one Small pod is free. About a minute: sign in, name it, it runs."; the button reads "Create my
+free pod" whenever the pod would be free. On a phone the cookie bar is one short line.
 
 #### Scenario: A visitor picks Uptime Kuma from the landing
 
@@ -198,3 +239,33 @@ wizard). Signed in, the link still goes to the dashboard catalog. Self-host keep
 
 - **WHEN** a signed-out visitor opens `/start?tab=apps&ref=x` and clicks an app card
 - **THEN** they see that app's wizard at `/start?app=<app>&ref=x`, still signed out
+
+### Requirement: Passkey sign-in
+
+Podway SHALL offer passkey sign-in to existing accounts wherever it knows its own https URL (or localhost
+for development): a "Sign in with a passkey" button first on the sign-in page, above GitHub and Google.
+A passkey is added in Settings by a signed-in user and is bound to Podway's hostname. GitHub and Google
+sign-in stay. A self-host install without an https `BETTER_AUTH_URL` shows no passkey option.
+
+#### Scenario: Add a passkey, then sign in with it
+- **WHEN** a signed-in user adds a passkey in Settings, signs out, and chooses "Sign in with a passkey"
+- **THEN** they are signed in to their account and the passkey's "Last used" date is set
+
+#### Scenario: No passkey on this device
+- **WHEN** a visitor chooses "Sign in with a passkey" and the browser finds none (or they cancel)
+- **THEN** the page stays on sign-in and says to use GitHub or Google, then add a passkey in Settings
+
+### Requirement: Manage passkeys in Settings
+
+Settings SHALL list the user's passkeys with their name, the date added and the date last used, and SHALL
+let the user add one and remove one. Removing asks first and says that GitHub and Google still work.
+
+#### Scenario: Remove a passkey
+- **WHEN** the user confirms "Remove" for a passkey
+- **THEN** it disappears from the list and can no longer sign in
+
+#### Scenario: Adding a passkey on an old sign-in
+- **WHEN** the user's sign-in is more than a day old (the auth library only lets a sign-in from the last
+  24 hours add a passkey) and they choose "Add a passkey…"
+- **THEN** the card SHALL say to sign in again first and offer "Sign in again", which signs out and returns
+  to the Sign-in settings page after the new sign-in; any other failure SHALL show its reason

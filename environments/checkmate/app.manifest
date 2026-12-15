@@ -1,0 +1,14 @@
+# Checkmate per-app config for the shared app-admin engine (environments/_shared/app-admin).
+# ONE app container (API + monitoring worker + the web client) and MongoDB, as upstream's own compose.
+APP_PROJECT=checkmate
+APP_SERVICE=checkmate
+APP_IMAGE_VAR=CHECKMATE_IMAGE
+# The API's own health route (the bare / is the static client, which would answer with the API down).
+APP_HEALTH_URL=http://localhost:3000/api/v1/health
+# Monitors, checks, users and settings all live in MongoDB: a snapshot is a mongodump of uptime_db.
+DB_TYPE=mongo
+DB_SERVICE=mongodb
+DB_NAME=uptime_db
+APP_DATA_VOLUMES=""
+# ENCRYPTION_KEY encrypts the Docker TLS client keys Checkmate stores: a changed key makes them unreadable.
+KEYGUARD_VAR=ENCRYPTION_KEY

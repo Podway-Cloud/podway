@@ -22,6 +22,8 @@ export { SIGNUP_CREDIT_CENTS };
 /** Referral credit each side gets ($10). Referred: on card-add. Referrer: on the referred account's
  * first real payment, once that account is ~30 days old. */
 export const REFERRAL_CENTS = 1000;
+/** removeCard refuses the only card while the account has pods (owner, 2026-12-14). */
+export const ONLY_CARD_ERROR = "This is your only card. Add another card first, or delete your pods.";
 const REFERRAL_MATURITY_MS = 30 * 24 * 60 * 60 * 1000;
 
 let _stripe: Stripe | null = null;
@@ -33,6 +35,17 @@ let _stripe: Stripe | null = null;
  */
 export function stripeLiveMode(): boolean {
   return process.env.STRIPE_LIVE_MODE === "1";
+}
+
+/**
+ * Mock-charges mode (owner, 2026-12-14: Stripe account disabled pending verification). ONE switch,
+ * `PODWAY_BILLING_MOCK_CHARGES=1`, default OFF. While on, nothing that would take money reaches Stripe
+ * (syncSubscription logs + records the would-be monthly charge instead) and the non-payment safety net
+ * treats every account as paid (no grace clock, no reminder email, no suspend). Saving a card
+ * (SetupIntent) and credit grants are unaffected. Turn off once Stripe is verified.
+ */
+export function billingMockCharges(): boolean {
+  return process.env.PODWAY_BILLING_MOCK_CHARGES === "1";
 }
 
 /** The active secret key (server-only): live in live mode, else test. */
@@ -459,14 +472,29 @@ export class BillingService {
     }
   }
 
-  /** Detach the owner's default payment method (all saved cards) and clear the has-card mirror. No-op
-   * when Stripe is off or there's no customer. Idempotent — detaching an already-gone card is fine. */
-  async detachPaymentMethod(ownerId: string): Promise<void> {
+  /** Detach the owner's card. With no pods (`opts.hasPods` false) every saved card goes and the has-card
+   * mirror clears. With pods (owner, 2026-12-14) the account must keep a card: the only card is refused
+   * (ONLY_CARD_ERROR), and with several only the shown one (the default, else the first) is removed and the
+   * next becomes the default. No-op when Stripe is off or there's no customer. */
+  async detachPaymentMethod(ownerId: string, opts: { hasPods?: boolean } = {}): Promise<void> {
     if (!stripeConfigured()) return;
     const acct = await this.getAccount(ownerId);
     if (!acct.stripeCustomerId) return;
     const stripe = this.stripe();
     const list = await stripe.paymentMethods.list({ customer: acct.stripeCustomerId, type: "card", limit: 100 });
+    if (opts.hasPods) {
+      if (list.data.length <= 1) throw new Error(ONLY_CARD_ERROR);
+      const customer = await stripe.customers.retrieve(acct.stripeCustomerId);
+      const dflt = (customer as Stripe.Customer).invoice_settings?.default_payment_method;
+      const dfltId = typeof dflt === "string" ? dflt : (dflt?.id ?? null);
+      const gone = list.data.find((pm) => pm.id === dfltId) ?? list.data[0];
+      await stripe.paymentMethods.detach(gone.id);
+      const next = list.data.find((pm) => pm.id !== gone.id)!;
+      if (gone.id === dfltId) {
+        await stripe.customers.update(acct.stripeCustomerId, { invoice_settings: { default_payment_method: next.id } });
+      }
+      return;
+    }
     for (const pm of list.data) {
       await stripe.paymentMethods.detach(pm.id).catch(() => undefined);
     }
@@ -549,25 +577,30 @@ export class BillingService {
     const acct = await this.getAccount(ownerId);
     if (!acct.hasCard) return { skipped: "no-card" }; // never create a charge before a card is on file
 
-    const stripe = this.stripe();
-    const customerId = await this.ensureCustomer(ownerId);
-    const prices = await this.ensurePrices();
-
-    // Desired: podId → priceId. error/gone/destroyed pods are not billable.
-    const billable = (s: string) => s !== "error" && s !== "gone" && s !== "destroyed" && s !== "destroying";
-    const desired = new Map<string, string>();
-    // Free-pod offer (selfh.st insider, partners): one pod up to the offer's size is never a subscription item.
-    // …and the grandfathered early-access pod (shared/tiers.ts freePodGb): free for life, card or not.
+    // Desired: podId → price key. error/gone/destroyed pods are not billable.
+    const desiredKeys = new Map<string, PodSize | "suspended">();
     const [meta] = await this.db
       .select({ offer: user.freeOffer, ref: user.ref, createdAt: user.createdAt })
       .from(user)
       .where(eq(user.id, ownerId));
-    const freePod = freePodId(pods.filter((p) => billable(p.status)), freePodGb(meta ?? {}));
+    const freePod = accountFreePodId(pods, meta ?? {});
     for (const p of pods) {
-      if (!billable(p.status) || p.podId === freePod) continue;
-      const key = p.status === "suspended" ? "suspended" : p.size;
-      desired.set(p.podId, prices.get(key)!);
+      if (!billablePodStatus(p.status) || p.podId === freePod) continue;
+      desiredKeys.set(p.podId, p.status === "suspended" ? "suspended" : p.size);
     }
+
+    if (billingMockCharges()) {
+      // No Stripe call at all: log what WOULD be billed monthly. Deliberately not a pod event — this runs
+      // on every lifecycle change and pod events are the owner's visible activity feed.
+      const cents = [...desiredKeys.values()].reduce((n, k) => n + (k === "suspended" ? SUSPENDED_USD : POD_TIERS[k].monthlyUsd) * 100, 0);
+      console.log("billing_mock_charge", JSON.stringify({ ownerId, monthlyCents: cents, pods: Object.fromEntries(desiredKeys) }));
+      return { skipped: "mock-charges", items: desiredKeys.size };
+    }
+
+    const stripe = this.stripe();
+    const customerId = await this.ensureCustomer(ownerId);
+    const prices = await this.ensurePrices();
+    const desired = new Map([...desiredKeys].map(([podId, k]) => [podId, prices.get(k)!]));
 
     // Current subscription for this customer (we keep at most one).
     const subs = await stripe.subscriptions.list({ customer: customerId, status: "all", limit: 1 });
@@ -702,6 +735,19 @@ export class BillingService {
 
 /** A free-pod offer's free pod: the biggest pod that fits `maxGb` (a Small beats a Mini), first one on a
  * tie. Null when none fits (or maxGb is 0 — no offer). */
+/** Pod statuses Stripe bills: error/gone/destroyed pods are not billable. */
+export const billablePodStatus = (s: string) => s !== "error" && s !== "gone" && s !== "destroyed" && s !== "destroying";
+
+/** The account's one free pod — what syncSubscription leaves off the bill and the billing page shows as Free.
+ * Free-pod offer (selfh.st insider, partners): one pod up to the offer's size; and the grandfathered
+ * early-access pod (shared/tiers.ts freePodGb): free for life, card or not. */
+export function accountFreePodId(
+  pods: { podId: string; size: PodSize; status: string }[],
+  meta: { ref?: string | null; offer?: string | null; createdAt?: Date | null },
+): string | null {
+  return freePodId(pods.filter((p) => billablePodStatus(p.status)), freePodGb(meta));
+}
+
 export function freePodId(pods: { podId: string; size: PodSize }[], maxGb: number): string | null {
   let best: { podId: string; gb: number } | null = null;
   for (const p of pods) {

@@ -8,9 +8,8 @@ describe("canonicalRedirectHost", () => {
     expect(canonicalRedirectHost("www.podbay.cloud")).toBe("podway.io");
   });
 
-  it("sends podway.cloud (now previews-only, apex + www) to podway.io", () => {
-    expect(canonicalRedirectHost("podway.cloud")).toBe("podway.io");
-    expect(canonicalRedirectHost("www.podway.cloud")).toBe("podway.io");
+  it("no longer redirects the retired podway.cloud (final cut 2026-11-04)", () => {
+    expect(canonicalRedirectHost("podway.cloud")).toBeNull();
   });
 
   it("collapses www.podway.io to the canonical apex", () => {
@@ -31,6 +30,6 @@ describe("canonicalRedirectHost", () => {
   });
 
   it("preserves a port when present (local/dev)", () => {
-    expect(canonicalRedirectHost("www.podway.cloud:3000")).toBe("podway.io:3000");
+    expect(canonicalRedirectHost("www.podway.io:3000")).toBe("podway.io:3000");
   });
 });

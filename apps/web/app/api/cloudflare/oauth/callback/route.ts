@@ -6,6 +6,7 @@ import { getCurrentUser, editionOss } from "@/lib/session";
 import { exchangeCodeForToken, OAUTH_CALLBACK_PATH, CF_OAUTH_COOKIE, safeReturnPath } from "@/lib/cloudflare-oauth";
 import { customDomainService } from "@/lib/custom-domain-service";
 import { writeCustomDomainRecords } from "@/lib/cloudflare-dns";
+import { storeCloudflareConnection } from "@/lib/cloudflare-connection";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -13,12 +14,12 @@ export const dynamic = "force-dynamic";
 const log = createLogger("web-cf-oauth-callback");
 
 /** Status markers the wizard reads from `?cf=`: what to tell the owner on return. */
-type CfStatus = "ok" | "declined" | "badstate" | "notzone" | "scope" | "error";
+type CfStatus = "ok" | "declined" | "cferror" | "badstate" | "notzone" | "scope" | "blocked" | "error";
 
 /**
  * Cloudflare OAuth callback: validate the CSRF `state` against our short-lived cookie, exchange the
- * `code` for an access token SERVER-side, write the custom domain's records into the owner's zone, then
- * drop the token (no persistence — design D3). Any failure leaves the manual records intact and bounces
+ * `code` for tokens SERVER-side, store them encrypted (cloudflare-stay-connected: later domains, changes and
+ * removals reuse them), then write the custom domain's records into the owner's zone. Any failure leaves the manual records intact and bounces
  * back with a specific `?cf=` reason. The token is never sent to the client and never logged.
  */
 export async function GET(req: Request): Promise<Response> {
@@ -37,9 +38,11 @@ export async function GET(req: Request): Promise<Response> {
     /* corrupt cookie → fail closed below */
   }
 
-  const back = (status: CfStatus): Response => {
+  const back = (status: CfStatus, reason?: string, extra: Record<string, string | undefined> = {}): Response => {
     const dest = new URL(safeReturnPath(saved.returnPath), base);
     dest.searchParams.set("cf", status);
+    if (reason) dest.searchParams.set("cfreason", reason);
+    for (const [k, v] of Object.entries(extra)) if (v) dest.searchParams.set(k, v);
     return NextResponse.redirect(dest);
   };
 
@@ -47,8 +50,20 @@ export async function GET(req: Request): Promise<Response> {
   const user = await getCurrentUser();
   if (!user) return NextResponse.redirect(new URL("/signin", base));
 
-  // The owner declined on Cloudflare (or Cloudflare returned an error) — expected, not a loud failure.
-  if (url.searchParams.get("error")) return back("declined");
+  // access_denied = the owner pressed Cancel on Cloudflare — expected, not a failure. Any other error is
+  // Cloudflare refusing the request itself (e.g. invalid_scope, 2026-11-30: the client stopped allowing
+  // `openid`) — log it, and tell the owner it was refused, not that they cancelled.
+  const oauthError = url.searchParams.get("error");
+  if (oauthError === "access_denied") return back("declined");
+  if (oauthError) {
+    const code = oauthError.replace(/[^a-z0-9_]/gi, "").slice(0, 40) || "unknown";
+    log.warn("cloudflare_oauth_error", {
+      error: code,
+      error_description: url.searchParams.get("error_description")?.slice(0, 200) ?? null,
+      hostname: saved.host ?? null,
+    });
+    return back("cferror", code);
+  }
 
   const code = url.searchParams.get("code");
   const state = url.searchParams.get("state");
@@ -59,7 +74,9 @@ export async function GET(req: Request): Promise<Response> {
 
   let token: string;
   try {
-    token = await exchangeCodeForToken({ code, redirectUri: `${base}${OAUTH_CALLBACK_PATH}`, verifier: saved.verifier });
+    const tokens = await exchangeCodeForToken({ code, redirectUri: `${base}${OAUTH_CALLBACK_PATH}`, verifier: saved.verifier });
+    await storeCloudflareConnection(user.id, tokens);
+    token = tokens.accessToken;
   } catch (e) {
     log.error("cf_oauth_exchange_failed", { userId: user.id, err: e });
     return back("error");
@@ -72,18 +89,33 @@ export async function GET(req: Request): Promise<Response> {
     const domains = await svc.listForPod(saved.slug);
     const domain = domains.find((d) => d.hostname === saved.host);
     if (!domain) return back("error");
-    const records = svc.dnsRecordsFor(domain).map((r) => ({ type: r.type, name: r.name, value: r.value }));
+    // The second name of a bare domain + www pair lives in the same zone: write its records too.
+    const pairNames = domains.filter((d) => d.redirectTo === domain.hostname);
+    const records = [domain, ...pairNames]
+      .flatMap((d) => svc.dnsRecordsFor(d))
+      .map((r) => ({ type: r.type, name: r.name, value: r.value }));
 
     const result = await writeCustomDomainRecords(token, domain.hostname, records);
     if (!result.ok) {
-      log.warn("cf_oauth_write_failed", { userId: user.id, reason: result.reason });
-      return back(result.reason === "not_on_cloudflare" ? "notzone" : result.reason === "scope" ? "scope" : "error");
+      log.warn("cf_oauth_write_failed", { userId: user.id, hostname: domain.hostname, reason: result.reason, message: result.message.slice(0, 300) });
+      if (result.reason === "not_on_cloudflare") return back("notzone");
+      if (result.reason === "scope") return back("scope");
+      // What blocks the write travels as structured params; the wizard rebuilds the one line from them
+      // (lib/cloudflare-dns-copy.ts) — never free text in the URL. A plain API error carries Cloudflare's
+      // own message, shown after a fixed prefix.
+      if (result.block) {
+        const b = result.block;
+        return back("blocked", b.reason, { cfname: b.names.join(","), cftype: b.type, cfworker: b.worker });
+      }
+      return back("error", "api_error", { cfmsg: result.message.replace(/[^\x20-\x7e]/g, "").slice(0, 160) });
     }
 
     // Records are in DNS now — kick verification so the wizard flips to "Verifying"/"Live" sooner.
     try {
-      await svc.verify(domain.id);
-      await svc.refreshCert(domain.id);
+      for (const d of [domain, ...pairNames]) {
+        await svc.verify(d.id);
+        await svc.refreshCert(d.id);
+      }
     } catch {
       /* best-effort; the wizard's own poll will pick it up regardless */
     }

@@ -44,12 +44,60 @@ export function parseEnvBlob(text: string): EnvPair[] {
   return [...byKey.entries()].map(([key, value]) => ({ key, value }));
 }
 
+const KEY_RE = /^[A-Z][A-Z0-9_]*$/;
+
+/** A string/number/boolean as a secret value; anything else (object, array, null) is skipped. */
+function jsonValue(v: unknown): string | null {
+  if (typeof v === "string") return v;
+  if (typeof v === "number" || typeof v === "boolean") return String(v);
+  return null;
+}
+
+/** JSON exports from another host: `{"KEY":"value"}` (Heroku/Netlify/Railway `--json`) or an array of
+ * `{key,value}` / `{name,value}` (Vercel API). `null` when the text isn't JSON of either shape. */
+function parseJsonEnv(text: string): EnvPair[] | null {
+  const t = text.trim();
+  if (!t.startsWith("{") && !t.startsWith("[")) return null;
+  let data: unknown;
+  try {
+    data = JSON.parse(t);
+  } catch {
+    return null;
+  }
+  const entries: [unknown, unknown][] = Array.isArray(data)
+    ? data.map((e: { key?: unknown; name?: unknown; value?: unknown } | null) =>
+        e && typeof e === "object" ? [e.key ?? e.name, e.value] : [null, null],
+      )
+    : data && typeof data === "object"
+      ? Object.entries(data)
+      : [];
+  const byKey = new Map<string, string>();
+  for (const [k, v] of entries) {
+    const value = jsonValue(v);
+    if (typeof k === "string" && KEY_RE.test(k) && value !== null) byKey.set(k, value);
+  }
+  return [...byKey.entries()].map(([key, value]) => ({ key, value }));
+}
+
+/** A pasted or dropped export: JSON (either shape above) when it parses as such, else `.env` lines.
+ * Text that LOOKS like JSON but doesn't parse yields nothing rather than junk `.env` matches. */
+export function parsePastedEnv(text: string): EnvPair[] {
+  const t = text.trim();
+  if (t.startsWith("{") || t.startsWith("[")) return parseJsonEnv(t) ?? [];
+  return parseEnvBlob(text);
+}
+
 /**
  * Is a pasted string a `.env` blob (worth splitting), rather than one secret value?
  * We only intercept a MULTI-LINE paste that contains at least one assignment — a
  * single-line paste is treated as an ordinary value, so pasting a lone secret (which
- * may itself contain `=`) into a field still just fills that field.
+ * may itself contain `=`) into a field still just fills that field. A JSON export (see
+ * `parsePastedEnv`) counts too, even on one line.
  */
 export function looksLikeEnvBlob(text: string): boolean {
+  // A JSON export counts even on one line — but only when it names a valid KEY, so pasting a JSON
+  // VALUE (a service-account file has lowercase keys) into one field still just fills that field.
+  const json = parseJsonEnv(text);
+  if (json) return json.length >= 1;
   return /[\r\n]/.test(text) && parseEnvBlob(text).length >= 1;
 }

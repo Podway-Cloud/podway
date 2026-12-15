@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
-import { sendApprovalEmail, notifyOps } from "../src/notify.js";
+import { sendNewAccountEmail, notifyOps } from "../src/notify.js";
 
 const CFG = {
   saJson: JSON.stringify({ client_email: "sa@x.iam", private_key: "PEM" }),
@@ -28,7 +28,8 @@ describe("a notification that does not go out says so", () => {
 
   it("REPORTS a 401 from Gmail — the exact failure that hid for weeks", async () => {
     const f = vi.fn(async () => new Response('{"error":"unauthorized_client"}', { status: 401 }));
-    await sendApprovalEmail(
+    await sendNewAccountEmail(
+      "ada@x.com",
       { name: "Ada", email: "ada@x.com" },
       { ...CFG, fetchImpl: f as never, tokenFn: async () => "tok" },
     );
@@ -36,16 +37,17 @@ describe("a notification that does not go out says so", () => {
     expect(errs.some((l) => l.includes("401"))).toBe(true);
   });
 
-  it("still does NOT throw — a failed notification must never break the approval", async () => {
+  it("still does NOT throw — a failed notification must never break the sign-up", async () => {
     const f = vi.fn(async () => new Response("nope", { status: 500 }));
     await expect(
-      sendApprovalEmail({ name: "A", email: "a@x.com" }, { ...CFG, fetchImpl: f as never, tokenFn: async () => "t" }),
+      sendNewAccountEmail("a@x.com", { name: "A", email: "a@x.com" }, { ...CFG, fetchImpl: f as never, tokenFn: async () => "t" }),
     ).resolves.toBeUndefined();
   });
 
   it("says nothing when the send is accepted", async () => {
     const f = vi.fn(async () => new Response("{}", { status: 200 }));
-    await sendApprovalEmail(
+    await sendNewAccountEmail(
+      "a@x.com",
       { name: "A", email: "a@x.com" },
       { ...CFG, fetchImpl: f as never, tokenFn: async () => "t" },
     );
@@ -65,7 +67,8 @@ describe("a notification that does not go out says so", () => {
       const f = vi.fn(async (url: string) =>
         new Response(url.includes("gmail") ? "denied" : "{}", { status: url.includes("gmail") ? 401 : 200 }),
       );
-      await sendApprovalEmail(
+      await sendNewAccountEmail(
+        "ada@x.com",
         { name: "Ada", email: "ada@x.com" },
         { ...CFG, fetchImpl: f as never, tokenFn: async () => "tok" },
       );

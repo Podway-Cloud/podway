@@ -12,4 +12,6 @@ description = "Obvious non-secret placeholders used in tests."
 # pasted into a test must still fail the gate).
 regexes = [
   '''test-secret-[0-9]+''',
+  # RFC 6455's own sample Sec-WebSocket-Key ("the sample nonce"), used by gateway upgrade tests.
+  '''dGhlIHNhbXBsZSBub25jZQ==''',
 ]

@@ -5,3 +5,10 @@ pages:
         widgets:
           - type: clock
           - type: calendar
+# Sign-in required: Glance has no login without this block, so a public address would show the dashboard
+# to anyone. Both values come from ~/work/.env (compose passes them in); never write them here.
+auth:
+  secret-key: ${GLANCE_SECRET_KEY}
+  users:
+    admin:
+      password: ${ADMIN_PASSWORD}

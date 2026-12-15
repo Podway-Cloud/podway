@@ -23,6 +23,25 @@ export interface MetricSample {
    * pod is thrashing into swap (slow-but-alive). Optional — undefined from pre-pressure agents and in
    * tests / off-Linux (no /proc/pressure/memory). Drives the dashboard "under memory pressure" badge. */
   memPressurePct?: number;
+  /** Busy % (0–100, integer) of EACH vCPU, from the `cpuN` lines of /proc/stat. Optional: absent from
+   * pod-agents that predate it, and on a cgroup-CPU-limited pod (there `cpuN` is the HOST's cores, not
+   * the pod's). Integers so a 4-core pod adds ~12 bytes per sample to the persisted ring. */
+  cpuCores?: number[];
+}
+
+/** A pod's CPU + disk right now, from its sampler's newest tick (reported on /healthz). Root fields are
+ * null when `/` could not be read. Absent from /healthz on a pod-agent that predates it — show "—". */
+export interface PodUsageNow {
+  /** busy CPU across all vCPUs, 0–100 */
+  cpuPct: number;
+  homeUsedMb: number;
+  homeTotalMb: number;
+  rootUsedMb: number | null;
+  rootTotalMb: number | null;
+  /** The pod's own RAM use (total − MemAvailable, or its cgroup limit minus idle cache). Absent on
+   * pod-agents before 2026-11-04 — then the admin falls back to what the VM holds on the box. */
+  memUsedMb?: number | null;
+  memTotalMb?: number | null;
 }
 
 export interface DiskBreakdownEntry {
@@ -73,4 +92,9 @@ export interface BoxStats {
   cacheMb?: number;
   /** Memory KSM saves by merging identical pages across pods. */
   ksmSavedMb?: number;
+  /** Box swap (from the same publish). Full swap alone is not trouble: old idle pages sit there. */
+  swapUsedMb?: number;
+  swapTotalMb?: number;
+  /** Box memory pressure: kernel PSI "some" avg60, % of time a task waited for memory (incl. swap-in). */
+  memPressure?: number;
 }

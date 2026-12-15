@@ -88,4 +88,22 @@ describe("launch config", () => {
     expect(rec.name).toBeNull();
     expect(provider.lastSecrets).toBeUndefined();
   });
+
+  // landing-agreement spec (2026-10-27): the agreement a visitor signed reaches the agent's first
+  // instructions, appended to the env's own kickoff, and is kept out of the owner's secret list.
+  it("appends a launch brief to the env kickoff at provision, as a hidden reserved secret", async () => {
+    const brief = "## The owner hired you from the podway.io landing page\nAsk: where are the invoices?";
+    const rec = await svc.launchPod("u1", "byo-project", { name: "Collections assistant", brief });
+    await svc.provisionPending();
+    expect(provider.lastKickoff).toContain("## The owner hired you from the podway.io landing page");
+    expect(provider.lastKickoff!.indexOf("hired you")).toBeGreaterThan(50); // after the env's own kickoff
+    expect(await mem.listKeys(rec.id)).toContain("PODWAY_KICKOFF_BRIEF");
+    expect((await svc.listSecrets("u1", rec.id)).map((s) => s.key)).not.toContain("PODWAY_KICKOFF_BRIEF");
+  });
+
+  it("leaves the kickoff unchanged without a brief", async () => {
+    await svc.launchPod("u1", "byo-project", { name: "x" });
+    await svc.provisionPending();
+    expect(provider.lastKickoff ?? "").not.toContain("hired you from the podway.io landing page");
+  });
 });

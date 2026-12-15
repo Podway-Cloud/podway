@@ -15,3 +15,7 @@ export const AGENT_PORT = 8790 + OFFSET;
 export const GATEWAY_PORT = 8791 + OFFSET;
 /** Far from every slot/shard's agent+gateway pair (offsets stay < 1000). */
 export const UNAUTHED_AGENT_PORT = AGENT_PORT + 1000;
+/** The fake Cloudflare API (e2e/fake-cloudflare.ts) the web server talks to in the browser tests. */
+export const CLOUDFLARE_FAKE_PORT = 8792 + OFFSET;
+/** The production build, served only with PODWAY_E2E_PROD=1 (global-setup.ts). */
+export const PROD_WEB_PORT = WEB_PORT + 10;

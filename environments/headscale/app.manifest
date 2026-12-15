@@ -1,0 +1,15 @@
+# Headscale per-app config for the shared app-admin engine (environments/_shared/app-admin).
+# Headscale + Headplane (web admin) + Caddy (one address on :3000). See compose.yaml.
+APP_PROJECT=headscale
+APP_SERVICE=headscale
+APP_IMAGE_VAR=HEADSCALE_IMAGE
+# Headscale's own health endpoint, through Caddy.
+APP_HEALTH_URL=http://localhost:3000/health
+# Users, devices, keys and the device-noise key live in SQLite in the headscale volume; Headplane keeps
+# its own small database in its volume. Stop the app while a snapshot copies them (live SQLite can tear).
+DB_TYPE=none
+APP_DATA_VOLUMES="headscale headplane"
+APP_SNAPSHOT_STOP=1
+# Headscale must be upgraded one minor at a time (its FAQ: "without skipping minor versions") —
+# check-upgrade offers only the next minor (owner, 2026-11-29).
+UPGRADE_MINOR_STEP=1

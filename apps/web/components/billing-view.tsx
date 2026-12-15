@@ -17,6 +17,8 @@ export interface PodLine {
   name: string;
   sizeLabel: string;
   usd: number;
+  /** The account's free pod: $0, shown as "Free". */
+  free?: boolean;
 }
 export interface InvoiceRow {
   id: string;
@@ -93,6 +95,7 @@ export default function BillingView(props: BillingViewProps) {
   const router = useRouter();
   const { confirm, dialog } = useConfirm();
   const [removing, setRemoving] = useState(false);
+  const [removeError, setRemoveError] = useState<string | null>(null);
 
   const creditLeft = enabled ? creditCents / 100 : signupCreditUsd;
   const estNextCharge = Math.max(0, monthlyTotal - creditLeft);
@@ -100,14 +103,16 @@ export default function BillingView(props: BillingViewProps) {
   async function onRemoveCard() {
     if (!(await confirm({
       title: "Remove your card?",
-      message: "We'll delete the saved card from Stripe. Your pods keep running on any remaining credit; add a card again before it runs out to avoid interruption.",
+      message: "We'll delete the saved card from Stripe. While you have pods, you need another card on file to remove this one.",
       confirmLabel: "Remove card",
       destructive: true,
     }))) return;
     setRemoving(true);
+    setRemoveError(null);
     const r = await removeCard();
     setRemoving(false);
     if (r.ok) router.refresh();
+    else setRemoveError(r.error ?? "Couldn't remove the card.");
   }
 
   return (
@@ -154,7 +159,11 @@ export default function BillingView(props: BillingViewProps) {
                       <Link href={`/dashboard/pods/${l.slug}`} className="font-medium hover:underline">{l.name}</Link>
                       <span className="ml-2 text-muted-foreground">{l.sizeLabel}</span>
                     </span>
-                    <span className="tabular-nums font-medium">${l.usd}<span className="text-[11px] font-normal text-muted-foreground">/mo</span></span>
+                    {l.free ? (
+                      <span className="font-medium text-success">Free</span>
+                    ) : (
+                      <span className="tabular-nums font-medium">${l.usd}<span className="text-[11px] font-normal text-muted-foreground">/mo</span></span>
+                    )}
                   </li>
                 ))}
                 <li className="flex items-center justify-between gap-3 border-t border-border py-2.5 text-[14px] font-semibold">
@@ -225,6 +234,7 @@ export default function BillingView(props: BillingViewProps) {
                 <Button variant="outline" size="sm" disabled title="Coming soon">Add card</Button>
               </div>
             ) : hasCard ? (
+              <>
               <div className="flex items-center justify-between gap-3 py-1">
                 <span className="flex min-w-0 items-center gap-2.5">
                   <CreditCard className="size-4 shrink-0 text-muted-foreground" />
@@ -245,16 +255,19 @@ export default function BillingView(props: BillingViewProps) {
                 <span className="flex shrink-0 items-center gap-2">
                   <AddCardButton hasCard />
                   <Button
+                    pending={removing} pendingLabel="Removing…"
                     variant="outline"
                     size="sm"
                     disabled={removing}
                     onClick={onRemoveCard}
                     className="border-destructive/40 text-destructive hover:bg-destructive/10"
                   >
-                    {removing ? "Removing…" : "Remove"}
+                    Remove
                   </Button>
                 </span>
               </div>
+              {removeError && <p role="alert" className="text-[12.5px] text-destructive">{removeError}</p>}
+              </>
             ) : (
               <div className="flex flex-col gap-3 rounded-lg border border-border/60 bg-white/[0.02] p-3.5 sm:flex-row sm:items-center sm:justify-between">
                 <div className="min-w-0">

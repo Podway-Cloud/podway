@@ -1,7 +1,8 @@
 import type { Metadata } from "next";
 
 const title = "Host open-source apps with an AI admin";
-const socialTitle = `Podway: ${title}`;
+/** The live homepage title — also the root layout's default for pages that set none (/start, the 404). */
+export const socialTitle = `Podway: ${title}`;
 const description =
   "Run supported open-source apps in Podway's always-on cloud pods. Ask your AI admin in Claude for setup, backups, upgrades and help investigating problems.";
 

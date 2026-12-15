@@ -102,4 +102,138 @@ describe("refresh-common.sh — shared config-refresh ops", () => {
       await fs.rm(dir, { recursive: true, force: true });
     }
   });
+
+  // ogo.co.il growth, 2026-11-04 and -05 01:09: a pod-agent restart (night bundle apply) ran init's home
+  // chown, which re-owned ~/ops/espo/db (MariaDB, uid 999) to dev — MariaDB died on EACCES. fakeroot fakes
+  // the other uids (CI box has it); inside it the test user reads as root, and "dev" is uid 1000.
+  it("pb_chown_home re-owns root's files only; a container's bind mount keeps its uid", async () => {
+    const dir = await tmp();
+    try {
+      for (const d of ["ops/espo/db/mysql", "ops/espo/data", "work", ".docker-data/vol"]) await fs.mkdir(path.join(dir, d), { recursive: true });
+      await fs.writeFile(path.join(dir, "ops/espo/db/mysql/ibdata1"), "");
+      const out = execFileSync("fakeroot", ["bash", "-c", `set -u; . "${lib}"
+        chown -R 999:999 "$H/ops/espo/db"; chown -R 33:33 "$H/ops/espo/data"; chown 1000:1000 "$H/ops"
+        chown -R 10001:10001 "$H/.docker-data/vol"
+        CHOWN_HOME="$H" CHOWN_OWNER=1000 pb_chown_home
+        for p in ops ops/espo ops/espo/db ops/espo/db/mysql/ibdata1 ops/espo/data work .docker-data/vol; do stat -c "%u $p" "$H/$p"; done`], {
+        env: { ...process.env, H: dir },
+      }).toString();
+      expect(out).toContain("999 ops/espo/db\n");
+      expect(out).toContain("999 ops/espo/db/mysql/ibdata1\n");
+      expect(out).toContain("33 ops/espo/data\n");
+      expect(out).toContain("10001 .docker-data/vol\n");
+      expect(out).toContain("1000 ops/espo\n"); // root-owned under dev's tree → dev's
+      expect(out).toContain("1000 work\n");
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  // Every pod's image carries all four Next templates' node_modules (~2.3 GB on a 9.6 GB root disk);
+  // a pod only ever bind-mounts its OWN (envName is fixed at create). Boot deletes the rest.
+  describe("pb_trim_env_templates", () => {
+    async function seed(dir: string, names: string[]): Promise<void> {
+      for (const n of names) {
+        await fs.mkdir(path.join(dir, n, "node_modules", "pkg"), { recursive: true });
+        await fs.writeFile(path.join(dir, n, "node_modules", "pkg", "index.js"), "x".repeat(1000));
+        await fs.writeFile(path.join(dir, n, "package.json"), "{}");
+      }
+      await fs.mkdir(path.join(dir, "ghost", "bin"), { recursive: true }); // an app template: no node_modules
+    }
+    const trim = (dir: string, env: string): string =>
+      execFileSync("bash", ["-c", `set -u; . "${lib}"; pb_trim_env_templates "$1"`, "_", env], {
+        env: { ...process.env, TPL_ROOT: dir },
+        encoding: "utf8",
+      });
+    const has = (dir: string, n: string) => fs.stat(path.join(dir, n, "node_modules")).then(() => true, () => false);
+    const tpls = ["doc-qa", "first-10-customers", "morning-ops-robot", "nextjs-starter"];
+
+    it("keeps only the pod's own template node_modules, logs freed bytes, and is idempotent", async () => {
+      const dir = await tmp();
+      try {
+        await seed(dir, tpls);
+        const out = trim(dir, "nextjs-starter");
+        expect(await has(dir, "nextjs-starter")).toBe(true);
+        for (const n of ["doc-qa", "first-10-customers", "morning-ops-robot"]) expect(await has(dir, n)).toBe(false);
+        // template SOURCE stays (only node_modules goes); app templates untouched
+        expect(await fs.readFile(path.join(dir, "doc-qa", "package.json"), "utf8")).toBe("{}");
+        expect(await fs.stat(path.join(dir, "ghost", "bin")).then(() => true)).toBe(true);
+        const freed = Number(/freed (\d+) bytes/.exec(out)?.[1]);
+        expect(freed).toBeGreaterThanOrEqual(3000);
+        expect(trim(dir, "nextjs-starter")).toMatch(/freed 0 bytes/);
+      } finally {
+        await fs.rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("a pod with no Next template (byo-project, an app) keeps none", async () => {
+      const dir = await tmp();
+      try {
+        await seed(dir, tpls);
+        trim(dir, "byo-project");
+        for (const n of tpls) expect(await has(dir, n)).toBe(false);
+      } finally {
+        await fs.rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("an empty or malformed envName deletes nothing", async () => {
+      const dir = await tmp();
+      try {
+        await seed(dir, tpls);
+        for (const bad of ["", "../nextjs-starter", "a b", "*"]) {
+          expect(trim(dir, bad)).toMatch(/skipped/);
+        }
+        for (const n of tpls) expect(await has(dir, n)).toBe(true);
+      } finally {
+        await fs.rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("init.sh runs it at boot with the pod's envName (wiring check, source-scan)", async () => {
+      const init = await fs.readFile(path.resolve(here, "../pod-base/init.sh"), "utf8");
+      expect(init).toMatch(/^pb_trim_env_templates "\$ENV_NAME"/m);
+    });
+  });
+
+  describe("pb_grow_root — root disk found by mount, not by name", () => {
+    /** Runs pb_grow_root with shimmed tools: `/` mounted from `src`, whose parent disk is `disk`. */
+    async function grow(src: string, disk: string): Promise<string[]> {
+      const d = await tmp();
+      try {
+        const log = path.join(d, "log");
+        const bin = path.join(d, "bin");
+        await fs.mkdir(bin);
+        await fs.mkdir(path.join(d, "sys", src.replace(/^.*\//, "")), { recursive: true });
+        await fs.writeFile(path.join(d, "sys", src.replace(/^.*\//, ""), "partition"), "2\n");
+        const shim = (name: string, body: string) =>
+          fs.writeFile(path.join(bin, name), `#!/bin/bash\n${body}\n`, { mode: 0o755 });
+        await shim("findmnt", `echo '${src}'`);
+        await shim("lsblk", `echo '${disk}'`);
+        await shim("growpart", `echo "growpart $*" >> '${log}'`);
+        await shim("resize2fs", `echo "resize2fs $*" >> '${log}'`);
+        run("pb_grow_root", { PATH: `${bin}:${process.env.PATH}`, GROW_SYS_BLOCK: path.join(d, "sys") });
+        return (await fs.readFile(log, "utf8").catch(() => "")).split("\n").filter(Boolean);
+      } finally {
+        await fs.rm(d, { recursive: true, force: true });
+      }
+    }
+
+    it("grows sdb when root is on sdb (incus-growpart's hard-coded sda never would)", async () => {
+      expect(await grow("/dev/sdb2", "sdb")).toEqual(["growpart /dev/sdb 2", "resize2fs /dev/sdb2"]);
+    });
+
+    it("grows sda when root is on sda", async () => {
+      expect(await grow("/dev/sda2", "sda")).toEqual(["growpart /dev/sda 2", "resize2fs /dev/sda2"]);
+    });
+
+    it("does nothing in a container (root is overlay, not a block device)", async () => {
+      expect(await grow("overlay", "")).toEqual([]);
+    });
+
+    it("init.sh calls it on every boot", async () => {
+      const init = await fs.readFile(path.resolve(here, "../pod-base/init.sh"), "utf8");
+      expect(init).toMatch(/^pb_grow_root \|\| true/m);
+    });
+  });
 });

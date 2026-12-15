@@ -1,0 +1,7 @@
+# linkding per-app config for the shared app-admin engine (environments/_shared/app-admin).
+APP_PROJECT=linkding
+APP_SERVICE=linkding
+APP_IMAGE_VAR=LINKDING_IMAGE
+APP_HEALTH_URL=http://localhost:3000/health
+DB_TYPE=none
+APP_DATA_VOLUMES="data"

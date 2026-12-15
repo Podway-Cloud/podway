@@ -3,11 +3,12 @@
   "pages": [
     "index",
     "getting-started",
-    "claude-apps",
-    "capabilities",
-    "automation",
-    "connectivity",
+    "hosting-an-app",
+    "working-with-ai",
     "core-concepts",
+    "billing",
+    "connectivity",
+    "automation",
     "reference",
     "self-hosting"
   ]

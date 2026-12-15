@@ -1,0 +1,51 @@
+# OpenClaw gateway for an app-pod. Docker is provided by the pod image with its data-root on the
+# persistent /home/dev volume; the state below is a bind mount under ~/work, so it survives a pod restart
+# AND an image update. `restart: unless-stopped` brings the gateway back on every boot.
+#
+# Safe defaults (owner-approved, 2026-11-16) live in OpenClaw's own config, written by bin/configure.sh.
+# This file only wires the container. Deliberately NOT here (upstream compose has them):
+#   - CLAUDE_AI_SESSION_KEY / CLAUDE_WEB_SESSION_KEY / CLAUDE_WEB_COOKIE: the Claude subscription route.
+#     Models use an API key (OpenRouter preferred). Never add these.
+#   - the bridge (18790) and Teams (3978) ports: nothing but the gateway is served.
+# The project name is fixed so a plain `docker compose` in ~/work (folder "work") addresses the same project
+# as app-admin.sh and configure.sh (COMPOSE_PROJECT_NAME=openclaw); existing pods' containers keep working.
+name: openclaw
+
+services:
+  openclaw-gateway:
+    image: ${OPENCLAW_IMAGE}
+    restart: unless-stopped
+    init: true
+    # The cockpit preview forwards ONLY port 3000 (owner-only) → map the gateway's 18789 onto 3000.
+    ports: [ "3000:18789" ]
+    environment:
+      HOME: /home/node
+      OPENCLAW_HOME: /home/node
+      TERM: xterm-256color
+      OPENCLAW_STATE_DIR: /home/node/.openclaw
+      OPENCLAW_CONFIG_PATH: /home/node/.openclaw/openclaw.json
+      OPENCLAW_CONFIG_DIR: /home/node/.openclaw
+      OPENCLAW_WORKSPACE_DIR: /home/node/.openclaw/workspace
+      OPENCLAW_GATEWAY_PORT: "18789"
+      # Token auth: the gateway refuses to start without it (the config references this variable).
+      OPENCLAW_GATEWAY_TOKEN: ${OPENCLAW_GATEWAY_TOKEN:?OPENCLAW_GATEWAY_TOKEN is not set}
+      OPENCLAW_DISABLE_BONJOUR: "1"
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      # Its own name on the pod, so the agent's own ANTHROPIC_API_KEY (API-key pod mode) never leaks in.
+      ANTHROPIC_API_KEY: ${OPENCLAW_ANTHROPIC_API_KEY:-}
+      # Optional: turns on web_search (Gemini with Google Search grounding); configure.sh references it.
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      TZ: ${OPENCLAW_TZ:-UTC}
+    volumes:
+      - ./data/state:/home/node/.openclaw
+      - ./data/auth:/home/node/.config/openclaw
+      # The tool sandbox: the gateway starts sibling containers through the pod's Docker daemon. The
+      # image has no docker CLI, so the pod's own (static) CLI is mounted read-only.
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /usr/bin/docker:/usr/local/bin/docker:ro
+    group_add: [ "${DOCKER_GID:-999}" ]
+    cap_drop: [ NET_RAW, NET_ADMIN ]
+    security_opt: [ "no-new-privileges:true" ]
+    command: [ "node", "dist/index.js", "gateway", "--bind", "lan", "--port", "18789" ]

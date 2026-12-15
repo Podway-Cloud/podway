@@ -215,9 +215,15 @@ test.describe("cockpit", () => {
     await scriptPodHealth(slug, { claudeAuthUrl: "https://claude.ai/oauth/authorize?reauth=1", expiresAt: soon });
     await page.goto(`/dashboard/pods/${slug}?wiz=reconnect:claude-code`);
 
-    // Stay open + reach the paste box (cold-load must not read the still-loading poll as an unauthed gap).
+    // The same 2-step Connect as set-up, titled for a reconnect: step 1 → Sign in with Claude → step 2.
+    await expect(page.getByRole("heading", { name: "Sign in to Claude again" })).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByText("Step 1 of 2")).toHaveCount(0);
+    const popup = page.waitForEvent("popup");
+    await page.getByRole("link", { name: /Sign in with Claude/i }).click();
+    await (await popup).close();
+    await expect(page.getByRole("heading", { name: "Paste your code" })).toBeFocused();
     await page.getByPlaceholder(/Paste the code/i).fill("e2e-reauth-code");
-    await page.getByRole("button", { name: /^Connect$/i }).click();
+    await page.getByRole("button", { name: /^Connect$/ }).click();
     await expect(page.getByText(/Signing in/i)).toBeVisible({ timeout: 20_000 });
 
     // Submitting the code is NOT proof: the expiry has not moved, so the wizard must HOLD — closing here
@@ -249,7 +255,7 @@ test.describe("cockpit", () => {
       data: { slug, url: "https://claude.ai/oauth/authorize?wiz=1" },
     });
     expect(res.ok()).toBeTruthy();
-    await expect(page.getByRole("link", { name: /Open the Claude sign-in page/i })).toHaveAttribute(
+    await expect(page.getByRole("link", { name: /Sign in with Claude/i })).toHaveAttribute(
       "href",
       /claude\.ai\/oauth/,
       { timeout: 20_000 },

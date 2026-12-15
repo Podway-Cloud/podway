@@ -58,12 +58,12 @@ describe("mergeReRecord — a partial re-record preserves fields the caller didn
     digest: "1ac359", alias: "pod-base-20260830-0001", env: "pod-base", fromSha: "aaa", toSha: "bbb",
     notes: "- fix: real thing", summary: "the shipped summary", version: null,
     sizeBytes: 2928227942, status: "current" as const, builtAt: new Date("2026-08-30T00:01:00Z"),
-    builtBy: "velsa", recordedAt: new Date("2026-08-30T00:02:00Z"),
+    builtBy: "velsa", recordedAt: new Date("2026-08-30T00:02:00Z"), bundleId: "0123456789abcdef",
   };
   // what recordImage's row-builder produces for a version-only POST (everything ?? null)
   const incomingVersionOnly = {
     alias: null, toSha: null, summary: null, version: "0.1.0", sizeBytes: null,
-    builtAt: null, builtBy: null, notes: null,
+    builtAt: null, builtBy: null, notes: null, bundleId: null,
   };
   // The EXACT RecordImageInput the admin route builds for cut-release's `{digest, version}` POST:
   // every field the caller omits is coerced to `null` (route.ts), NOT left undefined. Tests must use
@@ -84,6 +84,8 @@ describe("mergeReRecord — a partial re-record preserves fields the caller didn
     expect(m.toSha).toBe("bbb");
     expect(m.builtBy).toBe("velsa");
     expect(m.notes).toBe("- fix: real thing");
+    // The app bundle the image carries (fast-ship-loop D4) survives a re-record that does not send it.
+    expect(m.bundleId).toBe("0123456789abcdef");
   });
 
   it("a REAL value the caller sends is applied; a null is treated as not-provided", () => {
