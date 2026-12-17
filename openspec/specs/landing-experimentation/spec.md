@@ -293,3 +293,19 @@ see the current one.
 
 - **WHEN** a selfhost-arm visitor with id `…f` opens `/`
 - **THEN** they see the upkeep first screen and their exposure is stored with item `hero-upkeep`
+
+### Requirement: The agent-computer landing splits its hero 50/50
+
+The agent-computer landing (on `/` and `/agent-computer`) SHALL show hero B ("Close your laptop. Claude
+Code keeps going.") to a visitor whose landing visitor id ends in an odd hex digit, and today's hero (A)
+to the others; crawlers (no visitor id) see A (owner, 2026-12-17). The choice SHALL be server-rendered on
+the first visit (proxy.ts forwards the visitor id it sets on `/agent-computer` as a request header) and
+stable per visitor. The `landing_exposure` AND `signin_completed` events SHALL carry `item`
+`hero-close-laptop` or `hero-current` (`landingHeroItem`; the selfhost arm's sign-ups carry
+`hero-upkeep`/`hero-current` the same way), and PostHog gets the `landing_hero` super property.
+
+#### Scenario: An odd visitor id signs up
+
+- **WHEN** a visitor with id `…1` opens `/agent-computer` and then signs in
+- **THEN** the server HTML shows hero B, and both their exposure and sign-in events carry item `hero-close-laptop`
+

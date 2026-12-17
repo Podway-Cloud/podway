@@ -365,6 +365,19 @@ export function crawlerLandingVariant(
   return best;
 }
 
+/**
+ * First-screen A/B inside an arm, 50/50 and stable per visitor: the parity of the visitor id's last hex
+ * digit. selfhost: the "upkeep" hero (owner, 2026-10-14). agent-computer: "Close your laptop. Claude Code
+ * keeps going." (owner, 2026-12-17). The returned `item` rides on the arm's `landing_exposure` and
+ * `signin_completed` events, so the funnel reads per first screen. No visitor id (a crawler) → today's hero.
+ */
+export function landingHeroItem(variant: string, visitorId: string | null | undefined): string | undefined {
+  const odd = /[13579bdf]$/i.test(visitorId ?? "");
+  if (variant === "selfhost") return odd ? "hero-upkeep" : "hero-current";
+  if (variant === "agent-computer") return odd ? "hero-close-laptop" : "hero-current";
+  return undefined;
+}
+
 export function landingPreviewPath(variant: LandingVariant): string {
   if (variant === "selfhost") return "/selfhost";
   if (variant === "agent-computer") return "/agent-computer";

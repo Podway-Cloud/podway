@@ -11,7 +11,7 @@ export default function LandingExperimentExposure({ variant, item }: { variant: 
     // split by landing. A super property is only SENT with events — which PostHog captures only after
     // cookie consent. No-op when PostHog isn't initialised (no token, self-host).
     try {
-      posthog.register({ landing_variant: variant });
+      posthog.register(item ? { landing_variant: variant, landing_hero: item } : { landing_variant: variant });
     } catch {
       /* posthog not loaded */
     }

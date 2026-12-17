@@ -12,6 +12,7 @@ import { editionOss, getCurrentUser } from "@/lib/session";
 import {
   ACTIVE_LANDING_EXPERIMENT,
   isVariantForExperiment,
+  landingHeroItem,
   type LandingVariant,
 } from "@/lib/landing-experiment-config";
 import {
@@ -131,19 +132,18 @@ export default async function Home() {
       </>
     );
   }
-  // First-screen A/B inside the selfhost arm (owner picked Draft B, 2026-10-14): half the visitors, by
-  // the parity of their visitor id's last hex digit (stable per visitor), see the "upkeep" hero. The arm
-  // rides on the exposure's `item`, so no variant/migration change; read it per item in SQL.
+  // First-screen A/B inside the selfhost and agent-computer arms: half the visitors, by the parity of their
+  // visitor id (stable per visitor), see the other hero. It rides on the exposure's `item` (landingHeroItem).
   const visitor = (await headers()).get(ACTIVE_LANDING_EXPERIMENT.requestHeaders.visitor) ?? "";
-  const upkeepHero = variant === "selfhost" && /[13579bdf]$/i.test(visitor);
+  const heroItem = landingHeroItem(variant, visitor);
   const landing = variant === "business"
     ? <BusinessLanding user={user} />
     : variant === "selfhost"
-    ? <SelfhostLanding user={user} hero={upkeepHero ? "upkeep" : undefined} />
+    ? <SelfhostLanding user={user} hero={heroItem === "hero-upkeep" ? "upkeep" : undefined} />
     : variant === "agent-home"
     ? <AgentHomeLanding user={user} />
     : variant === "agent-computer"
-      ? <AgentComputerLanding user={user} />
+      ? <AgentComputerLanding user={user} hero={heroItem === "hero-close-laptop" ? "close-laptop" : undefined} />
       : <OutcomesLanding user={user} />;
   return (
     <>
@@ -155,7 +155,7 @@ export default async function Home() {
       />
       <LandingExperimentExposure
         variant={variant}
-        item={variant === "selfhost" ? (upkeepHero ? "hero-upkeep" : "hero-current") : undefined}
+        item={heroItem}
       />
       {landing}
     </>

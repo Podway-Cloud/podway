@@ -54,9 +54,11 @@ const faqText = (a: string, t?: FaqTable) =>
 
 const FAQ: readonly (readonly [string, string, string?, FaqTable?])[] = [
   [CLAUDE_PLAN_FAQ.q, CLAUDE_PLAN_FAQ.a],
+  // Owner-approved (GTM copy v2, 2026-12-17). The login line follows Anthropic's legal page
+  // (code.claude.com/docs/en/legal-and-compliance). Deliberately no "you won't be banned" promise.
+  ["Is it OK to run Claude Code on a cloud computer?", "Yes. You sign in with your own Claude account through Anthropic\u2019s own sign-in. Podway never sees, stores or shares your login, and never resells Claude usage. Normal Anthropic usage limits and the Usage Policy apply.", "cloud-ok"],
   ["What if Remote Control drops?", "Podway reconnects it for you. After a crash, it restarts Claude. Before your Claude login expires, Podway warns you 7, 3, 2 and 1 day ahead, with a link to reconnect. A silent drop is caught within about 3 minutes. Restarts and updates reconnect too."],
   ["Can I use it from my phone?", "Yes. The session runs on the pod, so you open it in the Claude app on your phone. No computer needed."],
-  ["Claude Code cloud sessions or a pod?", "Both work with your laptop closed.\n\nA cloud session comes with your Claude plan. When it\u2019s idle, the machine is reclaimed: your chat stays, but servers and running work stop. Each session starts from a fresh copy of your repo.\n\nA pod costs from $" + PRICING_TIERS[0].monthlyUsd + "/month. " + FREE_OFFER + " It stays on: servers, databases, and workers keep running, and your files and tools are already there.\n\nUse cloud sessions for one-off repo tasks. Use a pod for work that keeps running.", "cloud-vs-pod"],
   ["Can I run several sessions at once?", "Each pod runs one always-on session. For more jobs at once, use more pods."],
   [
     "How is this different from Claude Duet?",
@@ -82,8 +84,11 @@ const FAQ: readonly (readonly [string, string, string?, FaqTable?])[] = [
 
 export default async function AgentComputerLanding({
   user: suppliedUser,
+  hero,
 }: {
   user?: Awaited<ReturnType<typeof getCurrentUser>>;
+  /** Hero A/B arm B (owner, 2026-12-17; picked by landingHeroItem). Omitted = today's hero (A). */
+  hero?: "close-laptop";
 }) {
   const user = suppliedUser === undefined ? await getCurrentUser() : suppliedUser;
   // Signed out → the public catalog (Workspaces tab) and its signed-out wizard; sign-in comes at Create
@@ -116,11 +121,23 @@ export default async function AgentComputerLanding({
 
       <section className={`${styles.shell} ${styles.hero}`}>
         <div className={styles.heroCopy}>
-          <h1>Give <span className={styles.noWrap}>Claude Code</span> a computer that never sleeps.</h1>
-          <p className={styles.heroText}>
-            Your session, your dev server and your database keep running when your laptop is closed. Open it
-            from the Claude app on your phone.
-          </p>
+          {hero === "close-laptop" ? (
+            <>
+              <h1>Close your laptop. <span className={styles.noWrap}>Claude Code</span> keeps going.</h1>
+              <p className={styles.heroText}>
+                Your session, dev server and database run on a small computer in the cloud. Check in from the
+                Claude app on your phone, and wake up to finished work.
+              </p>
+            </>
+          ) : (
+            <>
+              <h1>Give <span className={styles.noWrap}>Claude Code</span> a computer that never sleeps.</h1>
+              <p className={styles.heroText}>
+                Your session, your dev server and your database keep running when your laptop is closed. Open it
+                from the Claude app on your phone.
+              </p>
+            </>
+          )}
           <div className={styles.heroActions}>
             <AccountCta initial={cta} className={styles.primaryCta} signedOut={{ label: primaryLabel, href: primaryHref }} item="agent-computer-hero" />
             <a
@@ -146,6 +163,28 @@ export default async function AgentComputerLanding({
           <HeroVideo className={styles.heroVideo} landing="main" />
         </figure>
       </section>
+
+      {/* Moved up from the FAQ (GTM copy v2, owner 2026-12-17). Cloud-session facts:
+          code.claude.com/docs/en/claude-code-on-the-web (included in paid plans; the VM is reclaimed when idle,
+          the conversation comes back, running work does not). No "free" and no usage-cap claim. */}
+      <LandingSection id="cloud-vs-pod" ariaLabel="Why not Claude's cloud sessions">
+        <div className={styles.sectionHeading}>
+          <div>
+            <h2>Why not Claude&rsquo;s cloud sessions?</h2>
+          </div>
+          <div className={styles.sectionCopy}>
+            <p>
+              They are included in paid Claude plans and are great for one-off repo tasks. But when a cloud session
+              sits idle, its machine is reclaimed: your conversation comes back, but running commands, servers and
+              background work stop.
+            </p>
+            <p>
+              A pod stays on. Your servers, databases, files and tools are still there in the morning. One fixed
+              price from ${PRICING_TIERS[0].monthlyUsd}/month, no meter. {FREE_OFFER}
+            </p>
+          </div>
+        </div>
+      </LandingSection>
 
       {/* The without/with comparison. Asked for by a real reader of this page (Nadya, 2026-09-06):
           "I'm missing a small comparison table — how it is without a pod and how with, what I don't

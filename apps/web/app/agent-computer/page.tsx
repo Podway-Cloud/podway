@@ -2,6 +2,8 @@ import type { Metadata } from "next";
 import AgentComputerLanding from "@/app/landing-agent-computer";
 import LandingExperimentExposure from "@/app/landing-experiment-client";
 import { getCurrentUser } from "@/lib/session";
+import { headers } from "next/headers";
+import { LANDING_EXPERIMENT, landingHeroItem } from "@/lib/landing-experiment-config";
 
 export const dynamic = "force-dynamic";
 
@@ -32,10 +34,12 @@ export const metadata: Metadata = {
 
 export default async function AgentComputerPreview() {
   // A direct visit counts as an agent-computer exposure (middleware tags the visitor; see proxy.ts).
+  // Hero A/B (owner, 2026-12-17): the visitor id (set by proxy.ts) picks the first screen; none (a crawler) → A.
+  const item = landingHeroItem("agent-computer", (await headers()).get(LANDING_EXPERIMENT.requestHeaders.visitor));
   return (
     <>
-      <LandingExperimentExposure variant="agent-computer" />
-      <AgentComputerLanding user={await getCurrentUser()} />
+      <LandingExperimentExposure variant="agent-computer" item={item} />
+      <AgentComputerLanding user={await getCurrentUser()} hero={item === "hero-close-laptop" ? "close-laptop" : undefined} />
     </>
   );
 }

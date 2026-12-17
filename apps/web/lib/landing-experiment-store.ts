@@ -23,6 +23,7 @@ import {
   isLandingVisitorId,
   isMutableLandingDefinition,
   isVariantForExperiment,
+  landingHeroItem,
   landingPreviewPath,
   type LandingDeliveryMode,
   type LandingExperimentDefinition,
@@ -238,6 +239,7 @@ export async function linkLandingAttribution(
   userId: string,
   visitorId: string | null,
   variant: string | null,
+  db = createAppDb(),
 ): Promise<void> {
   if (
     !visitorId ||
@@ -249,7 +251,9 @@ export async function linkLandingAttribution(
     variant,
     type: "signin_completed",
     userId,
-  }).catch(() => undefined);
+    // The first screen this visitor saw (landingHeroItem), so sign-ups split per hero without a join.
+    item: landingHeroItem(variant, visitorId),
+  }, db).catch(() => undefined);
 }
 
 export async function recordAttributedUserEvent(

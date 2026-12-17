@@ -127,12 +127,16 @@ async function route(req: NextRequest): Promise<NextResponse> {
     if (isCrawler(req.headers.get("user-agent")) || !isVariantForExperiment(LANDING_EXPERIMENT, subLanding)) {
       return NextResponse.next();
     }
-    const response = NextResponse.next();
+    // The visitor id also goes to the page as a request header: it picks the first screen (landingHeroItem),
+    // so even a first visit is server-rendered with its own hero, no flash.
+    const stored = req.cookies.get(LANDING_EXPERIMENT.cookie.visitor)?.value;
+    const visitorId = isLandingVisitorId(stored) ? stored : crypto.randomUUID();
+    const h = new Headers(req.headers);
+    h.set(LANDING_EXPERIMENT.requestHeaders.visitor, visitorId);
+    const response = NextResponse.next({ request: { headers: h } });
     const opts = landingCookieOptions(req);
     response.cookies.set(LANDING_EXPERIMENT.cookie.variant, subLanding, opts);
-    if (!isLandingVisitorId(req.cookies.get(LANDING_EXPERIMENT.cookie.visitor)?.value)) {
-      response.cookies.set(LANDING_EXPERIMENT.cookie.visitor, crypto.randomUUID(), opts);
-    }
+    if (visitorId !== stored) response.cookies.set(LANDING_EXPERIMENT.cookie.visitor, visitorId, opts);
     return response;
   }
 

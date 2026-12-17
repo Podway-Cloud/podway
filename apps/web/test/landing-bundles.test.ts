@@ -46,7 +46,12 @@ describe("revised landing bundles", () => {
     // Copy update (owner via the GTM pod, 2026-10-14): never-sleeps hero, free-pod banner, cloud vs pod, FAQ.
     expect(computer).toContain('Give <span className={styles.noWrap}>Claude Code</span> a computer that never sleeps.');
     expect(computer).toContain("{FREE_OFFER}</p>");
-    expect(computer).toContain("Claude Code cloud sessions or a pod?");
+    // Hero A/B arm B + the cloud-session block moved up from the FAQ + the "OK to run" FAQ (owner, 2026-12-17).
+    expect(computer).toContain("<h1>Close your laptop. <span className={styles.noWrap}>Claude Code</span> keeps going.</h1>");
+    expect(computer).toContain("<h2>Why not Claude&rsquo;s cloud sessions?</h2>");
+    expect(computer).toContain("They are included in paid Claude plans");
+    expect(computer).not.toContain("Claude Code cloud sessions or a pod?");
+    expect(computer).toContain("Is it OK to run Claude Code on a cloud computer?");
     expect(computer).toContain("A silent drop is caught within about 3 minutes.");
     expect(computer).not.toContain("QuoteWall");
     // The film is the hero visual now; the still dashboard picture and the separate demo block are gone (2026-10-14).

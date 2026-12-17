@@ -171,6 +171,7 @@
 .trust h2,
 .finalCta h2 { max-width: 19ch; margin-top: 10px; font-size: var(--section-title-size); line-height: 1.12; letter-spacing: 0; }
 .sectionHeading > p { max-width: 46ch; margin-top: 29px; color: var(--lp-muted); font-size: 17px; line-height: 1.65; }
+.sectionCopy { display: grid; gap: 14px; max-width: 46ch; margin-top: 29px; color: var(--lp-muted); font-size: 17px; line-height: 1.65; }
 .podNetwork { margin: 0; }
 .podNetworkHeading { display: flex; align-items: flex-start; justify-content: space-between; gap: 42px; }
 .podNetworkHeading > div { max-width: 480px; }
@@ -326,7 +327,8 @@
   .primaryCta,
   .secondaryCta { width: 100%; }
           .sectionHeading { align-items: flex-start; flex-direction: column; gap: 17px; }
-  .sectionHeading > p { margin-top: 0; }
+  .sectionHeading > p,
+  .sectionCopy { margin-top: 0; }
         .trust { grid-template-columns: 1fr; gap: 32px; }
   .trustGrid { grid-template-columns: 1fr; }
   .trustGrid article { min-height: 0; }

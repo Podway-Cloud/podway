@@ -17,6 +17,7 @@ import {
   pinExperimentVariant,
   recordAttributedUserEvent,
   recordLandingEvent,
+  linkLandingAttribution,
   stopExperiment,
 } from "../lib/landing-experiment-store";
 import {
@@ -34,6 +35,7 @@ import {
   isLandingEvent,
   isLandingVariant,
   isLandingVisitorId,
+  landingHeroItem,
 } from "../lib/landing-experiment-config";
 import { proxy as middleware } from "../proxy";
 
@@ -463,5 +465,49 @@ describe("first-touch referrer + landing path cookie (pw_ft)", () => {
     expect(fetched.cookies.get(FIRST_TOUCH_COOKIE)).toBeUndefined();
     const redirected = await middleware(new NextRequest("https://podway.io/blog/"));
     expect(redirected.cookies.get(FIRST_TOUCH_COOKIE)).toBeUndefined();
+  });
+});
+
+// Hero A/B inside the agent-computer arm (owner, 2026-12-17): 50/50, sticky per visitor, server-rendered on the
+// first visit, and recorded on the sign-up event as well as the exposure.
+describe("agent-computer hero A/B", () => {
+  it("splits new visitors ~50/50 and keeps each visitor on one hero", () => {
+    const ids = Array.from({ length: 4000 }, () => crypto.randomUUID());
+    const b = ids.filter((id) => landingHeroItem("agent-computer", id) === "hero-close-laptop").length;
+    expect(b / ids.length).toBeGreaterThan(0.46);
+    expect(b / ids.length).toBeLessThan(0.54);
+    for (const id of ids.slice(0, 50)) {
+      expect(landingHeroItem("agent-computer", id)).toBe(landingHeroItem("agent-computer", id));
+    }
+    expect(landingHeroItem("agent-computer", null)).toBe("hero-current"); // crawler → A
+    // The selfhost arm's existing split is unchanged.
+    expect(landingHeroItem("selfhost", "visitor_1234567890abcdef")).toBe("hero-upkeep");
+    expect(landingHeroItem("business", "visitor_1234567890abcdef")).toBeUndefined();
+  });
+
+  it("a FIRST visit to /agent-computer hands the page the same visitor id it stores", async () => {
+    const res = await middleware(new NextRequest("https://podway.io/agent-computer"));
+    const cookie = res.cookies.get(LANDING_EXPERIMENT.cookie.visitor)?.value;
+    expect(isLandingVisitorId(cookie)).toBe(true);
+    expect(res.headers.get(`x-middleware-request-${LANDING_EXPERIMENT.requestHeaders.visitor}`)).toBe(cookie);
+    // A returning visitor keeps their id (so their hero).
+    const again = await middleware(new NextRequest("https://podway.io/agent-computer", {
+      headers: { cookie: `${LANDING_EXPERIMENT.cookie.visitor}=visitor_1234567890abcde1` },
+    }));
+    expect(again.headers.get(`x-middleware-request-${LANDING_EXPERIMENT.requestHeaders.visitor}`)).toBe("visitor_1234567890abcde1");
+    expect(again.cookies.get(LANDING_EXPERIMENT.cookie.visitor)).toBeUndefined();
+  });
+
+  it("records the visitor's hero on the sign-up event", async () => {
+    const db = await freshDb();
+    await db.insert(user).values({ id: "u_b", name: "B", email: "b@example.com" });
+    await db.insert(user).values({ id: "u_a", name: "A", email: "a@example.com" });
+    await linkLandingAttribution("u_b", "visitor_1234567890abcde1", "agent-computer", db);
+    await linkLandingAttribution("u_a", "visitor_1234567890abcde2", "agent-computer", db);
+    const rows = await db.select().from(landingExperimentEvents);
+    expect(Object.fromEntries(rows.map((r) => [r.userId, [r.type, r.item]]))).toEqual({
+      u_b: ["signin_completed", "hero-close-laptop"],
+      u_a: ["signin_completed", "hero-current"],
+    });
   });
 });
