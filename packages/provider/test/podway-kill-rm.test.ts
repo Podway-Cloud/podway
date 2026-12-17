@@ -95,6 +95,31 @@ describe("podway kill", { timeout: 30_000 }, () => { // spawns real processes + 
     expect(alive(s.pid!)).toBe(true);
   });
 
+  // 2026-12-17: an app (a startup entry) launched a `claude -p` shift; that agent's pytest was refused as the
+  // app's. Below an agent CLI the process is the agent's own work, not the supervised app.
+  it("kills an agent's process even when a startup entry launched the agent", async () => {
+    const h = home();
+    const tag = `pkragent${Date.now()}`;
+    fs.writeFileSync(path.join(h, "shift.sh"), `bash -c "exec -a ${tag} sleep 300" & wait\n`);
+    // startup entry (pidfile) → "claude …" → bash → the agent's process
+    const app = spawn("bash", ["-c", `(exec -a claude bash ${path.join(h, "shift.sh")}) & wait`], { stdio: "ignore", detached: true });
+    const tree = () => { try { process.kill(-app.pid!, "SIGKILL"); } catch { /* gone */ } };
+    try {
+      let pid = 0;
+      await vi.waitFor(() => {
+        pid = Number(execFileSync("pgrep", ["-x", "-f", `${tag} 300`], { encoding: "utf8" }).trim());
+        expect(pid).toBeGreaterThan(0);
+      }, { timeout: 10_000, interval: 20 });
+      fs.mkdirSync(path.join(h, ".podway/startup"), { recursive: true });
+      fs.writeFileSync(path.join(h, ".podway/startup/app.pid"), String(app.pid));
+      fs.writeFileSync(path.join(h, ".podway/startup.json"), JSON.stringify({ commands: [{ slug: "app", command: "x" }] }));
+      const r = run(h, ["kill", String(pid)]);
+      expect(r.out).not.toMatch(/startup entry/);
+      expect(r.code).toBe(0);
+      expect(alive(app.pid!)).toBe(true); // the app itself is untouched
+    } finally { tree(); }
+  }, 20_000);
+
   // crypto sail club, 2026-11-14: after `podway startup remove` the pidfile stayed, so kill refused and --stop failed.
   it("kills a process whose startup entry was removed (its pidfile is a leftover)", async () => {
     const h = home();

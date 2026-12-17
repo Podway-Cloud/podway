@@ -267,7 +267,8 @@ the previous one for rollback), and keep any extra dev server on another port wi
 The `podway` CLI SHALL provide `podway kill :PORT|PID|name` and `podway rm PATH…` with `podway undo [ID]`
 and `podway trash` (owner, 2026-11-12). `podway kill` SHALL never match its caller, its shells, tmux, the
 pod-agent or an agent CLI; SHALL send a process that belongs to a `podway startup` entry or the supervised
-dev server to that supervisor instead of killing it; and SHALL escalate TERM → KILL and verify the process
+dev server (the entry's pid or a descendant of it, by parent chain, stopping at the nearest agent CLI) to that
+supervisor instead of killing it; and SHALL escalate TERM → KILL and verify the process
 (and a :PORT) is gone. `podway rm` SHALL move targets to a trash on the home volume (kept 7 days, capped at
 2 GB or 10% of free space, oldest purged first), refuse `/`, `~`, `~/work`, podway/agent state, mount points
 and paths outside `$HOME` without `--force`, and move a symlink itself. The always-loaded rules SHALL name
@@ -283,6 +284,12 @@ and `pkill -f` / `killall` with a one-line reason naming the podway command (fai
 #### Scenario: Killing a supervised server
 - **WHEN** `podway kill :3000` hits the supervised dev server
 - **THEN** it SHALL not kill it and SHALL point to `podway dev restart` (or stop it through the supervisor with `--stop`)
+
+#### Scenario: Killing an agent's process when a startup entry launched the agent
+- **GIVEN** a startup entry's app launched `claude -p`, and that agent started `uv run pytest`
+- **WHEN** the agent runs `podway kill <pytest pid>`
+- **THEN** it SHALL stop the pytest: below an agent CLI a process is the agent's own work, not the supervised
+  app (2026-12-17: the kill was refused as the app's startup entry and offered `--stop`, which stops the app)
 
 #### Scenario: Killing a process whose startup entry was removed
 - **GIVEN** `podway startup remove q01c` left its process running (and its pidfile behind)

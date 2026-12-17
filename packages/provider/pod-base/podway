@@ -1886,16 +1886,21 @@ _in() { case " $2 " in *" $1 "*) return 0 ;; esac; return 1; } # pid in a space 
 _protected() {
   _in "$1" "$(_chain $$ | tr '\n' ' ')" && return 0       # the caller and its shells
   _in "$$" "$(_chain "$1" | tr '\n' ' ')" && return 0     # our own children (ps, awk)
-  case "$(_args_of "$1")" in tmux* | *pod-agent* | claude | claude\ * | */claude | */claude\ * | codex | codex\ * | */codex | */codex\ *) return 0 ;; esac
-  return 1
+  case "$(_args_of "$1")" in tmux* | *pod-agent*) return 0 ;; esac
+  _is_agent "$1"
 }
+_is_agent() { case "$(_args_of "$1")" in claude | claude\ * | */claude | */claude\ * | codex | codex\ * | */codex | */codex\ *) return 0 ;; esac; return 1; }
+# The pid and its ancestors up to (not including) the nearest agent CLI. What an agent runs is the agent's own
+# work, even when a startup entry launched that agent: one app starts a `claude -p` shift on a timer,
+# and that shift's pytest (app → claude → bash → uv → pytest) was refused as the app's startup entry (2026-12-17).
+_chain_to_agent() { local p=$1; while [ -n "$p" ] && [ "$p" != 0 ] && [ "$p" != 1 ]; do _is_agent "$p" && return 0; echo "$p"; p=$(_ppid "$p"); done; }
 # The startup slug (or "dev") whose supervised process tree holds this pid; empty if none. Only a slug still in
 # startup.json counts: after `podway startup remove` the pidfile stays, but the supervisor no longer restarts
 # it, so a plain kill is right. Counting the leftover pidfile refused the kill, and --stop failed (crypto sail
 # club, 2026-11-14).
 _supervisor_of() {
   local anc f sp slug
-  anc=$(_chain "$1")
+  anc=$(_chain_to_agent "$1")
   for f in "$HOME"/.podway/startup/*.pid "$HOME/.podway-dev.pid"; do
     [ -f "$f" ] || continue
     sp=$(cat "$f" 2>/dev/null) || continue
