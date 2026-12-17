@@ -200,7 +200,7 @@ export default async function SelfhostLanding({
                   Pick your app
                 </TrackedLink>
               </div>
-              <p className={styles.fine}>{FREE_OFFER} Bigger apps from <b>${POD_TIERS.m.monthlyUsd}/month</b>.</p>
+              <p className={styles.fine}>{FREE_OFFER} Bigger apps from <b>${POD_TIERS.s.monthlyUsd}/month</b>.</p>
             </div>
             <ul className={styles.upkeepCard} aria-label="What Podway does for your app">
               <li><b>Upgrades</b><span>A snapshot first, so a bad upgrade can be undone.</span></li>
@@ -226,7 +226,7 @@ export default async function SelfhostLanding({
                 <a className={styles.btnSecondary} href="#apps">Browse apps</a>
               </div>
               <p className={styles.fine}>
-                Bigger apps from <b>$7/month</b>.<br />
+                Bigger apps from <b>${POD_TIERS.s.monthlyUsd}/month</b>.<br />
                 Optional: bring your Claude Pro or Max plan for the AI admin.
               </p>
             </div>
