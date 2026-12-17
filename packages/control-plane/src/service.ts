@@ -411,6 +411,8 @@ const T3_ENABLE_STALE_MS = 8 * 60 * 1000;
  * gateway restart mid-recreate) strands the pod STOPPED with the row flagged forever. 8 min is
  * comfortably past any real update, so waking + failing a pod past it never interrupts a live one. */
 const UPDATE_STALE_MS = 8 * 60 * 1000;
+/** Operation steps an image update reaches only once the old machine is replaced. */
+const RECREATED_STEPS = new Set(["recreate", "boot", "agent", "bundle"]);
 /**
  * How long a pod may sit QUEUED for a batch update before we assume the batch is never coming.
  *
@@ -3311,7 +3313,15 @@ export class PodService {
       // we know an update was in flight and what the row held before it began.
       try {
         const live = await this.providerFor(rec.provider).getPod(rec.id);
-        if (live.imageDigest && live.imageDigest !== rec.imageDigest) {
+        // Two more conditions, both paid for on 2026-12-17 (dedistock.com left suspended, podway ops
+        // marked updated while still on its old machine): Incus reports its CONFIGURED digest, not the
+        // instance's, so "a different digest" is true for EVERY in-flight update. Only an update that
+        // reached Recreate can have moved the image, and a pod that was running must be running again.
+        // ponytail: the step log stands in for the instance's real image; report that from the provider
+        // if a pod ever recreates without a "recreating" stage.
+        const recreated = !open || (open.kind === "update" && open.steps.some((s) => RECREATED_STEPS.has(s.key)));
+        const up = live.status === "running" || rec.status !== "running";
+        if (live.imageDigest && live.imageDigest !== rec.imageDigest && recreated && up) {
           this.log.info("update_hung_but_image_moved", {
             podId: rec.id,
             was: (rec.imageDigest ?? "none").slice(0, 12),

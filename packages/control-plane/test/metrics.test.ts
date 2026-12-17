@@ -238,6 +238,16 @@ describe("lifecycle intervals (the timeline behind the totals)", () => {
     expect(span(u)).toEqual(["suspended:120m"]);
   });
 
+  // dedistock.com, 2026-12-17: an update left the pod off without a `suspended` event; handing the WHOLE
+  // trailing stretch to the suspend clock read "Suspended at Nov 29 · lifetime running 0s" for a pod that
+  // had run 18 days. It was running at least until the last thing we observed.
+  it("a pod found off with no suspend event ran until its LAST observed event", () => {
+    const day = min(60 * 24);
+    const u = usageForPod([ev("created", T0), ev("updated", T0 + 18 * day)], T0 + 18 * day + min(60), "suspended")!;
+    expect(u.runningMs).toBe(18 * day);
+    expect(u.currentSuspendedMs).toBe(min(60));
+  });
+
   it("stops the clock on a destroyed pod rather than drawing it forever", () => {
     const u = usageForPod([ev("created", T0), ev("destroyed", T0 + min(10))], T0 + min(500))!;
     expect(span(u)).toEqual(["running:10m"]);

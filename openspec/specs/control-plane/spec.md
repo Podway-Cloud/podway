@@ -449,6 +449,11 @@ fail the image update — the pod simply keeps its existing layer.
 - **AND** the sweep SHALL try one pod at most once a minute and never twice at once, and SHALL try its own
   wake at most 3 times per pod; the gateway's maintenance sweeps SHALL NOT overlap. On 2026-12-01
   overlapping sweeps woke one hung pod every few seconds while incusd was down
+- **AND** the sweep SHALL record a hung update as a SUCCESS only when the update reached its Recreate
+  step and a pod that was running is running again; any other hung update SHALL take the recovery path
+  above. The provider's reported digest alone is not evidence: Incus reports its configured digest, which
+  differs for every in-flight update — on 2026-12-17 that recorded a Stop that overran its limit as
+  "updated" with the stopped pod's status, leaving an always-on pod (dedistock.com) suspended
 
 #### Scenario: A pod waiting its turn in a batch update says so
 

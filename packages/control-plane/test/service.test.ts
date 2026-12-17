@@ -393,6 +393,45 @@ describe("reconcileStuckUpdates — a hung image update is recovered, not left s
     expect(events.map((e) => e.type)).toContain("updated");
     expect(events.map((e) => e.type)).not.toContain("update_failed");
   });
+
+  // dedistock.com, 2026-12-17: the night update's Stop overran its limit, the sweep saw a "new" digest
+  // (Incus reports its CONFIGURED digest, which always differs mid-update), recorded "updated" with the
+  // stopped pod's status → an always-on pod left suspended and nothing woke it.
+  it("an update that never reached Recreate is NOT a success — the stopped pod is woken", async () => {
+    const rec = await svc.launchPod("u", "nextjs-starter");
+    await svc.provisionPending();
+    const started = new Date(Date.now() - 4 * 60 * 1000).toISOString();
+    const operation = { id: "op3", kind: "update" as const, startedAt: started, steps: [
+      { key: "handoff", state: "skipped" as const, startedAt: started, endedAt: started },
+      { key: "stop", state: "active" as const, startedAt: started },
+    ] };
+    await store.update(rec.id, { status: "running", updatingSince: started, maintenanceKind: "update", operation, imageDigest: "sha256:before-the-update" });
+    provider.forceStatus(rec.id, "suspended");
+
+    expect(await svc.reconcileStuckUpdates()).toContain(rec.id);
+
+    const after = await store.get(rec.id);
+    expect(after?.status).toBe("running");
+    expect(after?.imageDigest).toBe("sha256:before-the-update");
+    expect((await store.listEvents(rec.id)).map((e) => e.type)).not.toContain("updated");
+  });
+
+  it("a recreated pod the update left OFF is woken, not recorded as a suspended success", async () => {
+    const rec = await svc.launchPod("u", "nextjs-starter");
+    await svc.provisionPending();
+    const started = new Date(Date.now() - 6 * 60 * 1000).toISOString();
+    const operation = { id: "op4", kind: "update" as const, startedAt: started, steps: [
+      { key: "stop", state: "done" as const, startedAt: started, endedAt: started },
+      { key: "recreate", state: "done" as const, startedAt: started, endedAt: started },
+      { key: "boot", state: "active" as const, startedAt: started },
+    ] };
+    await store.update(rec.id, { status: "running", updatingSince: started, maintenanceKind: "update", operation, imageDigest: "sha256:before-the-update" });
+    provider.forceStatus(rec.id, "suspended");
+
+    await svc.reconcileStuckUpdates();
+
+    expect((await store.get(rec.id))?.status).toBe("running");
+  });
 });
 
 describe("ownership isolation (4.2)", () => {

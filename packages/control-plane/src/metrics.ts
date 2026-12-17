@@ -164,9 +164,13 @@ export function usageForPod(
   // transitions from before it shipped, so what it implies about NOW can be wrong;
   // the live status is authoritative for the current interval.
   if ((currentStatus === "suspended" || currentStatus === "gone") && openedAt !== null) {
-    // Log says running, reality says suspended/gone → hand the trailing span to the
-    // suspend clock (its true running duration up to the suspend is unobserved, ~0).
-    closedAt = openedAt;
+    // Log says running, reality says suspended/gone → it ran at least until the LAST thing we
+    // observed; only the span after that goes to the suspend clock. (Handing the whole stretch over
+    // read "lifetime running 0s" on a pod an update left off after 18 days up — 2026-12-17.)
+    const lastSeen = Math.max(openedAt, Date.parse(sorted[sorted.length - 1]!.at));
+    runningMs += lastSeen - openedAt;
+    mark(openedAt, lastSeen, "running");
+    closedAt = lastSeen;
     openedAt = null;
   } else if (currentStatus === "running" && openedAt === null && closedAt !== null) {
     // Log says suspended, reality says running → it resumed and we haven't logged it

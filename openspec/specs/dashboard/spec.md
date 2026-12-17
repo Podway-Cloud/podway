@@ -252,7 +252,9 @@ event's time), visible as such and distinct from a deliberate suspend. A crash m
 
 The fold SHALL NOT infer a suspend from a wake with no recorded owner suspend: in a 24/7 world an
 unrecorded gap is a restart, not a suspend. The trailing (current) interval SHALL be governed by the
-pod's live status. The observation window SHALL be stated at both ends with its span, with the start
+pod's live status; when the log says running and the live status says suspended (no suspend was
+recorded), the pod SHALL count as running until its LAST recorded event and suspended only after it —
+never "lifetime running 0s" for a pod an update left off. The observation window SHALL be stated at both ends with its span, with the start
 and end sitting under the ends of the bar.
 
 #### Scenario: A pod that was updated mid-run
