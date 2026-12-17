@@ -89,9 +89,12 @@ rollback are all the same idempotent pass — no hooks in lifecycle code.
 - Token: Cloudflare token scoped to **podway.site DNS:Edit only** on each box. A box compromise could
   rewrite preview DNS — less than the root it already has over its own pods; podway.site carries no
   app cookies.
-- Limit: Let's Encrypt allows ~50 NEW certs per registered domain per week (renewals exempt). Phoenix
-  (39) fits; box 1 (62) or bursts beyond it simply stay gated on Fly until the bucket refills. Upgrade:
-  add podway.site to the Public Suffix List (also strengthens cookie isolation).
+- Issuers: Let's Encrypt first, **ZeroSSL (ACME + EAB) as fallback**, same per-name DNS-01 solver. LE
+  allows ~50 NEW certs per registered domain per week (renewals exempt); Phoenix hit it on 2026-12-17
+  (429 rateLimited, 4 pods held on Fly by the gate). ZeroSSL's ACME has no such per-domain cap; its chain
+  (ZeroSSL ECC DV SSL CA 3 → USERTrust) is publicly trusted, so the gate accepts it (verified live).
+  EAB credentials (one ZeroSSL account, email ops@podway.io) live only in `/etc/podway-edge/caddy.env`.
+  A Public Suffix List entry for podway.site would still lift LE's cap and strengthen cookie isolation.
 - Custom domains: Caddy `on_demand` with `ask http://127.0.0.1:8090/edge/tls-ask`, which says yes only
   for a host the authority routes to a pod on this box (no abuse-driven issuance).
 

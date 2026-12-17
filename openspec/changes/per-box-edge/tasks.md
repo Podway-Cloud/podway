@@ -18,4 +18,5 @@
 - [ ] 3.5 🔴 Owner yes per box → full Phoenix, later box 1 (`incus=5.9.115.219`)
 - [ ] 3.6 Custom domains: accept `<slug>.podway.site` as CNAME target (service + wizard), poller skips Fly cert for edge-routed domains; email legacy owners (27) to switch
 - [x] 3.7 Cert gate in the sync: publish a name only while the box serves a trusted, non-expiring cert for it; withdraw on failure (after the 2026-12-14 TLS incident). Per-name DNS-01 certs instead of the wildcard (Fly owns `_acme-challenge.podway.site`)
+- [x] 3.9 ZeroSSL fallback issuer (LE weekly limit hit 2026-12-17); proven on Phoenix
 - [ ] 3.8 Record budget: switch the wildcard to the largest edge box when records reach ~150
