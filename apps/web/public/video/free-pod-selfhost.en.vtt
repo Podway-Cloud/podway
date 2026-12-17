@@ -1,109 +1,97 @@
 WEBVTT
 
-00:00.300 --> 00:04.042
+00:00.300 --> 00:04.066
 Here's how to host an open-source app on Podway, for free.
 
-00:04.242 --> 00:09.300
+00:04.266 --> 00:09.370
 Step one: click Start free, and pick an app, like Uptime Kuma.
 
-00:09.500 --> 00:12.920
+00:09.570 --> 00:13.165
 Uptime Kuma checks that your site is online, every minute.
 
-00:13.120 --> 00:16.448
+00:13.365 --> 00:16.646
 Enter a name for your app, and press Sign in and create.
 
-00:19.760 --> 00:24.934
+00:19.760 --> 00:25.038
 Step two: sign in with GitHub or Google, to create your new Podway account.
 
-00:26.360 --> 00:30.048
-Step three: add a card, to verify that you're a real person.
+00:26.840 --> 00:29.959
+Step three: Podway builds your pod.
 
-00:32.460 --> 00:35.811
-The first Small pod is free, and your card will not be charged.
-
-00:37.460 --> 00:41.077
-The card is stored by Stripe, so Podway never sees the number.
-
-00:45.960 --> 00:49.032
-Then save the card, and the build starts on its own.
-
-00:51.360 --> 00:54.096
-Step four: Podway builds your pod.
-
-00:54.560 --> 00:55.914
+00:30.159 --> 00:31.552
 This is real time.
 
-00:55.914 --> 00:57.343
+00:31.552 --> 00:33.022
 Nothing is sped up.
 
-00:58.160 --> 01:00.663
+00:33.640 --> 00:37.131
 It makes a machine with its own disk, and boots it.
 
-01:02.360 --> 01:06.466
+00:37.840 --> 00:41.516
 Then it starts your app, and Claude, the pod's AI admin.
 
-01:07.760 --> 01:09.836
+00:43.240 --> 00:44.926
 The first start is the slowest.
 
-01:09.836 --> 01:11.645
+00:44.926 --> 00:46.394
 It can take up to a minute.
 
-01:13.760 --> 01:15.602
+00:49.240 --> 00:51.442
 You can stay on this page and watch.
 
-01:18.360 --> 01:19.783
+00:53.840 --> 00:55.264
 And here is your pod page.
 
-01:21.460 --> 01:22.270
-Step five.
+00:56.940 --> 00:57.943
+Step four.
 
-01:22.270 --> 01:23.727
+00:57.943 --> 00:59.749
 Your app is ready.
 
-01:23.727 --> 01:25.589
+00:59.749 --> 01:02.056
 Click Open Uptime Kuma.
 
-01:27.460 --> 01:29.419
+01:02.940 --> 01:05.039
 This is your own Uptime Kuma.
 
-01:29.419 --> 01:33.133
+01:05.039 --> 01:09.020
 Sign in as admin, with the password from your pod page.
 
-01:34.960 --> 01:38.044
-Step six is optional: connect your own Claude.
+01:10.440 --> 01:13.326
+Step five is optional: connect your own Claude.
 
-01:38.360 --> 01:40.230
+01:13.840 --> 01:15.638
 Click Sign in with Claude.
 
-01:40.230 --> 01:42.315
+01:15.638 --> 01:17.644
 It uses your Pro or Max plan.
 
-01:43.560 --> 01:48.117
+01:19.040 --> 01:23.250
 Copy the code Claude shows you, paste it here, and click Connect.
 
-01:51.760 --> 01:52.548
+01:27.240 --> 01:28.210
 That's it.
 
-01:52.548 --> 01:54.125
+01:28.210 --> 01:30.150
 Claude is connected.
 
-01:54.560 --> 01:57.465
+01:30.350 --> 01:33.483
 Now a new session opens in your Claude app.
 
-01:57.465 --> 02:00.910
+01:33.483 --> 01:37.200
 Tell your pod admin what you want, in simple words.
 
-02:00.910 --> 02:03.275
+01:37.200 --> 01:39.750
 Like: warn me if my site goes down.
 
-02:04.160 --> 02:05.874
+01:39.950 --> 01:41.919
 And it also works on your phone.
 
-02:06.760 --> 02:12.688
+01:42.240 --> 01:48.389
 Open your monitor, see how the pod is doing, or ask Claude for a change, wherever you are.
 
-02:14.560 --> 02:17.927
+01:50.040 --> 01:55.037
 During early access, one Small pod is free.
 
-02:17.927 --> 02:19.885
+01:55.037 --> 01:57.942
 Start yours at podway.io.
