@@ -42,6 +42,7 @@ beforeAll(async () => {
     status: async (_o, id) => PODS[id]!.status,
     origin: async () => `http://127.0.0.1:${appPort}`,
     badge: async () => true,
+    relayOwner: async (t) => (t === "RELAYTOK" ? "owner-r" : null),
   };
   fly = http.createServer((req, res) => void edgeAuthority(deps)(req, res));
   const flyPort = await listen(fly);
@@ -51,7 +52,7 @@ beforeAll(async () => {
     appOrigin: "https://app.test",
     host: "127.0.0.1",
     port: 0,
-    ...edgeClient({ authorityUrl: `http://127.0.0.1:${flyPort}`, token: edgeToken(SECRET, "incus-phx"), previewBase: "preview.test" }),
+    ...edgeClient({ authorityUrl: `http://127.0.0.1:${flyPort}`, token: edgeToken(SECRET, "incus-phx"), previewBase: "preview.test", relayHost: "edge-incus-phx.preview.test" }),
     resolveAgentUrl: () => Promise.reject(new Error("no terminals")),
   });
   edgePort = (await edge.listen()).port;
@@ -99,6 +100,15 @@ describe("edge authority (Fly side)", () => {
     expect(await edgeTokenCheck(deps, "incus", t)).toBeNull();
     const fresh = mintBridgeToken({ userId: "u1", podId: "priv", purpose: "preview", now, ttlMs: 60 * 60_000, secret: SECRET });
     expect((await edgeTokenCheck(deps, "incus-phx", fresh))?.renewed).toBeUndefined();
+  });
+
+  it("tells a box who owns a relay token (E8), only with a box token", async () => {
+    const port = (fly.address() as AddressInfo).port;
+    const ask = (token: string, auth = `Bearer ${edgeToken(SECRET, "incus-phx")}`) =>
+      fetch(`http://127.0.0.1:${port}/edge/relay`, { method: "POST", headers: { authorization: auth }, body: JSON.stringify({ token }) });
+    expect(await (await ask("RELAYTOK")).json()).toEqual({ ownerId: "owner-r" });
+    expect(await (await ask("nope")).json()).toEqual({ ownerId: null });
+    expect((await ask("RELAYTOK", "Bearer x.y")).status).toBe(401);
   });
 
   it("refuses a request without a box token", async () => {
@@ -163,6 +173,8 @@ describe("box edge (GatewayServer in edge mode)", () => {
     expect((await get("localhost", "/edge/tls-ask?domain=acme.test")).status).toBe(200);
     expect((await get("localhost", "/edge/tls-ask?domain=evil.test")).status).toBe(404);
     expect((await get("localhost", "/edge/tls-ask?domain=away.preview.test")).status).toBe(404);
+    expect((await get("localhost", "/edge/tls-ask?domain=edge-incus-phx.preview.test")).status).toBe(200); // its relay name (E8)
+    expect((await get("localhost", "/edge/tls-ask?domain=edge-incus.preview.test")).status).toBe(404);
   });
 
   it("refuses terminal websockets (they stay on the Fly gateway)", async () => {

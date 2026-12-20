@@ -114,6 +114,13 @@ export interface GatewayConfig {
   /** Handler for `/edge/*` on our own hosts: the Fly gateway's box-edge authority, or a box edge's
    * local endpoints (TLS ask). Unset → 404. */
   edgeEndpoints?: (req: IncomingMessage, res: import("node:http").ServerResponse) => void | Promise<void>;
+  /** Box edge: take an upgrade before preview routing (the relay tunnel link). True = handled. */
+  edgeUpgrade?: (req: IncomingMessage, socket: import("node:stream").Duplex, head: Buffer) => boolean;
+  /** Fly gateway (per-box-edge E8): dial this pod's control link through its box edge instead of directly,
+   * so the box can serve relay tunnel bytes itself. Null → direct. A failed edge dial falls back to direct. */
+  controlVia?: (podId: string, agentUrl: string) => Promise<{ url: string; headers: Record<string, string> } | null>;
+  /** Fly gateway: box edges the owner's relay should also link to for tunnel bytes (sent in relay-hello). */
+  relayEdges?: string[];
   host?: string;
   port?: number;
   /** Idle threshold handed to the control-plane idle policy. */

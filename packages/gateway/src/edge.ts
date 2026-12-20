@@ -53,6 +53,8 @@ export interface EdgeAuthorityDeps {
   status: (ownerId: string, podId: string) => Promise<string>;
   origin: (podId: string) => Promise<string>;
   badge?: (pod: { podId: string; ownerId: string }) => Promise<boolean>;
+  /** Owner of a relay reconnect token (non-consuming) — lets a box edge accept the owner's relay (E8). */
+  relayOwner?: (token: string) => Promise<string | null>;
   now?: () => number;
 }
 
@@ -121,6 +123,16 @@ export function edgeAuthority(d: EdgeAuthorityDeps) {
         const token = (JSON.parse(raw || "{}") as { token?: unknown }).token;
         return send(200, typeof token === "string" ? await edgeTokenCheck(d, box, token) : null);
       }
+      if (url.pathname === "/edge/relay" && req.method === "POST" && d.relayOwner) {
+        let raw = "";
+        for await (const c of req) {
+          raw += c;
+          if (raw.length > 4096) return send(413);
+        }
+        const token = (JSON.parse(raw || "{}") as { token?: unknown }).token;
+        const ownerId = typeof token === "string" && token ? await d.relayOwner(token) : null;
+        return send(200, { ownerId });
+      }
       send(404);
     } catch {
       send(500);
@@ -139,10 +151,12 @@ export function edgeClient(o: {
   previewBase: string;
   fetch?: typeof fetch;
   now?: () => number;
+  /** This box's relay tunnel name (`edge-<box>.<base>`): Caddy may issue a cert for it (E8). */
+  relayHost?: string;
 }): Pick<
   GatewayConfig,
   "control" | "authenticate" | "resolveCustomHost" | "badgeFor" | "resolvePreviewOrigin" | "checkToken" | "edgeEndpoints"
-> {
+> & { relayOwner: (token: string) => Promise<string | null> } {
   const f = o.fetch ?? fetch;
   const now = o.now ?? Date.now;
   const base = o.authorityUrl.replace(/\/$/, "");
@@ -231,8 +245,20 @@ export function edgeClient(o: {
     edgeEndpoints: async (req, res) => {
       const url = new URL(req.url ?? "/", "http://edge");
       if (url.pathname !== "/edge/tls-ask") return void res.writeHead(404).end();
-      const a = await answer(url.searchParams.get("domain") ?? "").catch(() => null);
+      const domain = (url.searchParams.get("domain") ?? "").toLowerCase();
+      if (o.relayHost && domain === o.relayHost.toLowerCase()) return void res.writeHead(200).end();
+      const a = await answer(domain).catch(() => null);
       res.writeHead(a && !("none" in a) ? 200 : 404).end();
+    },
+    relayOwner: async (token) => {
+      const r = await f(`${base}/edge/relay`, {
+        method: "POST",
+        headers: { ...auth, "content-type": "application/json" },
+        body: JSON.stringify({ token }),
+        signal: AbortSignal.timeout(5_000),
+      });
+      if (!r.ok) throw new Error(`edge relay ${r.status}`);
+      return ((await r.json()) as { ownerId?: string | null }).ownerId ?? null;
     },
   };
 }

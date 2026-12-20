@@ -210,3 +210,27 @@ certificate for a custom domain only when the authority routes that host to a po
 #### Scenario: Rollback
 - **WHEN** a box is removed from `PODWAY_EDGE_BOXES`
 - **THEN** the next DNS sync SHALL delete that box's records and its pods SHALL be served by the Fly gateway again
+
+### Requirement: A box edge carries its pods' relay tunnel bytes, with Fly as the authority and fallback
+
+For a box listed in `PODWAY_EDGE_TUNNEL` (`<box>=<WireGuard ip:port>`), the Fly gateway SHALL dial a pod's
+control link through that box's edge (authenticated with the box's edge bearer, on the WireGuard address
+only), falling back to a direct dial when the edge is unreachable. The edge SHALL pass every control frame
+through unchanged, except that a pod's `tunnel-open` SHALL be served on the box when the owner's relay has
+a live link to that edge; that stream's bytes SHALL then go relay ↔ box ↔ pod only. Otherwise the stream
+SHALL be served by the Fly gateway as before. The relay link to the edge (`edge-<box>.<preview base>/relay-tunnel`,
+listed to the relay in `relay-hello` `edges`) SHALL be accepted only for a reconnect token the Fly gateway
+validates (`/edge/relay`), re-checked periodically. The edge SHALL apply the same tunnel guards (SSRF
+refusal, per-pod and per-owner concurrency, per-domain rate) with its own stream ids; limits then apply per box.
+
+#### Scenario: A relay linked to the edge
+- **WHEN** a pod on an edge box opens a tunnel stream and its owner's relay (0.2.11+) is linked to that edge
+- **THEN** the stream SHALL be served by the edge and the Fly gateway SHALL carry none of its bytes
+
+#### Scenario: An older relay, or no edge link
+- **WHEN** the owner's relay has no link to that edge (an older relay, a refused token, the link down)
+- **THEN** the stream SHALL be served by the Fly gateway exactly as before
+
+#### Scenario: Edge unreachable
+- **WHEN** the Fly gateway cannot dial the pod's control link through the edge
+- **THEN** it SHALL dial the pod directly

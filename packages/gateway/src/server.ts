@@ -469,6 +469,9 @@ export class GatewayServer {
       reject(socket, code, msg);
     };
     try {
+      // Box edge: the owner's relay tunnel link (edge-<box>.<base>/relay-tunnel) — before preview routing,
+      // which would otherwise read the edge's own name as a pod slug.
+      if (this.config.edgeUpgrade?.(req, socket, head)) return;
       // Preview host (e.g. Next.js HMR WebSocket) → raw tunnel to the app port.
       const previewSlug = this.previewSlug(req);
       if (previewSlug) return await this.handlePreviewUpgrade(previewSlug, req, socket, head);
@@ -665,7 +668,11 @@ export class GatewayServer {
         // Hello FIRST. Flushing before it would hand the relay work before it knew it
         // was paired — the client cannot tell a queued fetch from a handshake reply. The
         // reconnect token rides the hello so the relay can persist it and survive blips.
-        ws.send(JSON.stringify({ type: "relay-hello", ownerId, caps: [TUNNEL_BIN_CAP], ...(issuedToken ? { token: issuedToken } : {}) }));
+        ws.send(JSON.stringify({
+          type: "relay-hello", ownerId, caps: [TUNNEL_BIN_CAP],
+          ...(this.config.relayEdges?.length ? { edges: this.config.relayEdges } : {}),
+          ...(issuedToken ? { token: issuedToken } : {}),
+        }));
 
         // Record the connection and heartbeat it, so the admin view and a pod's
         // relay-state can read "connected" from the DB, not the gateway's memory.
@@ -813,8 +820,22 @@ export class GatewayServer {
   /** Open a control WebSocket to a pod and adapt it to the hub's PodLink. The gateway
    * dials; the pod only answers — no credential in this path. */
   private async openControlLink(podId: string): Promise<PodLink> {
-    const base = await this.config.resolveAgentUrl(podId);
-    const ws = new WebSocket(`${base.replace(/\/$/, "")}/control`);
+    const base = (await this.config.resolveAgentUrl(podId)).replace(/\/$/, "");
+    // Per-box edge (E8): through the pod's box edge when one serves relay tunnels, so tunnel bytes stay on
+    // the box. Any failure there → the direct link, exactly as before.
+    const via = await this.config.controlVia?.(podId, base).catch(() => null);
+    if (via) {
+      try {
+        return await this.dialControl(via.url, via.headers);
+      } catch (e) {
+        this.log.warn("control_via_edge_failed", { podId, err: String(e) });
+      }
+    }
+    return this.dialControl(`${base}/control`);
+  }
+
+  private async dialControl(url: string, headers?: Record<string, string>): Promise<PodLink> {
+    const ws = new WebSocket(url, headers ? { headers } : undefined);
 
     // Attach the message sink BEFORE anything awaits, or a control-hello (or any frame)
     // the pod sends the instant the socket opens is dropped — ws does not buffer

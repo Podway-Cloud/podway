@@ -17,7 +17,7 @@ import { credKeyFromEnv } from "@podway/shared/crypto";
 import { offerRamGb } from "@podway/shared";
 import { GatewayServer } from "./server.js";
 import { incusWatchdog } from "./incus-watchdog.js";
-import { edgeAuthority } from "./edge.js";
+import { edgeAuthority, edgeToken } from "./edge.js";
 import { parseEdgeBoxes, syncEdgeDns } from "./edge-dns.js";
 
 /** Production wiring: real better-auth sessions, Fly (+ optional Incus)
@@ -225,6 +225,18 @@ async function main(): Promise<void> {
     process.env.PODWAY_EDITION === "oss"
       ? undefined
       : (pod: { podId: string; ownerId: string }) => loadBadgeOn(db, (o) => podStore.listByOwner(o), pod);
+  // Per-box edge relay tunnel (per-box-edge E8): `PODWAY_EDGE_TUNNEL="incus-phx=10.77.0.11:8091"` → that
+  // box's pods get their control link spliced through the box edge (WireGuard), and owners' relays are told
+  // to link to `edge-<box>.<base>` for tunnel bytes. Unset → everything as before.
+  const boxOf = async (podId: string) => (await db.select({ p: pods.provider }).from(pods).where(eq(pods.id, podId)))[0]?.p ?? "";
+  const edgeTunnel: Record<string, string> = {};
+  for (const part of (process.env.PODWAY_EDGE_TUNNEL ?? "").split(",")) {
+    const [box, addr] = part.split("=").map((x) => x.trim());
+    if (box && addr && /^[\d.]+:\d+$/.test(addr)) edgeTunnel[box] = addr;
+  }
+  const edgeSecret = process.env.BETTER_AUTH_SECRET;
+  const edgeBase = process.env.PODWAY_PREVIEW_BASE;
+  const tunnelBoxes = edgeSecret && edgeBase ? Object.keys(edgeTunnel) : [];
   const server = new GatewayServer({
     control,
     // Adapt owner-scoped FetchMemory to the hub's FetchMemorySink (M1): the hub knows
@@ -278,6 +290,18 @@ async function main(): Promise<void> {
       const endpoint = await (await control.providerForPod(podId)).endpoint(podId);
       return endpoint.replace(/^http/, "ws");
     },
+    controlVia: tunnelBoxes.length
+      ? async (podId, agentUrl) => {
+          const box = await boxOf(podId);
+          if (!tunnelBoxes.includes(box)) return null;
+          const owner = await control.ownerOf(podId);
+          if (!owner) return null;
+          const name = await control.nameOf(podId).catch(() => null);
+          const q = new URLSearchParams({ pod: podId, owner, agent: agentUrl, ...(name ? { name } : {}) });
+          return { url: `ws://${edgeTunnel[box]}/edge/control?${q}`, headers: { authorization: `Bearer ${edgeToken(edgeSecret!, box)}` } };
+        }
+      : undefined,
+    relayEdges: tunnelBoxes.map((b) => `wss://edge-${b}.${edgeBase}/relay-tunnel`),
     // Preview URLs: served on `<slug>.<PODWAY_PREVIEW_BASE>` when configured.
     previewBase: process.env.PODWAY_PREVIEW_BASE || undefined,
     // Custom domains (cloud only). Left UNSET unless the edge is provisioned, so an unconfigured
@@ -294,7 +318,8 @@ async function main(): Promise<void> {
             previewBase: process.env.PODWAY_PREVIEW_BASE,
             lookup: (slug) => control.lookupForPreview(slug),
             customHost: resolveCustomHost,
-            boxOf: async (podId) => (await db.select({ p: pods.provider }).from(pods).where(eq(pods.id, podId)))[0]?.p ?? "",
+            boxOf,
+            relayOwner: (token) => relayService.validateReconnectToken(token),
             status: async (ownerId, podId) => (await control.podStatus(ownerId, podId)).status,
             origin: previewOrigin,
             badge: badgeFor,
@@ -334,7 +359,11 @@ async function main(): Promise<void> {
         token: edgeDnsToken,
         base: process.env.PODWAY_PREVIEW_BASE!,
         boxes: parseEdgeBoxes(process.env.PODWAY_EDGE_BOXES),
-        pods: () => db.select({ id: pods.id, provider: pods.provider }).from(pods),
+        // + each relay-tunnel box's own name (edge-<box>), through the same cert gate as pod names.
+        pods: async () => [
+          ...(await db.select({ id: pods.id, provider: pods.provider }).from(pods)),
+          ...tunnelBoxes.map((b) => ({ id: `edge-${b}`, provider: b })),
+        ],
       })
         .then((r) => (r.created.length || r.updated.length || r.deleted.length || r.gated.length) && console.log("edge_dns_sync", JSON.stringify(r)))
         .catch((e) => console.error("edge_dns_sync_failed", e))

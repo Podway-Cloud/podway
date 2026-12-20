@@ -20,3 +20,7 @@
 - [x] 3.7 Cert gate in the sync: publish a name only while the box serves a trusted, non-expiring cert for it; withdraw on failure (after the 2026-12-14 TLS incident). Per-name DNS-01 certs instead of the wildcard (Fly owns `_acme-challenge.podway.site`)
 - [x] 3.9 ZeroSSL fallback issuer (LE weekly limit hit 2026-12-17); proven on Phoenix
 - [ ] 3.8 Record budget: switch the wildcard to the largest edge box when records reach ~150
+
+## 4. Relay tunnel on the edge (E8)
+- [x] 4.1 Relay tunnel on the edge (E8): control-link splice, relay ↔ edge link, `/edge/relay`, relay 0.2.11 edge links; scratch proof on Phoenix (10 MB through a scratch pod's SOCKS proxy: Fly-role router 0 bytes, edge 10.5 MB; fallback run: the reverse)
+- [ ] 4.2 🔴 Deploy gateway; reinstall each box edge with `CONTROL_LISTEN=<wg ip>:8091`; set `PODWAY_EDGE_TUNNEL`; publish relay 0.2.11; owner updates the NAS relay

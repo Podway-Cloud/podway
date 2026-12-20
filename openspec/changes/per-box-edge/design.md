@@ -24,7 +24,7 @@ point an apex A at the Fly anycast IP, with Fly-issued certs.
 Goals: visitor bytes for previews and custom domains go box ↔ visitor; a US visitor of a Phoenix pod
 connects to Phoenix; no secret or DB credential on a box; per-box, instantly reversible cut-over;
 zero change until switched on. Non-goals now: terminals on the box (tiny bandwidth; latency only),
-relays, CDN caching, IPv6 on Phoenix (it has none).
+relay dispatch fetches (the relay TUNNEL moved in E8), CDN caching, IPv6 on Phoenix (it has none).
 
 ## Decisions
 
@@ -130,6 +130,41 @@ Fly's cert for it keeps working while it resolves to Fly; on the box Caddy issue
   fra↔Phoenix WG link has a warm window); first byte is equal (~0.45 s). CF-proxied records would fix
   that if it matters.
 - Effort: done here ≈ 1 day; phase 3 (custom-domain target + wizard, health withdrawal, cut-over) ≈ 1–2 d.
+
+### E8. The relay tunnel's bytes go relay ↔ box edge ↔ pod (Fly keeps the authority)
+Measured 2026-12-20: ~75% (~17 GB/day) of the Fly gateway's outbound is the owner's relay tunnel:
+relay → Fly (WebSocket) → WireGuard → the pod's control link, base64 in JSON both ways. Binary frames on
+the relay link (relay 0.2.10, `bin1`) cut the relay leg by 25%; this moves the whole data path off Fly.
+- **Splice, no pod-agent change.** The pod's tunnel rides its single `/control` link, which the Fly
+  gateway dials. For a pod on a box listed in `PODWAY_EDGE_TUNNEL="incus-phx=10.77.0.11:8091"` the Fly
+  gateway dials that box's edge instead (`ws://<wg ip>:8091/edge/control?pod&owner&name&agent`,
+  `Bearer <the box's edge token>`), and the edge dials the pod and passes every frame through unchanged,
+  except tunnel frames it serves itself: a pod's `tunnel-open` is kept on the box when the owner's relay
+  has a live link to THIS edge, and that stream's data/close then never leave the box. Otherwise the
+  frame goes to Fly as today. Works for every pod image; no pod restart.
+- **Relay ↔ edge link.** `relay-hello` from Fly lists `edges: ["wss://edge-<box>.<base>/relay-tunnel"]`;
+  relay ≥ 0.2.11 opens one extra WebSocket per edge with its reconnect token, tunnel frames only
+  (binary `bin1`). The edge asks Fly `POST /edge/relay {token}` → `{ownerId}` (the same non-consuming
+  `validateReconnectToken`), re-checks every 5 min (an owner's Disconnect revokes it → 4401), and keeps one
+  link per owner. `edge-<box>.<base>` is a normal per-name DNS-01 cert (Caddy's `*.<base>` block;
+  `tls-ask` says yes for it) and an A record the DNS sync keeps (same cert gate as pod names).
+- **Guards are the same code.** The edge runs its own `TunnelRouter` (same SSRF check, per-pod and
+  per-owner concurrency, per-domain rate, the relay's post-DNS check). Ids are minted by the edge, so a
+  pod cannot address another pod's or Fly's stream. Limits are now per box for streams served there
+  (an owner with pods on two boxes can use up to 2× the per-owner cap) — accepted.
+- **Fallback is per stream and automatic.** Old relay, relay not linked to this edge, edge link down,
+  token revoked → `tunnel-open` goes to Fly exactly as before. Edge control endpoint unreachable → Fly
+  dials the pod directly (today's path). Edge restart drops the spliced control links; Fly re-dials on
+  its next sweep (≤ 60 s) — the same effect as a Fly gateway deploy today.
+- **Exposure.** The control endpoint listens on the box's WireGuard address only (UFW: 8091/tcp on wg0),
+  never behind Caddy, and requires the box's edge token; the `agent` it dials must be `ws://10.x`. The
+  relay endpoint is public through Caddy like previews and requires a valid relay token.
+- **Not moved:** dispatch fetches (`relay-fetch`, small), relay-state, pairing — Fly only. Fly's
+  per-owner tunnel usage/health no longer sees streams served on a box (the relay's own dashboard
+  does); a later task can report edge usage to Fly.
+- Rejected: a second pod-agent link (`/tunnel`) — needs a pod-base image and every pod to update;
+  relay-to-pod direct (pods have no public address); relaying through Caddy at the pod's own preview
+  name (steals a path from the owner's app).
 
 ## Risks / Trade-offs
 - A bug in edge mode affects only pods on boxes in `PODWAY_EDGE_BOXES`; rollback ≤ 2 min.

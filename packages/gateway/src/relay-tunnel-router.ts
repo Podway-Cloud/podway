@@ -58,6 +58,9 @@ export interface TunnelRouterDeps {
   now?(): number;
   log?(event: string, detail?: Record<string, unknown>): void;
   policy?: Partial<TunnelPolicy>;
+  /** Stream id prefix (default `tn`). A box edge uses its own, so a relay linked to the Fly gateway and
+   * to edges never sees one id on two links (its runtime/audit are keyed by id). */
+  idPrefix?: string;
   /**
    * Where a health canary dials. Deliberately PODWAY'S OWN host: proving the tunnel works
    * must not spend the owner's connection on a third party they never agreed to touch.
@@ -279,7 +282,7 @@ export class TunnelRouter {
       return { refuse: "rate limit for this site" };
     }
 
-    const gwId = `tn-${++this.seq}`;
+    const gwId = `${this.deps.idPrefix ?? "tn"}-${++this.seq}`;
     if (!link.send(JSON.stringify({ type: "tunnel-open", id: gwId, host: w.host, port: w.port, source: { podId: w.podId, ...(w.podName ? { podName: w.podName } : {}) } }))) {
       // The socket went away between the lookup and the send — not the pod's fault, and
       // NOT counted against the rate budget (a refusal is not use).
