@@ -84,12 +84,14 @@ export async function accountOffer(userId: string): Promise<string | null> {
 }
 
 /** The account's billing facts: first-touch ref, claimed offer, and when it was created. */
-export async function accountMeta(userId: string): Promise<{ ref: string | null; offer: string | null; createdAt: Date | null }> {
+export async function accountMeta(
+  userId: string,
+): Promise<{ ref: string | null; offer: string | null; createdAt: Date | null; githubCreatedAt: Date | null }> {
   const [r] = await createAppDb()
-    .select({ offer: userTable.freeOffer, ref: userTable.ref, createdAt: userTable.createdAt })
+    .select({ offer: userTable.freeOffer, ref: userTable.ref, createdAt: userTable.createdAt, githubCreatedAt: userTable.githubCreatedAt })
     .from(userTable)
     .where(eq(userTable.id, userId));
-  return r ?? { ref: null, offer: null, createdAt: null };
+  return r ?? { ref: null, offer: null, createdAt: null, githubCreatedAt: null };
 }
 
 /** The free pod's size (GB) billing never charges for this account, card or not (shared/tiers.ts freePodGb). */

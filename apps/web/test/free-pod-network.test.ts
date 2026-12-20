@@ -38,6 +38,7 @@ async function setup() {
   // The launch action's sequence: check, launch, record.
   const launch = async (userId: string, ip = IP) => {
     const net = await mod.freePodNetwork(userId, `${userId}@example.com`, ip);
+    if (net.blocked) return "blocked";
     if (net.taken) return "refused";
     if (net.hash) await mod.recordFreePodNetwork(net.hash, userId);
     return "ok";
@@ -105,6 +106,65 @@ describe("one free pod per network", () => {
   }, 60_000);
 });
 
+describe("no free pod for a relay/disposable email or a new GitHub login (bot farm, 2026-12-20)", () => {
+  beforeEach(() => {
+    isAdmin.mockReturnValue(false);
+    editionOss.mockReturnValue(false);
+    stripeConfigured.mockReturnValue(true);
+    getAccount.mockResolvedValue({ hasCard: false, creditCents: 0 });
+  });
+
+  it("matches relay and disposable domains case-insensitively, subdomains included, and nothing else", async () => {
+    const { isRelayEmail } = await import("@/lib/free-pod-network");
+    for (const e of ["noahbrown3492@duck.com", "x@DUCK.COM", "a@mozmail.com", "a@relay.firefox.com", "a@privaterelay.appleid.com",
+      "a@simplelogin.io", "a@aleeas.com", "a@slmail.me", "a@bob.anonaddy.com", "a@addy.io", "a@yopmail.com", "a@mailinator.com", "a@tinkmail.me"])
+      expect(isRelayEmail(e), e).toBe(true);
+    for (const e of ["a@gmail.com", "a@freenet.de", "a@duckduck.com", "a@notduck.com", "duck.com@gmail.com", "a@example.com"]) expect(isRelayEmail(e), e).toBe(false);
+  });
+
+  /** A no-card launch for a fresh account with this email and GitHub created_at. */
+  async function launchAs(email: string, githubCreatedAt: Date | null, freeOffer: string | null = null, ip = IP) {
+    const { app, db, mod } = await setup();
+    await app.insert(db.user).values({ id: "x", name: "x", email, githubCreatedAt, freeOffer });
+    const net = await mod.freePodNetwork("x", email, ip);
+    return net.blocked ? "blocked" : net.taken ? "refused" : "ok";
+  }
+  const DAY = 24 * 60 * 60 * 1000;
+
+  it("blocks a relay email, even from an unknown IP; a normal email is fine", async () => {
+    expect(await launchAs("noahbrown3492@duck.com", null)).toBe("blocked");
+    expect(await launchAs("ethan@Mozmail.com", null, null, "unknown")).toBe("blocked");
+    expect(await launchAs("real@gmail.com", null)).toBe("ok");
+  }, 60_000);
+
+  it("blocks a GitHub login younger than 7 days; older or unknown is fine", async () => {
+    expect(await launchAs("new@gmail.com", new Date(Date.now() - 2 * DAY))).toBe("blocked");
+    expect(await launchAs("old@gmail.com", new Date(Date.now() - 8 * DAY))).toBe("ok");
+    expect(await launchAs("unknown@gmail.com", null)).toBe("ok");
+  }, 60_000);
+
+  it("exempt: card, credit, creator/support-restored offer, admin, self-host, billing off", async () => {
+    const fresh = new Date(Date.now() - DAY);
+    expect(await launchAs("a@duck.com", fresh, "creator-evan")).toBe("ok");
+    expect(await launchAs("a@duck.com", fresh, "support-restored")).toBe("ok");
+    getAccount.mockResolvedValue({ hasCard: true, creditCents: 0 });
+    expect(await launchAs("a@duck.com", fresh)).toBe("ok");
+    getAccount.mockResolvedValue({ hasCard: false, creditCents: 500 });
+    expect(await launchAs("a@duck.com", fresh)).toBe("ok");
+    getAccount.mockResolvedValue({ hasCard: false, creditCents: 0 });
+    isAdmin.mockReturnValue(true);
+    expect(await launchAs("a@duck.com", fresh)).toBe("ok");
+    isAdmin.mockReturnValue(false);
+    editionOss.mockReturnValue(true);
+    expect(await launchAs("a@duck.com", fresh)).toBe("ok");
+    editionOss.mockReturnValue(false);
+    stripeConfigured.mockReturnValue(false);
+    expect(await launchAs("a@duck.com", fresh)).toBe("ok");
+    stripeConfigured.mockReturnValue(true);
+    expect(await launchAs("a@duck.com", fresh)).toBe("blocked"); // still live for a plain no-card account
+  }, 60_000);
+});
+
 // Wiring (source check, labelled: launchPod's import graph is too heavy to fake at runtime — see
 // action-gate-runtime.test.ts). The gate logic itself is exercised above against a real DB.
 describe("the launch action uses the gate", () => {
@@ -112,6 +172,16 @@ describe("the launch action uses the gate", () => {
     const { FREE_POD_NETWORK_TAKEN } = await import("@/lib/pod-copy");
     expect(FREE_POD_NETWORK_TAKEN).toBe("One free pod per person during early access. This network already has one. Contact support if this is a mistake.");
     expect(FREE_POD_NETWORK_TAKEN).not.toMatch(/card/i);
+  });
+
+  it("the account refusal has the owner's wording and comes before the launch", async () => {
+    const { FREE_POD_ACCOUNT_BLOCKED } = await import("@/lib/pod-copy");
+    expect(FREE_POD_ACCOUNT_BLOCKED).toBe("Free pods aren't available for this account yet. Contact support and we'll help.");
+    const { readFileSync } = await import("node:fs");
+    const src = readFileSync(join(process.cwd(), "lib/actions.ts"), "utf8");
+    const refuse = src.indexOf("if (network.blocked) return { error: FREE_POD_ACCOUNT_BLOCKED }");
+    expect(refuse).toBeGreaterThan(0);
+    expect(src.indexOf("getPodService().launchPod(")).toBeGreaterThan(refuse);
   });
 
   it("checks the visitor IP before launching and records the hash after", async () => {

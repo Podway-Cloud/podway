@@ -15,7 +15,7 @@ import { parseGithubRepo } from "./github-link";
 import { syncOwnerBilling } from "./billing-sync";
 import { DEFAULT_POD_SIZE, maxSize, type PodSize } from "@podway/shared/tiers";
 import { accountRamCapGb, freePodTaken } from "@/lib/account-limits";
-import { FREE_POD_NETWORK_TAKEN, FREE_POD_TAKEN } from "@/lib/pod-copy";
+import { FREE_POD_ACCOUNT_BLOCKED, FREE_POD_NETWORK_TAKEN, FREE_POD_TAKEN } from "@/lib/pod-copy";
 import { freePodNetwork, recordFreePodNetwork } from "@/lib/free-pod-network";
 import { clientIp } from "@/lib/rate-limit";
 import { getConnectionToken } from "./github-connect";
@@ -389,6 +389,7 @@ export async function launchPod(
     const ref = editionOss() ? null : (sanitizeRef(config?.ref) ?? (await getAccountRef(user.id)));
     if (await freePodTaken(user.id, user.email)) return { error: FREE_POD_TAKEN };
     const network = await freePodNetwork(user.id, user.email, clientIp(await headers()));
+    if (network.blocked) return { error: FREE_POD_ACCOUNT_BLOCKED };
     if (network.taken) return { error: FREE_POD_NETWORK_TAKEN };
     const agreementId = editionOss() ? null : agreementIdFrom(config?.agreementId);
     const signed = agreementId ? await getLandingAgreement(agreementId).catch(() => null) : null;

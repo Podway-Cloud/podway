@@ -6,7 +6,7 @@ import { createAppDb, migratePgliteDb, schema, eq } from "@podway/db";
 import { createAuth, type Auth } from "../src/index.js";
 
 const BASE = "http://localhost:3000";
-type Profile = { id: string; email: string; verified: boolean };
+type Profile = { id: string; email: string; verified: boolean; createdAt?: string };
 let nextProfile: Profile;
 let auth: Auth;
 const db = () => createAppDb();
@@ -18,7 +18,7 @@ function fakeFetch(input: RequestInfo | URL): Promise<Response> {
   const json = (b: unknown) => Promise.resolve(new Response(JSON.stringify(b), { headers: { "content-type": "application/json" } }));
   const p = nextProfile;
   if (url.startsWith("https://github.com/login/oauth/access_token")) return json({ access_token: "gh", token_type: "bearer", scope: "read:user,user:email" });
-  if (url === "https://api.github.com/user") return json({ id: Number(p.id), login: "u", name: "U", email: null, avatar_url: "" });
+  if (url === "https://api.github.com/user") return json({ id: Number(p.id), login: "u", name: "U", email: null, avatar_url: "", ...(p.createdAt ? { created_at: p.createdAt } : {}) });
   if (url === "https://api.github.com/user/emails") return json([{ email: p.email, primary: true, verified: p.verified }]);
   if (url.startsWith("https://oauth2.googleapis.com/token")) {
     const b64 = (o: unknown) => Buffer.from(JSON.stringify(o)).toString("base64url");
@@ -118,6 +118,17 @@ describe("account linking across GitHub and Google (same verified email = same u
     const loc = await signIn("google", { id: "g-e", email: "early@example.com", verified: true });
     expect(loc).toContain("error=account_not_linked");
     expect(await providersOf(squatter!.id)).toEqual(["github"]);
+  });
+});
+
+describe("GitHub account age (free-pod abuse, 2026-12-20)", () => {
+  it("a GitHub sign-up stores the GitHub login's created_at; none or garbage stores null", async () => {
+    await signIn("github", { id: "301", email: "age@example.com", verified: true, createdAt: "2026-12-19T08:00:00Z" });
+    expect((await usersFor("age@example.com"))[0]!.githubCreatedAt?.toISOString()).toBe("2026-12-19T08:00:00.000Z");
+    await signIn("github", { id: "302", email: "noage@example.com", verified: true });
+    expect((await usersFor("noage@example.com"))[0]!.githubCreatedAt).toBeNull();
+    await signIn("github", { id: "303", email: "badage@example.com", verified: true, createdAt: "not a date" });
+    expect((await usersFor("badage@example.com"))[0]!.githubCreatedAt).toBeNull();
   });
 });
 

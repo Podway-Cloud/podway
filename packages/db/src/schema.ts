@@ -51,6 +51,9 @@ export const user = pgTable("user", {
   // FREE_POD_OFFERS, e.g. "selfhst-insider") and when — one pod up to the offer's size is never billed.
   freeOffer: text("free_offer"),
   freeOfferSince: timestamp("free_offer_since"),
+  /** When the account's GitHub login was created (GitHub /user created_at), stamped at GitHub sign-up. Null =
+   * unknown (older accounts, Google, or GitHub didn't say). A GitHub account < 7 days old gets no free pod. */
+  githubCreatedAt: timestamp("github_created_at"),
   /** "Update idle pods automatically at night": the owner's IANA timezone when ON, null = off. */
   nightUpdateTz: text("night_update_tz"),
   /** Night auto-update is ON unless the owner switched it off (default on, owner 2026-10-15). */

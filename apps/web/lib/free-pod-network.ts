@@ -8,6 +8,9 @@ import { isAdmin } from "./access-rules";
 import { editionOss } from "./session";
 import { getBillingService } from "./pod-service";
 import { accountMeta } from "./attribution";
+import { createLogger } from "@podway/shared/log";
+
+const log = createLogger("web");
 
 /**
  * One free pod per network (owner, 2026-12-20). While the free pod needs no card, one Mac made 4 accounts in
@@ -36,29 +39,51 @@ function v6Prefix64(ip: string): string {
   return full.slice(0, 4).map((g) => parseInt(g, 16).toString(16)).join(":");
 }
 
-/** The hash to record for this launch if it is a free-path pod, else null (exempt: admin, self-host, billing
- * off, a card or credit, a support-restored or creator-* offer, unknown IP). */
-async function freePathHash(userId: string, email: string, ip: string): Promise<string | null> {
-  if (isAdmin(email) || editionOss() || !stripeConfigured()) return null;
-  const hash = networkHash(ip);
-  if (!hash) return null;
-  const billing = await getBillingService().getAccount(userId);
-  if (billing.hasCard || billing.creditCents > 0) return null;
-  const { offer } = await accountMeta(userId);
-  if (offer === "support-restored" || offer?.startsWith("creator-")) return null;
-  return hash;
+/** Privacy-relay and common disposable mail domains (a domain or any subdomain of one). A bot farm made 24
+ * GitHub accounts on @duck.com relays in a day (owner, 2026-12-20): no free pod for these. */
+export const RELAY_EMAIL_DOMAINS = [
+  "duck.com", "relay.firefox.com", "mozmail.com", "privaterelay.appleid.com",
+  "simplelogin.com", "simplelogin.io", "simplelogin.fr", "aleeas.com", "slmail.me",
+  "anonaddy.com", "anonaddy.me", "addy.io",
+  "mailinator.com", "guerrillamail.com", "sharklasers.com", "10minutemail.com", "temp-mail.org",
+  "yopmail.com", "maildrop.cc", "trashmail.com", "dispostable.com", "getnada.com", "tinkmail.me",
+];
+
+export function isRelayEmail(email: string): boolean {
+  const domain = email.slice(email.lastIndexOf("@") + 1).trim().toLowerCase();
+  return RELAY_EMAIL_DOMAINS.some((d) => domain === d || domain.endsWith(`.${d}`));
 }
 
-/** Before a launch: `taken` refuses it; a non-null `hash` is recorded once the pod exists. */
-export async function freePodNetwork(userId: string, email: string, ip: string): Promise<{ taken: boolean; hash: string | null }> {
-  const hash = await freePathHash(userId, email, ip);
-  if (!hash) return { taken: false, hash: null };
+const NEW_GITHUB_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** True when this launch is on the free path (no card, no credit, no exemption: admin, self-host, billing
+ * off, a support-restored or creator-* offer). */
+async function onFreePath(userId: string, email: string, offer: string | null): Promise<boolean> {
+  if (isAdmin(email) || editionOss() || !stripeConfigured()) return false;
+  if (offer === "support-restored" || offer?.startsWith("creator-")) return false;
+  const billing = await getBillingService().getAccount(userId);
+  return !billing.hasCard && billing.creditCents <= 0;
+}
+
+/** Before a launch: `blocked` (relay/disposable email, GitHub login < 7 days old) or `taken` (another account's
+ * free pod on this network) refuses it; a non-null `hash` is recorded once the pod exists. */
+export async function freePodNetwork(userId: string, email: string, ip: string): Promise<{ blocked: boolean; taken: boolean; hash: string | null }> {
+  const meta = await accountMeta(userId);
+  if (!(await onFreePath(userId, email, meta.offer))) return { blocked: false, taken: false, hash: null };
+  // Unknown GitHub age (older accounts, Google sign-in, API failure) fails open: auth logs the failure.
+  const newGithub = !!meta.githubCreatedAt && Date.now() - meta.githubCreatedAt.getTime() < NEW_GITHUB_MS;
+  if (isRelayEmail(email) || newGithub) {
+    log.info("free_pod_account_blocked", { userId, relay: isRelayEmail(email), newGithub });
+    return { blocked: true, taken: false, hash: null };
+  }
+  const hash = networkHash(ip);
+  if (!hash) return { blocked: false, taken: false, hash: null };
   const [other] = await createAppDb()
     .select({ id: freePodNetworks.id })
     .from(freePodNetworks)
     .where(and(eq(freePodNetworks.ipHash, hash), ne(freePodNetworks.userId, userId), gt(freePodNetworks.createdAt, new Date(Date.now() - WINDOW_MS))))
     .limit(1);
-  return { taken: !!other, hash };
+  return { blocked: false, taken: !!other, hash };
 }
 
 export async function recordFreePodNetwork(hash: string, userId: string): Promise<void> {

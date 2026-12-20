@@ -195,6 +195,28 @@ export function createAuth(env: AuthEnv) {
     // owner's later Google sign-in). Proven in test/account-linking.test.ts.
     account: { accountLinking: { enabled: true, requireLocalEmailVerified: true, disableImplicitLinking: false } },
     databaseHooks: {
+      // Free-pod abuse (owner, 2026-12-20): a GitHub login < 7 days old gets no free pod (apps/web
+      // lib/free-pod-network.ts), so stamp the login's created_at when a GitHub account is attached (sign-up
+      // or a later link). Not via mapProfileToUser: better-auth only stores profile fields declared as
+      // user INPUT, which would let /update-user set it too. Fail open: unknown stays null, logged.
+      account: {
+        create: {
+          after: async (acc: { userId: string; providerId: string; accessToken?: string | null }) => {
+            if (oss || acc.providerId !== "github" || !acc.accessToken) return;
+            try {
+              const res = await fetch("https://api.github.com/user", {
+                headers: { authorization: `Bearer ${acc.accessToken}`, "user-agent": "podway" },
+                signal: AbortSignal.timeout(5000),
+              });
+              const at = new Date(((await res.json()) as { created_at?: string }).created_at ?? "");
+              if (isNaN(at.getTime())) throw new Error(`no created_at (HTTP ${res.status})`);
+              await db.update(schema.user).set({ githubCreatedAt: at }).where(eq(schema.user.id, acc.userId));
+            } catch (err) {
+              console.warn("[auth] github_created_at unknown", acc.userId, String(err));
+            }
+          },
+        },
+      },
       user: {
         create: {
           // Test-login signs up with email+password, which better-auth marks
