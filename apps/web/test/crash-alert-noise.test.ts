@@ -31,6 +31,18 @@ describe("crash alerts skip what is not a crash", () => {
     expect(notifyOps).not.toHaveBeenCalled();
   });
 
+  // 2026-12-20: a cockpit tab left open after its pod was deleted kept polling owner-scoped server actions
+  // (listCustomDomains, getPodReports); each threw ControlError not_found and paged twice as a crash.
+  it("does not alert when a pod action targets a pod that no longer exists", async () => {
+    await reportCrash({ message: "pod lonely-marlin-6ad0 not found", path: "/dashboard/pods/lonely-marlin-6ad0?tab=settings", digest: "460117155" });
+    expect(notifyOps).not.toHaveBeenCalled();
+  });
+
+  it("still alerts on a store-level 'pod record … not found' (a broken write, not a stale tab)", async () => {
+    await reportCrash({ message: "pod record lonely-marlin-6ad0 not found", path: "/dashboard/pods/x", digest: "rec1" });
+    expect(notifyOps).toHaveBeenCalledTimes(1);
+  });
+
   it("still alerts on a FormData parse error on one of our own routes", async () => {
     await reportCrash({ message: "Failed to parse body as FormData.", path: "/dashboard/settings", digest: "ours1" });
     expect(notifyOps).toHaveBeenCalledTimes(1);

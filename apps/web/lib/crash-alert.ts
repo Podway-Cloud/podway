@@ -36,7 +36,11 @@ export interface CrashInput {
 // A tab running an older build: its server-action ids or its router-state header format are from that build
 // (2026-11-07: a tab from before the Next 16 upgrade woke up and pre-fetched 3 pages). It reloads on its own
 // once it carries a deploymentId; older tabs fade out. Not a crash of ours.
-const NOT_A_CRASH = [/Failed to find Server Action/i, /router state header was sent but could not be parsed/i];
+// A deleted pod (or one that isn't yours): the owner-scoped gate throws ControlError not_found. Pages map it to
+// notFound(), but a cockpit tab left open after a delete keeps calling server actions (listCustomDomains,
+// getPodReports, …) that let it propagate (2026-12-20, twice). The answer is right, nothing broke. Exact
+// "pod <id> not found" only — the store's "pod record … not found" is a failed write and still pages.
+const NOT_A_CRASH = [/Failed to find Server Action/i, /router state header was sent but could not be parsed/i, /^pod \S+ not found$/];
 
 /** Not our routes: vulnerability scanners probe paths this app never serves. Next still renders its 404 for
  * them, and a multipart POST makes Next parse the body as a no-JS form action — a broken scanner body then
