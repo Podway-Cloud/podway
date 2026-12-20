@@ -3,7 +3,7 @@ import net, { type Socket } from "node:net";
 import { pipeline } from "node:stream";
 import { WebSocketServer, WebSocket } from "ws";
 import { PodControlHub, type PodLink } from "./pod-control-hub.js";
-import { TunnelRouter } from "./relay-tunnel-router.js";
+import { TunnelRouter, TUNNEL_BIN_CAP, decodeTunnelData } from "./relay-tunnel-router.js";
 import { RelayRegistry } from "./relay-registry.js";
 import { createLogger, type Logger } from "@podway/shared/log";
 import { safeLang, safeTimeZone } from "@podway/shared";
@@ -566,6 +566,13 @@ export class GatewayServer {
           ws.send(payload);
           return true;
         },
+        // Tunnel bytes as a binary frame — used only once the relay said it reads them (`binary`).
+        binary: false,
+        sendBinary: (frame: Buffer): boolean => {
+          if (ws.readyState !== WebSocket.OPEN) return false;
+          ws.send(frame, { binary: true });
+          return true;
+        },
         close: (code?: number, reason?: string) => ws.close(code, reason),
       };
 
@@ -574,14 +581,22 @@ export class GatewayServer {
       // opens. `ws` drops a 'message' with no listener, so attach one NOW and buffer
       // until we are ready — the same pre-listener race that bit the control socket.
       let ownerId: string | null = null;
-      const pending: string[] = [];
-      const onFrame = (raw: string): void => {
+      const pending: (string | Buffer)[] = [];
+      const onFrame = (raw: string | Buffer): void => {
+        if (typeof raw !== "string") {
+          // Binary = tunnel bytes (TUNNEL_BIN_CAP). Routed only for a stream this owner was given.
+          const d = decodeTunnelData(raw);
+          if (d) this.tunnels?.fromRelayData(ownerId!, d.id, d.chunk);
+          else this.log.info("relay_bad_frame", { ownerId });
+          return;
+        }
         try {
           const msg = JSON.parse(raw) as {
             type?: string; id?: string; status?: number; body?: string; error?: string;
-            loginDomains?: unknown;
+            loginDomains?: unknown; caps?: unknown;
           };
           if (msg.type === "relay-online") {
+            link.binary = Array.isArray(msg.caps) && msg.caps.includes(TUNNEL_BIN_CAP);
             const domains = Array.isArray(msg.loginDomains)
               ? msg.loginDomains.filter((d): d is string => typeof d === "string")
               : [];
@@ -614,8 +629,8 @@ export class GatewayServer {
           this.log.info("relay_bad_frame", { ownerId });
         }
       };
-      ws.on("message", (raw) => {
-        const s = String(raw);
+      ws.on("message", (raw, isBinary) => {
+        const s = isBinary ? (Array.isArray(raw) ? Buffer.concat(raw) : Buffer.from(raw as Buffer)) : String(raw);
         if (ownerId) onFrame(s);
         else pending.push(s);
       });
@@ -650,7 +665,7 @@ export class GatewayServer {
         // Hello FIRST. Flushing before it would hand the relay work before it knew it
         // was paired — the client cannot tell a queued fetch from a handshake reply. The
         // reconnect token rides the hello so the relay can persist it and survive blips.
-        ws.send(JSON.stringify({ type: "relay-hello", ownerId, ...(issuedToken ? { token: issuedToken } : {}) }));
+        ws.send(JSON.stringify({ type: "relay-hello", ownerId, caps: [TUNNEL_BIN_CAP], ...(issuedToken ? { token: issuedToken } : {}) }));
 
         // Record the connection and heartbeat it, so the admin view and a pod's
         // relay-state can read "connected" from the DB, not the gateway's memory.

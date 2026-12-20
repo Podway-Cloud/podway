@@ -20,13 +20,39 @@ import { RELAY_LIMITS } from "@podway/shared";
  * Metering is domain-level only — connections and bytes, never a path, never content.
  */
 
+/**
+ * Binary tunnel-data frame (relay link only, negotiated): `[0x01][id length][id][payload]`.
+ * Base64-in-JSON costs +33% on every byte the owner's relay carries; a relay that announces
+ * `caps: ["bin1"]` in its `relay-online` gets binary frames, and the gateway announces the same
+ * in `relay-hello`, so each side sends binary only after the other said it reads it. Control
+ * frames (open/ready/refused/close) stay JSON. The relay package keeps an identical copy.
+ */
+export const TUNNEL_BIN_CAP = "bin1";
+export function encodeTunnelData(id: string, chunk: Buffer): Buffer {
+  const idb = Buffer.from(id, "utf8");
+  if (idb.length > 255) throw new Error("tunnel id too long");
+  return Buffer.concat([Buffer.from([1, idb.length]), idb, chunk]);
+}
+export function decodeTunnelData(frame: Buffer): { id: string; chunk: Buffer } | null {
+  if (frame.length < 2 || frame[0] !== 1 || frame.length < 2 + frame[1]!) return null;
+  return { id: frame.subarray(2, 2 + frame[1]!).toString("utf8"), chunk: frame.subarray(2 + frame[1]!) };
+}
+
+/** The owner's relay socket as the router sees it. `binary` is true once the relay announced
+ * TUNNEL_BIN_CAP; `sendBinary` is then used for tunnel bytes. */
+export interface TunnelRelayLink {
+  send(payload: string): boolean;
+  binary?: boolean;
+  sendBinary?(frame: Buffer): boolean;
+}
+
 export interface TunnelRouterDeps {
   ownerOf(podId: string): Promise<string | null>;
   /** The pod's owner-chosen display name (gateway-resolved), for the owner's dashboard.
    * Optional/additive — absent falls back to podId on the relay. */
   podName?(podId: string): Promise<string | null>;
   /** The owner's live relay socket, or null when no relay is connected. */
-  relayLink(ownerId: string): { send(payload: string): boolean } | null;
+  relayLink(ownerId: string): TunnelRelayLink | null;
   /** Send a frame down to a pod's control link. */
   toPod(podId: string, msg: Record<string, unknown>): boolean;
   now?(): number;
@@ -396,14 +422,31 @@ export class TunnelRouter {
     if (!stream) return false;
     const link = this.deps.relayLink(stream.ownerId);
     if (frame.kind === "data") {
-      const n = Math.ceil((frame.b64.length * 3) / 4);
-      stream.bytesUp += n;
-      this.addBytes(stream, n, 0);
+      if (link?.binary && link.sendBinary) {
+        const chunk = Buffer.from(frame.b64, "base64");
+        this.countUp(stream, chunk.length);
+        return link.sendBinary(encodeTunnelData(stream.gwId, chunk));
+      }
+      this.countUp(stream, Math.ceil((frame.b64.length * 3) / 4));
       return Boolean(link?.send(JSON.stringify({ type: "tunnel-data", id: stream.gwId, b64: frame.b64 })));
     }
     link?.send(JSON.stringify({ type: "tunnel-close", id: stream.gwId }));
     this.drop(stream);
     return true;
+  }
+
+  private countUp(stream: Stream, n: number): void {
+    stream.bytesUp += n;
+    this.addBytes(stream, n, 0);
+  }
+
+  /** Tunnel bytes the owner's relay sent as a binary frame — same routing as a JSON tunnel-data. */
+  fromRelayData(ownerId: string, id: string, chunk: Buffer): boolean {
+    const stream = this.byGw.get(id);
+    if (!stream || stream.ownerId !== ownerId) return false;
+    stream.bytesDown += chunk.length;
+    this.addBytes(stream, 0, chunk.length);
+    return this.deps.toPod(stream.podId, { type: "tunnel-data", id: stream.podStreamId, b64: chunk.toString("base64") });
   }
 
   /** Frames coming back from the owner's relay, forwarded down to the pod. Accepted only

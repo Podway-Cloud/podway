@@ -589,6 +589,17 @@ rate-capped per domain; and a refused connection SHALL NOT count against the rat
 - **WHEN** a target's name is public but resolves to a private or loopback address
 - **THEN** the connection SHALL be dropped at the owner's relay before any data flows
 
+#### Scenario: Tunnel bytes travel as binary frames on the relay link (negotiated)
+
+- **GIVEN** the relay link carries tunnel bytes, which as base64 inside JSON cost +33% on the wire
+- **WHEN** the relay announces `caps: ["bin1"]` in `relay-online` and the gateway announces the same in
+  `relay-hello`
+- **THEN** each side SHALL send tunnel data as a binary WebSocket frame `[0x01][id length][id][bytes]`
+  only after the other announced `bin1`, SHALL keep reading JSON `tunnel-data` too, and all control
+  frames (open, ready, refused, close) SHALL stay JSON
+- **AND** a relay or gateway that announces nothing SHALL keep base64 JSON, so an older relay keeps
+  working unchanged (relay 0.2.10+ announces `bin1`; the pod's control link is unchanged)
+
 ### Requirement: The pod exposes a pre-wired, fail-closed relay proxy
 
 > SYNCED from `openspec/changes/relay-egress-tunnel` on 2026-08-04 with the transport.

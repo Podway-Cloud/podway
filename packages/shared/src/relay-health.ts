@@ -14,7 +14,7 @@ export interface RelayHealth {
 
 /** The newest published `@podway/relay`. A test keeps it equal to packages/relay/package.json, so a
  *  version bump that forgets it fails CI; bump it again when that version is actually on npm. */
-export const RELAY_LATEST_VERSION = "0.2.9";
+export const RELAY_LATEST_VERSION = "0.2.10";
 
 /** Above this the relay is on its way to its own 300 MB self-restart cap: worth a look. */
 export const RELAY_MEMORY_HIGH_MB = 250;

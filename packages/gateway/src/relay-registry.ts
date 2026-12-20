@@ -13,6 +13,9 @@ export interface RelayLink {
   /** Returns false if the socket was not open — the request did not leave. */
   send(payload: string): boolean;
   close(code?: number, reason?: string): void;
+  /** Set once the relay announced binary tunnel frames (see relay-tunnel-router's TUNNEL_BIN_CAP). */
+  binary?: boolean;
+  sendBinary?(frame: Buffer): boolean;
 }
 
 export interface RelayFetchRequest {
