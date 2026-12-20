@@ -1185,3 +1185,18 @@ export const radarSnapshots = pgTable("radar_snapshots", {
   receivedAt: timestamp("received_at").notNull().defaultNow(),
   data: jsonb("data").$type<unknown>().notNull(),
 });
+
+/** One free pod per network (owner, 2026-12-20): a no-card account's free pod records a peppered sha256 of
+ * the visitor's network (IPv4, or an IPv6 /64) — never the raw IP. Another no-card account's free pod from
+ * the same network within 30 days is refused (apps/web/lib/free-pod-network.ts). No FK: the row must
+ * outlive a deleted account, or delete-and-re-sign-up resets the limit. Cloud only; self-host never writes. */
+export const freePodNetworks = pgTable(
+  "free_pod_networks",
+  {
+    id: serial("id").primaryKey(),
+    ipHash: text("ip_hash").notNull(),
+    userId: text("user_id").notNull(),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (t) => [index("free_pod_networks_ip_idx").on(t.ipHash, t.createdAt)],
+);

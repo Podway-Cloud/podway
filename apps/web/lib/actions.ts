@@ -4,6 +4,7 @@ import { recentDuplicate } from "@/lib/launch-guard";
 import type { AgentAuthState } from "@podway/shared";
 
 import { revalidatePath } from "next/cache";
+import { headers } from "next/headers";
 import { createLogger } from "@podway/shared/log";
 import { getPostHogClient } from "./posthog-server";
 import type { MetricsSnapshot, PodIssue } from "@podway/shared";
@@ -14,7 +15,9 @@ import { parseGithubRepo } from "./github-link";
 import { syncOwnerBilling } from "./billing-sync";
 import { DEFAULT_POD_SIZE, maxSize, type PodSize } from "@podway/shared/tiers";
 import { accountRamCapGb, freePodTaken } from "@/lib/account-limits";
-import { FREE_POD_TAKEN } from "@/lib/pod-copy";
+import { FREE_POD_NETWORK_TAKEN, FREE_POD_TAKEN } from "@/lib/pod-copy";
+import { freePodNetwork, recordFreePodNetwork } from "@/lib/free-pod-network";
+import { clientIp } from "@/lib/rate-limit";
 import { getConnectionToken } from "./github-connect";
 import { kickoffBrief } from "./landing-agreement";
 import { agreementIdFrom, getLandingAgreement, markAgreementSigned } from "./landing-agreement-store";
@@ -385,6 +388,8 @@ export async function launchPod(
     // attributed account creates is tied back to a source, not just the very first one. Cloud only.
     const ref = editionOss() ? null : (sanitizeRef(config?.ref) ?? (await getAccountRef(user.id)));
     if (await freePodTaken(user.id, user.email)) return { error: FREE_POD_TAKEN };
+    const network = await freePodNetwork(user.id, user.email, clientIp(await headers()));
+    if (network.taken) return { error: FREE_POD_NETWORK_TAKEN };
     const agreementId = editionOss() ? null : agreementIdFrom(config?.agreementId);
     const signed = agreementId ? await getLandingAgreement(agreementId).catch(() => null) : null;
     // Never log secret values — pass only the keys if we ever need to trace.
@@ -412,6 +417,7 @@ export async function launchPod(
       brief: signed ? kickoffBrief(signed.prompt, signed.agreement) : undefined,
       box: launchBoxFor(user, config?.box, incusBoxList()),
     });
+    if (network.hash) await recordFreePodNetwork(network.hash, user.id).catch((err) => log.error("free_pod_network_record_failed", { userId: user.id, err }));
     if (agreementId && signed) await markAgreementSigned(agreementId, user.id, rec.id).catch(() => undefined);
     if (!editionOss()) await recordAttributedUserEvent(user.id, "pod_created", rec.id);
     await syncOwnerBilling(user.id); // new pod → a subscription item at its size price

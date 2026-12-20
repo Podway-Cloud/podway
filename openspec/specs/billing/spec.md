@@ -297,6 +297,26 @@ exempt.
 - **WHEN** a no-card owner's only pod is in `error` or deleted
 - **THEN** they may create a new free pod
 
+### Requirement: One free pod per network
+
+On cloud with billing on (owner, 2026-12-20; one Mac made 4 accounts in 30 minutes), a no-card, no-credit
+account's free pod SHALL be refused, server-side in the launch action, when ANOTHER no-card account created a
+free pod from the same network in the last 30 days, with "One free pod per person during early access. This
+network already has one. Contact support if this is a mistake." The network is the visitor
+IP Fly reports (`Fly-Client-IP`, falling back to `X-Forwarded-For`), an IPv6 address cut to its /64. Only a
+sha256 of the network peppered with the server secret SHALL be stored (`free_pod_networks`), never the IP,
+and it SHALL outlive the account. A card or credit, a `support-restored` or `creator-*` offer, admins, an
+unknown IP, self-host and billing-off deployments are exempt; the same account retrying is never refused.
+Shared networks (offices, carrier NAT) can refuse a second real person; support restores them.
+
+#### Scenario: A second account on the same network
+- **WHEN** a no-card account creates its free pod, and within 30 days another no-card account on the same IP tries to create one
+- **THEN** the second create is refused with the one-free-pod-per-network message, and nothing is launched
+
+#### Scenario: A card lifts it
+- **WHEN** an account on that network has a card or credit, or a creator or support-restored offer
+- **THEN** its pod is created normally and nothing is recorded for it
+
 ### Requirement: The signup-credit figure has a single source of truth
 
 The advertised signup-credit dollar figure and the amount actually granted SHALL derive from one

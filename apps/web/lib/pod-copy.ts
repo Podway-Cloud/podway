@@ -28,6 +28,9 @@ export function updateHoldWarning(hold: { reason: string; since: string }, now =
 /** A no-card, no-credit account already has its one free pod (create-wizard-v1). Shown by the wizard and
  * returned by the launch action, so both say the same thing. */
 export const FREE_POD_TAKEN = "Your free pod is in use. Add a card to create more.";
+/** Another no-card account already made a free pod from this network (lib/free-pod-network.ts). */
+export const FREE_POD_NETWORK_TAKEN =
+  "One free pod per person during early access. This network already has one. Contact support if this is a mistake.";
 
 /** The bulk update's result line, under the button (owner, 2026-11-12): what started, and — by name — each
  * pod the owner confirmed that did NOT start, with why. Short: ≤ 2 lines on a phone. */
