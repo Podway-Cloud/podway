@@ -69,25 +69,25 @@ async function onFreePath(userId: string, email: string, offer: string | null): 
 
 /** Before a launch: `blocked` (relay/disposable email, GitHub login < 7 days old or with no public activity) or `taken` (another account's
  * free pod on this network) refuses it; a non-null `hash` is recorded once the pod exists. */
-export async function freePodNetwork(userId: string, email: string, ip: string): Promise<{ blocked: boolean; taken: boolean; hash: string | null }> {
+export async function freePodNetwork(userId: string, email: string, ip: string): Promise<{ free: boolean; blocked: boolean; taken: boolean; hash: string | null }> {
   const meta = await accountMeta(userId);
-  if (!(await onFreePath(userId, email, meta.offer))) return { blocked: false, taken: false, hash: null };
+  if (!(await onFreePath(userId, email, meta.offer))) return { free: false, blocked: false, taken: false, hash: null };
   // Unknown GitHub age (older accounts, Google sign-in, API failure) fails open: auth logs the failure.
   const newGithub = !!meta.githubCreatedAt && Date.now() - meta.githubCreatedAt.getTime() < NEW_GITHUB_MS;
   // Aged bot logins have no public activity: 0 public repos AND 0 followers (unknown = allowed).
   const quietGithub = meta.githubPublicRepos === 0 && meta.githubFollowers === 0;
   if (isRelayEmail(email) || newGithub || quietGithub) {
     log.info("free_pod_account_blocked", { userId, relay: isRelayEmail(email), newGithub, quietGithub });
-    return { blocked: true, taken: false, hash: null };
+    return { free: true, blocked: true, taken: false, hash: null };
   }
   const hash = networkHash(ip);
-  if (!hash) return { blocked: false, taken: false, hash: null };
+  if (!hash) return { free: true, blocked: false, taken: false, hash: null };
   const [other] = await createAppDb()
     .select({ id: freePodNetworks.id })
     .from(freePodNetworks)
     .where(and(eq(freePodNetworks.ipHash, hash), ne(freePodNetworks.userId, userId), gt(freePodNetworks.createdAt, new Date(Date.now() - WINDOW_MS))))
     .limit(1);
-  return { blocked: false, taken: !!other, hash };
+  return { free: true, blocked: false, taken: !!other, hash };
 }
 
 export async function recordFreePodNetwork(hash: string, userId: string): Promise<void> {

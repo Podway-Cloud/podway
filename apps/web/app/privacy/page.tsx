@@ -6,7 +6,7 @@ export default function PrivacyPage() {
   return (
     <LegalDoc
       title="Privacy Policy"
-      updated="November 23, 2026"
+      updated="December 20, 2026"
       intro="How Podway collects, uses, and protects your information — written in plain language, and shaped by a product that is deliberately privacy-forward."
     >
       <h2>1. Who we are</h2>
@@ -102,7 +102,7 @@ export default function PrivacyPage() {
         <li><a href="https://www.anthropic.com/legal/privacy"><strong>Anthropic</strong></a> and <a href="https://openai.com/policies/privacy-policy"><strong>OpenAI</strong></a> — the coding agents (Claude / Codex) you run, generally on your own subscription/login.</li>
         <li><a href="https://openrouter.ai/privacy"><strong>OpenRouter</strong></a> — routes the text you type on our business page to an AI model (Anthropic Claude) to write your employment agreement (United States).</li>
         <li><a href="https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement"><strong>GitHub</strong></a> — sign-in (OAuth) and, if you connect a repo, cloning it into your pod.</li>
-        <li><a href="https://www.cloudflare.com/privacypolicy/"><strong>Cloudflare</strong></a> — only if you connect your Cloudflare account for a custom domain: we add the domain&rsquo;s DNS records there.</li>
+        <li><a href="https://www.cloudflare.com/privacypolicy/"><strong>Cloudflare</strong></a> — Turnstile, the bot check on the sign-in page: it sees your IP address and browser signals to tell people from bots (United States). And if you connect your Cloudflare account for a custom domain, we add the domain&rsquo;s DNS records there.</li>
         <li><a href="https://jina.ai/legal/"><strong>Jina AI</strong></a> — when an AI agent on your pod reads a web page with Podway&rsquo;s fetch tool and the direct read fails, the page&rsquo;s address can be sent to Jina&rsquo;s reader service.</li>
         <li><a href="https://telegram.org/privacy"><strong>Telegram</strong></a> — our internal alerts: we get a message with a new account&rsquo;s name and email.</li>
       </ul>

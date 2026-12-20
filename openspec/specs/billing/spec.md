@@ -342,6 +342,37 @@ is attached (sign-up or link) and stored on the user (`github_created_at`, `gith
 - **WHEN** a no-card account whose 2-month-old GitHub login has 0 public repos and 0 followers creates a pod
 - **THEN** it is refused; one repo or one follower, or unknown counts, and it is created
 
+### Requirement: A risky free pod is held for an admin
+
+On cloud with billing on (owner, 2026-12-20), a free-path launch (the same exemptions as one-free-pod-per-network)
+that passed the hard refusals above SHALL be scored, server-side in the launch action, as a sum of weighted
+signals (one place: `RISK_WEIGHTS` / `RISK_THRESHOLD` in `lib/free-pod-risk.ts`): a generated name (account name
+or email local part is letters then 2–4 digits) +2, relay/private mail incl. proton.me +2, GitHub login younger
+than 90 days +2, GitHub 0 followers +1, ≥ 2 sign-ups from the same hashed network in 24 h (session IPs, compared
+as peppered hashes) +2, ≥ 5 no-card sign-ups in the last hour +1, the farm's favourite apps (uptime-kuma,
+open-webui) +1. At the threshold (5) the pod SHALL NOT be created: the request (env, name, size, agents,
+lifecycle, ref — never secrets, an API key or a repo token) is stored as a hold (`free_pod_holds`), the launch
+returns "We're checking new accounts by hand right now. Your pod will start once we've had a look — usually
+within a few hours." (no card wording), and one ops Telegram alert carries the account, app, score breakdown and
+the admin link `/admin/users/<id>`. A repeat launch while held returns the same message without a new alert. On
+that admin page an admin approves (the pod is created for the user with the stored request and its network is
+recorded) or denies (later free launches are refused with the account message); the decision is claimed
+atomically so a double click creates one pod, a failed launch reopens the hold, and an account approved once
+is not scored again. The action is `requireAdmin`-gated. Calibrated on prod 13–20 Dec 2026: all 37 farm
+accounts held, 20 of 426 other no-card sign-ups (4.7%) would have been.
+
+#### Scenario: A farm-like account
+- **WHEN** a no-card account named `emmawhite998` on proton.me, with a 6-week-old GitHub login and 0 followers, creates an Open WebUI pod
+- **THEN** no pod is created, it sees the held message, and ops gets one alert with an admin link
+
+#### Scenario: A real-like account
+- **WHEN** "Jane Doe" on gmail.com with a 5-year-old GitHub login and followers creates the same pod
+- **THEN** it is created
+
+#### Scenario: Admin approves
+- **WHEN** an admin approves the hold
+- **THEN** the pod is created for the user with the requested name and size, once
+
 ### Requirement: The signup-credit figure has a single source of truth
 
 The advertised signup-credit dollar figure and the amount actually granted SHALL derive from one

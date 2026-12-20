@@ -4,7 +4,7 @@ import { redirect } from "next/navigation";
 import { createAppDb } from "@podway/db";
 import SignInForm from "@/components/signin-form";
 import { getCurrentUser, editionOss } from "@/lib/session";
-import { ownerCredentialExists, resolveOwnerEmail, isPasskeyEnabled } from "@/lib/auth-config";
+import { ownerCredentialExists, resolveOwnerEmail, isPasskeyEnabled, turnstileSiteKey } from "@/lib/auth-config";
 import { resolveSignInCallback } from "@/lib/signin-callback";
 import { freeSetupNote } from "@/lib/free-setup-note";
 import styles from "./signin.module.css";
@@ -72,6 +72,7 @@ export default async function SignIn({
               passkey={isPasskeyEnabled()}
               setupNote={oss ? undefined : await freeSetupNote(safeNext)}
               authError={oss ? undefined : error}
+              turnstileSiteKey={turnstileSiteKey() ?? undefined}
             />
           </div>
         </div>

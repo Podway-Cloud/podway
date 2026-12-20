@@ -23,6 +23,26 @@ Podway SHALL NOT store passwords (cloud). Cloud auth counts as configured when a
 - **WHEN** a previously-linked GitHub account signs in again
 - **THEN** the same Podway user SHALL be resolved (no duplicate user), with a new session
 
+### Requirement: Sign-in passes a Cloudflare Turnstile check
+
+On cloud, when both `TURNSTILE_SITE_KEY` and `TURNSTILE_SECRET_KEY` are set (owner, 2026-12-20; a bot farm
+signed up every ~10 minutes), the sign-in page SHALL render a Cloudflare Turnstile widget (managed,
+`interaction-only`: invisible unless Cloudflare wants a click) and send its single-use token as
+`x-captcha-response` with the GitHub/Google and passkey sign-ins. The server (better-auth's captcha plugin,
+endpoints `/sign-in/social` and `/passkey/verify-authentication`) SHALL verify the token with Cloudflare's
+siteverify BEFORE starting the social sign-in, so a direct call to the auth endpoint without a valid token gets
+no OAuth state and creates no account. Without both keys, and always on self-host, there is no widget and no
+check. Email+password (e2e test login, the self-host owner) is not gated. The sign-in page is the one place
+`/start`'s "Sign in and create" step sends visitors, so it is covered too.
+
+#### Scenario: A bot calls the sign-in endpoint directly
+- **WHEN** `POST /api/auth/sign-in/social` arrives with no token, or one siteverify rejects
+- **THEN** it is refused (400 / 403) and no sign-in starts
+
+#### Scenario: A person signs in
+- **WHEN** the widget's token is valid
+- **THEN** the GitHub/Google sign-in starts as before
+
 ### Requirement: One account per verified email across GitHub and Google
 
 A sign-in with a provider the user has not used before SHALL land on their EXISTING Podway user when

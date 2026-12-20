@@ -88,6 +88,21 @@ describe("one free pod per network", () => {
     expect(await launch("c")).toBe("refused"); // the gate is still live for a plain no-card account
   }, 60_000);
 
+  it("exempt accounts are off the free path, so the risk score never runs for them (free: false)", async () => {
+    const { mod } = await setup();
+    const free = async (id: string) => (await mod.freePodNetwork(id, `${id}@example.com`, IP)).free;
+    for (const id of ["carded", "creator", "restored", "admin"]) expect(await free(id), id).toBe(false);
+    expect(await free("a")).toBe(true);
+    getAccount.mockResolvedValue({ hasCard: false, creditCents: 500 });
+    expect(await free("b")).toBe(false);
+    getAccount.mockResolvedValue({ hasCard: false, creditCents: 0 });
+    editionOss.mockReturnValue(true);
+    expect(await free("b")).toBe(false);
+    editionOss.mockReturnValue(false);
+    stripeConfigured.mockReturnValue(false);
+    expect(await free("b")).toBe(false);
+  }, 60_000);
+
   it("an unknown IP never gates (no shared 'unknown' bucket)", async () => {
     const { launch } = await setup();
     expect(await launch("a", "unknown")).toBe("ok");
@@ -200,12 +215,27 @@ describe("the launch action uses the gate", () => {
     expect(src.indexOf("getPodService().launchPod(")).toBeGreaterThan(refuse);
   });
 
+  it("the held message has the owner's wording and never mentions a card", async () => {
+    const { FREE_POD_HELD } = await import("@/lib/pod-copy");
+    expect(FREE_POD_HELD).toBe("We're checking new accounts by hand right now. Your pod will start once we've had a look — usually within a few hours.");
+    expect(FREE_POD_HELD).not.toMatch(/card/i);
+  });
+
   it("checks the visitor IP before launching and records the hash after", async () => {
     const { readFileSync } = await import("node:fs");
     const src = readFileSync(join(process.cwd(), "lib/actions.ts"), "utf8");
-    const check = src.indexOf("freePodNetwork(user.id, user.email, clientIp(await headers()))");
+    const ip = src.indexOf("const ip = clientIp(await headers())");
+    const check = src.indexOf("freePodNetwork(user.id, user.email, ip)");
     const refuse = src.indexOf("if (network.taken) return { error: FREE_POD_NETWORK_TAKEN }");
+    // The risk hold (free-pod-risk.ts) runs on the free path only, after the hard refusals, before the launch.
+    const hold = src.indexOf("if (network.free) {");
+    const held = src.indexOf('if (held === "held") return { error: FREE_POD_HELD }');
     const launch = src.indexOf("getPodService().launchPod(");
+    expect(ip).toBeGreaterThan(0);
+    expect(check).toBeGreaterThan(ip);
+    expect(hold).toBeGreaterThan(refuse);
+    expect(held).toBeGreaterThan(hold);
+    expect(launch).toBeGreaterThan(held);
     const record = src.indexOf("recordFreePodNetwork(network.hash, user.id)");
     expect(check).toBeGreaterThan(0);
     expect(refuse).toBeGreaterThan(check);

@@ -32,6 +32,9 @@ export const FREE_POD_TAKEN = "Your free pod is in use. Add a card to create mor
 export const FREE_POD_NETWORK_TAKEN =
   "One free pod per person during early access. This network already has one. Contact support if this is a mistake.";
 /** A relay/disposable email or a GitHub login < 7 days old gets no free pod (lib/free-pod-network.ts). */
+/** A free pod whose risk score reached the threshold waits for an admin (lib/free-pod-risk.ts). No card wording. */
+export const FREE_POD_HELD =
+  "We're checking new accounts by hand right now. Your pod will start once we've had a look — usually within a few hours.";
 export const FREE_POD_ACCOUNT_BLOCKED = "Free pods aren't available for this account yet. Contact support and we'll help.";
 
 /** The bulk update's result line, under the button (owner, 2026-11-12): what started, and — by name — each

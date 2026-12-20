@@ -10,6 +10,8 @@ import { listPods, parsePodQuery } from "@/lib/admin-pod-list";
 import { FREE_POD_OFFERS } from "@podway/shared";
 import AdminGrantCredit from "@/components/admin-grant-credit";
 import { creditGrantEnabled } from "@/lib/admin-billing";
+import AdminFreePodHold from "@/components/admin-free-pod-hold";
+import { openFreePodHold } from "@/lib/free-pod-risk";
 
 export const dynamic = "force-dynamic";
 export const metadata = { title: "User" };
@@ -32,7 +34,7 @@ export default async function AdminUserPage({
   const u = (await listUsersDetailed()).find((x) => x.id === id);
   if (!u) notFound();
   const query = parsePodQuery({ sort: sp.sort, dir: sp.dir });
-  const [fleet, acct] = await Promise.all([getFleet(), getBillingService().getAccount(id).catch(() => null)]);
+  const [fleet, acct, hold] = await Promise.all([getFleet(), getBillingService().getAccount(id).catch(() => null), openFreePodHold(id)]);
   const pods = fleet.pods.filter((p) => p.pod.ownerId === id);
   const podRows = listPods(await loadPodRows(pods), query).rows;
   const offer = u.freeOffer && Object.hasOwn(FREE_POD_OFFERS, u.freeOffer) ? FREE_POD_OFFERS[u.freeOffer] : null;
@@ -93,6 +95,13 @@ export default async function AdminUserPage({
           </div>
         ))}
       </dl>
+
+      {hold && (
+        <section aria-label="Free pod held" className="flex flex-col gap-1.5 rounded-xl border border-warning/40 px-3 py-2.5">
+          <h2 className="text-[13px] font-semibold text-warning">Free pod held for review</h2>
+          <AdminFreePodHold holdId={hold.id} app={hold.environmentName} score={hold.score} signals={hold.signals} />
+        </section>
+      )}
 
       <section aria-label="Add credit" className="flex flex-col gap-1.5">
         <h2 className="text-[13px] font-semibold">Add credit</h2>

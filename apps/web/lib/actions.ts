@@ -15,8 +15,9 @@ import { parseGithubRepo } from "./github-link";
 import { syncOwnerBilling } from "./billing-sync";
 import { DEFAULT_POD_SIZE, maxSize, type PodSize } from "@podway/shared/tiers";
 import { accountRamCapGb, freePodTaken } from "@/lib/account-limits";
-import { FREE_POD_ACCOUNT_BLOCKED, FREE_POD_NETWORK_TAKEN, FREE_POD_TAKEN } from "@/lib/pod-copy";
+import { FREE_POD_ACCOUNT_BLOCKED, FREE_POD_HELD, FREE_POD_NETWORK_TAKEN, FREE_POD_TAKEN } from "@/lib/pod-copy";
 import { freePodNetwork, recordFreePodNetwork } from "@/lib/free-pod-network";
+import { freePodHold } from "@/lib/free-pod-risk";
 import { clientIp } from "@/lib/rate-limit";
 import { getConnectionToken } from "./github-connect";
 import { kickoffBrief } from "./landing-agreement";
@@ -388,9 +389,17 @@ export async function launchPod(
     // attributed account creates is tied back to a source, not just the very first one. Cloud only.
     const ref = editionOss() ? null : (sanitizeRef(config?.ref) ?? (await getAccountRef(user.id)));
     if (await freePodTaken(user.id, user.email)) return { error: FREE_POD_TAKEN };
-    const network = await freePodNetwork(user.id, user.email, clientIp(await headers()));
+    const ip = clientIp(await headers());
+    const network = await freePodNetwork(user.id, user.email, ip);
     if (network.blocked) return { error: FREE_POD_ACCOUNT_BLOCKED };
     if (network.taken) return { error: FREE_POD_NETWORK_TAKEN };
+    // Risk score (free path only): a risky free pod is held for an admin instead of created.
+    const size = (detail?.minSize ? maxSize((config?.size as PodSize) ?? detail.minSize, detail.minSize) : config?.size) as string | undefined;
+    if (network.free) {
+      const held = await freePodHold(user, environmentName, { name: config?.name, size, agents: config?.agents, lifecycle: config?.lifecycle, ref: ref ?? undefined }, ip);
+      if (held === "denied") return { error: FREE_POD_ACCOUNT_BLOCKED };
+      if (held === "held") return { error: FREE_POD_HELD };
+    }
     const agreementId = editionOss() ? null : agreementIdFrom(config?.agreementId);
     const signed = agreementId ? await getLandingAgreement(agreementId).catch(() => null) : null;
     // Never log secret values — pass only the keys if we ever need to trace.
@@ -401,9 +410,7 @@ export async function launchPod(
       // Floor the size to the env's minimum server-side (defense-in-depth: a below-floor POST bypasses
       // the picker). An app + DB stack won't run below its declared floor. When no size is chosen, an
       // env with a minSize defaults TO that minSize (its right-size), not the generic Medium.
-      size: (detail?.minSize
-        ? maxSize((config?.size as PodSize) ?? detail.minSize, detail.minSize)
-        : config?.size) as never,
+      size: size as never,
       // Self-host only: honored for `local` pods, ignored for cloud tiers (service enforces).
       cpus: editionOss() ? config?.cpus : undefined,
       memoryMb: editionOss() ? config?.memoryMb : undefined,

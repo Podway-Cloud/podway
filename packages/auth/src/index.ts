@@ -1,6 +1,7 @@
 import { betterAuth } from "better-auth";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
 import { passkey, getAuthenticatorName } from "@better-auth/passkey";
+import { captcha } from "better-auth/plugins";
 import { createNeonDb, createAppDb, schema, eq } from "@podway/db";
 import { notifySignup, sendNewAccountEmail } from "./notify.js";
 
@@ -30,6 +31,9 @@ export interface AuthEnv {
   /** "oss" ⇒ the self-host edition: email+password login (no GitHub OAuth). */
   PODWAY_EDITION?: string;
   /** "1" restores the cloud sign-up approval queue (default: open sign-up). */
+  /** Cloudflare Turnstile (bot defense, 2026-12-20). Both set ⇒ sign-in needs a verified challenge. */
+  TURNSTILE_SITE_KEY?: string;
+  TURNSTILE_SECRET_KEY?: string;
 }
 
 export type Auth = ReturnType<typeof createAuth>;
@@ -86,6 +90,21 @@ export function isPasskeyEnabled(env: AuthEnv = process.env as AuthEnv): boolean
   }
 }
 
+/**
+ * Cloudflare Turnstile on sign-in (bot defense, owner 2026-12-20): a bot farm made an account every ~10 minutes.
+ * The browser solves an (often invisible) challenge and sends its token as `x-captcha-response`; better-auth's
+ * captcha plugin verifies it with Cloudflare's siteverify BEFORE the social sign-in starts (no state ⇒ no OAuth
+ * callback ⇒ no account) and before a passkey sign-in completes. Cloud only, and inert until both keys are set.
+ * Returns the public site key the sign-in page renders the widget with, or null when off.
+ */
+export function turnstileSiteKey(env: AuthEnv = process.env as AuthEnv): string | null {
+  if (isOssEdition(env) || !env.TURNSTILE_SITE_KEY || !env.TURNSTILE_SECRET_KEY) return null;
+  return env.TURNSTILE_SITE_KEY;
+}
+
+/** The sign-in endpoints Turnstile guards. Email+password (e2e test login, the OSS owner) is not one. */
+export const TURNSTILE_ENDPOINTS = ["/sign-in/social", "/passkey/verify-authentication"];
+
 export function createAuth(env: AuthEnv) {
   const testLogin = isTestLoginEnabled(env);
   const oss = isOssEdition(env);
@@ -127,7 +146,7 @@ export function createAuth(env: AuthEnv) {
   // blank, 2026-10-08). Fly-Client-IP is the single client IP, set by Fly's edge (a client can't forge it).
   // Not for self-host: there nothing strips a forged Fly-Client-IP header.
   if (!oss) advanced.ipAddress = { ipAddressHeaders: ["fly-client-ip", "x-forwarded-for"] };
-  const plugins = isPasskeyEnabled(env)
+  const passkeyPlugins = isPasskeyEnabled(env)
     ? [
         passkey({
           rpName: "Podway",
@@ -153,6 +172,10 @@ export function createAuth(env: AuthEnv) {
         }),
       ]
     : [];
+  const turnstile = turnstileSiteKey(env)
+    ? [captcha({ provider: "cloudflare-turnstile", secretKey: env.TURNSTILE_SECRET_KEY as string, endpoints: TURNSTILE_ENDPOINTS })]
+    : [];
+  const plugins = [...passkeyPlugins, ...turnstile];
   return betterAuth({
     database: drizzleAdapter(db, { provider: "pg", schema }),
     plugins,

@@ -1206,3 +1206,24 @@ export const freePodNetworks = pgTable(
   },
   (t) => [index("free_pod_networks_ip_idx").on(t.ipHash, t.createdAt)],
 );
+
+/** A held free pod (owner, 2026-12-20): the launch's risk score reached the threshold (apps/web/lib/free-pod-risk.ts),
+ * so the pod was not created. `config` is the launch request minus secrets and keys; an admin approves (the pod is
+ * created then, `pod_id` set) or denies from /admin/users/<id>. Cloud only. */
+export const freePodHolds = pgTable(
+  "free_pod_holds",
+  {
+    id: serial("id").primaryKey(),
+    userId: text("user_id").notNull().references(() => user.id, { onDelete: "cascade" }),
+    environmentName: text("environment_name").notNull(),
+    config: jsonb("config").$type<{ name?: string; size?: string; agents?: string[]; lifecycle?: string; ref?: string }>().notNull(),
+    ipHash: text("ip_hash"),
+    score: integer("score").notNull(),
+    signals: jsonb("signals").$type<Record<string, number>>().notNull(),
+    status: text("status").$type<"held" | "approved" | "denied">().notNull().default("held"),
+    podId: text("pod_id"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    decidedAt: timestamp("decided_at"),
+  },
+  (t) => [index("free_pod_holds_user_idx").on(t.userId, t.status)],
+);
