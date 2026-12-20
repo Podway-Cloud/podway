@@ -47,6 +47,8 @@ export const RELAY_EMAIL_DOMAINS = [
   "anonaddy.com", "anonaddy.me", "addy.io",
   "mailinator.com", "guerrillamail.com", "sharklasers.com", "10minutemail.com", "temp-mail.org",
   "yopmail.com", "maildrop.cc", "trashmail.com", "dispostable.com", "getnada.com", "tinkmail.me",
+  // Real ISP mail, but the bot farm used it (owner accepts blocking rare real users; support helps).
+  "freenet.de", "freenet-mail.de",
 ];
 
 export function isRelayEmail(email: string): boolean {
@@ -65,15 +67,17 @@ async function onFreePath(userId: string, email: string, offer: string | null): 
   return !billing.hasCard && billing.creditCents <= 0;
 }
 
-/** Before a launch: `blocked` (relay/disposable email, GitHub login < 7 days old) or `taken` (another account's
+/** Before a launch: `blocked` (relay/disposable email, GitHub login < 7 days old or with no public activity) or `taken` (another account's
  * free pod on this network) refuses it; a non-null `hash` is recorded once the pod exists. */
 export async function freePodNetwork(userId: string, email: string, ip: string): Promise<{ blocked: boolean; taken: boolean; hash: string | null }> {
   const meta = await accountMeta(userId);
   if (!(await onFreePath(userId, email, meta.offer))) return { blocked: false, taken: false, hash: null };
   // Unknown GitHub age (older accounts, Google sign-in, API failure) fails open: auth logs the failure.
   const newGithub = !!meta.githubCreatedAt && Date.now() - meta.githubCreatedAt.getTime() < NEW_GITHUB_MS;
-  if (isRelayEmail(email) || newGithub) {
-    log.info("free_pod_account_blocked", { userId, relay: isRelayEmail(email), newGithub });
+  // Aged bot logins have no public activity: 0 public repos AND 0 followers (unknown = allowed).
+  const quietGithub = meta.githubPublicRepos === 0 && meta.githubFollowers === 0;
+  if (isRelayEmail(email) || newGithub || quietGithub) {
+    log.info("free_pod_account_blocked", { userId, relay: isRelayEmail(email), newGithub, quietGithub });
     return { blocked: true, taken: false, hash: null };
   }
   const hash = networkHash(ip);

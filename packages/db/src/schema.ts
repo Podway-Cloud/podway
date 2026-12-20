@@ -54,6 +54,9 @@ export const user = pgTable("user", {
   /** When the account's GitHub login was created (GitHub /user created_at), stamped at GitHub sign-up. Null =
    * unknown (older accounts, Google, or GitHub didn't say). A GitHub account < 7 days old gets no free pod. */
   githubCreatedAt: timestamp("github_created_at"),
+  /** GitHub /user public_repos and followers at the same lookup; both 0 = no public activity, no free pod. */
+  githubPublicRepos: integer("github_public_repos"),
+  githubFollowers: integer("github_followers"),
   /** "Update idle pods automatically at night": the owner's IANA timezone when ON, null = off. */
   nightUpdateTz: text("night_update_tz"),
   /** Night auto-update is ON unless the owner switched it off (default on, owner 2026-10-15). */

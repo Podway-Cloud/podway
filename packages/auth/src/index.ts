@@ -208,9 +208,14 @@ export function createAuth(env: AuthEnv) {
                 headers: { authorization: `Bearer ${acc.accessToken}`, "user-agent": "podway" },
                 signal: AbortSignal.timeout(5000),
               });
-              const at = new Date(((await res.json()) as { created_at?: string }).created_at ?? "");
+              const gh = (await res.json()) as { created_at?: string; public_repos?: unknown; followers?: unknown };
+              const at = new Date(gh.created_at ?? "");
               if (isNaN(at.getTime())) throw new Error(`no created_at (HTTP ${res.status})`);
-              await db.update(schema.user).set({ githubCreatedAt: at }).where(eq(schema.user.id, acc.userId));
+              const num = (v: unknown) => (typeof v === "number" ? v : null);
+              await db
+                .update(schema.user)
+                .set({ githubCreatedAt: at, githubPublicRepos: num(gh.public_repos), githubFollowers: num(gh.followers) })
+                .where(eq(schema.user.id, acc.userId));
             } catch (err) {
               console.warn("[auth] github_created_at unknown", acc.userId, String(err));
             }

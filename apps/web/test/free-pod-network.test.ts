@@ -117,15 +117,21 @@ describe("no free pod for a relay/disposable email or a new GitHub login (bot fa
   it("matches relay and disposable domains case-insensitively, subdomains included, and nothing else", async () => {
     const { isRelayEmail } = await import("@/lib/free-pod-network");
     for (const e of ["noahbrown3492@duck.com", "x@DUCK.COM", "a@mozmail.com", "a@relay.firefox.com", "a@privaterelay.appleid.com",
-      "a@simplelogin.io", "a@aleeas.com", "a@slmail.me", "a@bob.anonaddy.com", "a@addy.io", "a@yopmail.com", "a@mailinator.com", "a@tinkmail.me"])
+      "a@simplelogin.io", "a@aleeas.com", "a@slmail.me", "a@bob.anonaddy.com", "a@addy.io", "a@yopmail.com", "a@mailinator.com", "a@tinkmail.me", "clara6984@freenet.de", "a@Freenet-Mail.de"])
       expect(isRelayEmail(e), e).toBe(true);
-    for (const e of ["a@gmail.com", "a@freenet.de", "a@duckduck.com", "a@notduck.com", "duck.com@gmail.com", "a@example.com"]) expect(isRelayEmail(e), e).toBe(false);
+    for (const e of ["a@gmail.com", "a@notfreenet.de", "a@duckduck.com", "a@notduck.com", "duck.com@gmail.com", "a@example.com"]) expect(isRelayEmail(e), e).toBe(false);
   });
 
   /** A no-card launch for a fresh account with this email and GitHub created_at. */
-  async function launchAs(email: string, githubCreatedAt: Date | null, freeOffer: string | null = null, ip = IP) {
+  async function launchAs(
+    email: string,
+    githubCreatedAt: Date | null,
+    freeOffer: string | null = null,
+    ip = IP,
+    activity: { githubPublicRepos?: number | null; githubFollowers?: number | null } = {},
+  ) {
     const { app, db, mod } = await setup();
-    await app.insert(db.user).values({ id: "x", name: "x", email, githubCreatedAt, freeOffer });
+    await app.insert(db.user).values({ id: "x", name: "x", email, githubCreatedAt, freeOffer, ...activity });
     const net = await mod.freePodNetwork("x", email, ip);
     return net.blocked ? "blocked" : net.taken ? "refused" : "ok";
   }
@@ -141,6 +147,16 @@ describe("no free pod for a relay/disposable email or a new GitHub login (bot fa
     expect(await launchAs("new@gmail.com", new Date(Date.now() - 2 * DAY))).toBe("blocked");
     expect(await launchAs("old@gmail.com", new Date(Date.now() - 8 * DAY))).toBe("ok");
     expect(await launchAs("unknown@gmail.com", null)).toBe("ok");
+  }, 60_000);
+
+  it("blocks an aged GitHub login with 0 public repos AND 0 followers; any activity or unknown is fine", async () => {
+    const aged = new Date(Date.now() - 60 * DAY);
+    expect(await launchAs("q@gmail.com", aged, null, IP, { githubPublicRepos: 0, githubFollowers: 0 })).toBe("blocked");
+    expect(await launchAs("q@gmail.com", aged, null, IP, { githubPublicRepos: 1, githubFollowers: 0 })).toBe("ok");
+    expect(await launchAs("q@gmail.com", aged, null, IP, { githubPublicRepos: 0, githubFollowers: 3 })).toBe("ok");
+    expect(await launchAs("q@gmail.com", aged, null, IP, { githubPublicRepos: null, githubFollowers: null })).toBe("ok");
+    getAccount.mockResolvedValue({ hasCard: true, creditCents: 0 }); // same exemptions
+    expect(await launchAs("q@gmail.com", aged, null, IP, { githubPublicRepos: 0, githubFollowers: 0 })).toBe("ok");
   }, 60_000);
 
   it("exempt: card, credit, creator/support-restored offer, admin, self-host, billing off", async () => {

@@ -673,6 +673,13 @@
       "when": 1792000023000,
       "tag": "0095_user_github_created_at",
       "breakpoints": true
+    },
+    {
+      "idx": 96,
+      "version": "7",
+      "when": 1792000024000,
+      "tag": "0096_user_github_activity",
+      "breakpoints": true
     }
   ]
 }

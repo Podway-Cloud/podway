@@ -317,16 +317,18 @@ Shared networks (offices, carrier NAT) can refuse a second real person; support 
 - **WHEN** an account on that network has a card or credit, or a creator or support-restored offer
 - **THEN** its pod is created normally and nothing is recorded for it
 
-### Requirement: No free pod for relay emails or new GitHub logins
+### Requirement: No free pod for relay emails or new or inactive GitHub logins
 
 On cloud with billing on (owner, 2026-12-20; a bot farm made 24 GitHub accounts on @duck.com relays from
 rotating IPs), a no-card, no-credit account's pod SHALL be refused, server-side in the launch action, with
 "Free pods aren't available for this account yet. Contact support and we'll help." when its email is on a
 privacy-relay or disposable domain (one list, `RELAY_EMAIL_DOMAINS` in `lib/free-pod-network.ts`, matched
-case-insensitively including subdomains), or its GitHub login is younger than 7 days. The GitHub login's
-`created_at` SHALL be read from GitHub's `/user` when a GitHub account is attached (sign-up or link) and
-stored on the user (`github_created_at`); unknown (older accounts, Google-only, an API failure, logged) is
-allowed. The exemptions are the same as one-free-pod-per-network, except an unknown IP does not exempt.
+case-insensitively including subdomains; it includes freenet.de / freenet-mail.de, a real ISP the farm used,
+accepting that rare real users go through support), or its GitHub login is younger than 7 days, or its GitHub
+login has no public activity (0 public repos AND 0 followers; the farm also uses aged logins). The GitHub
+login's `created_at`, `public_repos` and `followers` SHALL be read from GitHub's `/user` when a GitHub account
+is attached (sign-up or link) and stored on the user (`github_created_at`, `github_public_repos`,
+`github_followers`); unknown (older accounts, Google-only, an API failure, logged) is allowed. The exemptions are the same as one-free-pod-per-network, except an unknown IP does not exempt.
 
 #### Scenario: A relay email
 - **WHEN** a no-card account whose email is `…@duck.com` creates a pod
@@ -335,6 +337,10 @@ allowed. The exemptions are the same as one-free-pod-per-network, except an unkn
 #### Scenario: A new GitHub login
 - **WHEN** a no-card account whose GitHub login was created 2 days ago creates a pod
 - **THEN** it is refused; at 8 days, or when the age is unknown, it is created
+
+#### Scenario: An aged GitHub login with no public activity
+- **WHEN** a no-card account whose 2-month-old GitHub login has 0 public repos and 0 followers creates a pod
+- **THEN** it is refused; one repo or one follower, or unknown counts, and it is created
 
 ### Requirement: The signup-credit figure has a single source of truth
 
