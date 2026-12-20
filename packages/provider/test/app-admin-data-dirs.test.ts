@@ -149,3 +149,29 @@ describe("app-admin mongo adapter", () => {
     }
   });
 });
+
+/** DB_EXTRA_NAMES (Formbricks: SpiceDB's permission graph lives in its own `spicedb` database on the same
+ * Postgres): a snapshot dumps every listed database next to db.dump, and a restore rebuilds and loads each,
+ * so the graph rolls back WITH the app's data instead of staying on the failed release's state. */
+describe("app-admin postgres extra databases", () => {
+  it("snapshot dumps DB_NAME and each DB_EXTRA_NAMES database; restore rebuilds both", () => {
+    const t = setup("DB_TYPE=postgres\nDB_SERVICE=postgres\nDB_USER=postgres\nDB_NAME=formbricks\nDB_EXTRA_NAMES=spicedb\n");
+    try {
+      t.run(["snapshot"]);
+      const [snap] = t.snaps();
+      expect(readdirSync(snap).sort()).toEqual(["db-spicedb.dump", "db.dump", "env"]);
+      expect(t.dockerLog()).toContain("docker compose exec -T postgres pg_dump -U postgres -Fc formbricks");
+      expect(t.dockerLog()).toContain("docker compose exec -T postgres pg_dump -U postgres -Fc spicedb");
+      expect(t.run(["restore", snap])).toMatch(/RESTORED healthy/);
+      const lines = t.dockerLog().split("\n");
+      for (const db of ["formbricks", "spicedb"]) {
+        const drop = lines.findIndex((l) => l.includes(`drop database if exists "${db}"`));
+        const load = lines.findIndex((l) => l.includes(`pg_restore -U postgres -d ${db} `));
+        expect(drop).toBeGreaterThanOrEqual(0);
+        expect(load).toBeGreaterThan(drop);
+      }
+    } finally {
+      t.done();
+    }
+  });
+});

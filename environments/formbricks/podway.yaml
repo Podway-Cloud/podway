@@ -1,0 +1,149 @@
+apiVersion: podway/v0
+name: formbricks
+
+# APP (the "Apps" tab): a self-hosted OSS app Podway DEPLOYS and KEEPS UPDATED for the user. The pod
+# runs the app with `docker compose` (Docker is baked into the cloud pod-base image); the agent is its
+# always-on admin. Hand-written env from upstream's docker/docker-compose.yml (Formbricks 6.3.1).
+# LICENSE: AGPL-3.0 core (the official image runs unmodified); Enterprise features need Formbricks' own
+# license key, which we never set.
+# minSize m, measured 2026-12-20 by app-smoke at 4 GiB (box-1): 1576 MB used idle, no swap, mem-PSI 0.3; full smoke
+# PASS. Small (2 GB) would run at ~80% before the first survey, so Medium. ~1.8 GB of images: first deploy is slow.
+kind: app
+minSize: m
+
+metadata:
+  title: "Formbricks"
+  # Short line adapted from the project's own README (https://github.com/formbricks/formbricks).
+  description: "Surveys and forms you host yourself: an open-source Typeform and Qualtrics alternative."
+  descriptionLong: >-
+    Formbricks builds surveys and forms: link surveys you share anywhere, website pop-ups and in-app surveys, with logic, hidden fields and a results dashboard. Responses stay on your pod. On Podway the admin account is created for you and nobody else can sign up; you invite your team. There is no email on the pod, so people join by invite link and email follow-ups stay off until you add your own SMTP. Respondents need to reach your address, so share surveys once the pod's address is public or you add a custom domain.
+  # Official mark (selfh.st/icons formbricks.svg).
+  logo: formbricks.svg
+  author: podway
+  sourceUrl: https://github.com/formbricks/formbricks
+  siteUrl: https://formbricks.com
+  tags: [forms, surveys, feedback, oss]
+
+base:
+  devcontainer: .devcontainer/devcontainer.json
+
+agents: [claude-code, codex]
+shared: [universal]
+
+# First-party, trusted env: the agent runs docker compose + the maintenance engine unprompted.
+permissions:
+  mode: bypassPermissions
+
+network:
+  policy: full
+
+lifecycle: always-on
+
+# Owner-only until the owner chooses: respondents need the address to be public (or a custom domain).
+preview: private
+
+# ADMIN_PASSWORD: Podway makes it at pod creation (Secrets tab). A fresh Formbricks gives the first admin
+# account to whoever signs up first; here that sign-up needs SETUP_TOKEN, and setup uses it at once to make
+# the owner. A pod without the secret gets a local random one in .env.
+secrets:
+  - key: ADMIN_PASSWORD
+    description: "Formbricks sign-in password (email: admin@example.com). Change it in Formbricks after you sign in."
+    generate: true
+    signIn: { user: admin@example.com }
+
+# Every other key is GENERATED once per pod into ~/work/.env, so it survives every restart and upgrade.
+# WEBAPP_URL (the pod's preview URL) is Formbricks' address, used in survey links and sign-in cookies.
+setup:
+  - >-
+    if [ ! -f .env ]; then
+    printf 'FORMBRICKS_IMAGE=%s\nADMIN_PASSWORD=%s\nDB_PASSWORD=%s\nBETTER_AUTH_SECRET=%s\nENCRYPTION_KEY=%s\nCRON_SECRET=%s\nHUB_API_KEY=%s\nCUBEJS_API_SECRET=%s\nAUTHZED_TOKEN=%s\nSETUP_TOKEN=%s\nWEBAPP_URL=%s\n' "ghcr.io/formbricks/formbricks:6.3.1" "${ADMIN_PASSWORD:-$(openssl rand -hex 12)}" "$(openssl rand -hex 24)" "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" "$(openssl rand -hex 24)" "$(U=$(podway preview 2>/dev/null | grep -o 'https://[^ )]*' | head -1); U="${U%/}"; echo "${U:-http://localhost:3000}")" > .env;
+    chmod 600 .env; fi
+  - chmod +x bin/app-admin.sh
+  - APP_ADMIN_DIR="$PWD" bin/app-admin.sh deploy
+  # Make the owner before anyone can reach the fresh-instance sign-up: the app's own sign-up endpoint with
+  # SETUP_TOKEN (same-origin headers, as the browser form sends; the endpoint refuses cross-origin calls). Formbricks' password rule (an upper-case letter and a digit) refuses Podway's generated
+  # hex password, so the sign-up gets a throwaway one and the stored bcrypt hash is then set to
+  # ADMIN_PASSWORD (Postgres pgcrypto, computed in the server's maintenance database). A real sign-in with
+  # ADMIN_PASSWORD proves it, and there must be exactly one user. Otherwise the app is stopped. The
+  # password goes in on stdin, never on a command line.
+  - >-
+    PW="$(sed -n 's/^ADMIN_PASSWORD=//p' .env)"; TOK="$(sed -n 's/^SETUP_TOKEN=//p' .env)"; URL="$(sed -n 's/^WEBAPP_URL=//p' .env)"; E=admin@example.com;
+    sql() { docker compose -p formbricks exec -T postgres psql -U postgres -v ON_ERROR_STOP=1 -tA "$@"; };
+    users() { sql -d formbricks -c 'select count(*) from "User"' </dev/null | tr -d '[:space:]'; };
+    [ -n "$PW" ] && [ -n "$TOK" ] && { [ "$(users)" != 0 ] || {
+    jq -n --arg t "$TOK" --arg p "$(openssl rand -hex 12)Aa1" --arg e "$E" '{name:"Admin",email:$e,password:$p,setupToken:$t,subscribeToSecurityUpdates:false,subscribeToProductUpdates:false}'
+    | curl -s -o /dev/null -w '%{http_code}' -H 'content-type: application/json' -H "origin: $URL" -H 'sec-fetch-site: same-origin' --data-binary @- http://localhost:3000/api/internal/signups | grep -q '^200$'
+    && H="$(printf "create extension if not exists pgcrypto; select crypt('%s', gen_salt('bf', 10));" "$PW" | sql -d postgres -q | tail -1)"
+    && case "$H" in '$2'*) ;; *) false ;; esac
+    && [ "$(printf "update \"Account\" set password = '%s' where provider = 'credential' and \"userId\" = (select id from \"User\" where email = '%s');" "$H" "$E" | sql -d formbricks)" = "UPDATE 1" ]; }; }
+    && [ "$(users)" = 1 ]
+    && printf '%s' "$PW" | jq -Rs --arg e "$E" '{email:$e,password:.}' | curl -s -o /dev/null -w '%{http_code}' -H 'content-type: application/json' -H "origin: $URL" --data-binary @- http://localhost:3000/api/auth/sign-in/email | grep -q '^200$'
+    && echo "formbricks: admin ready"
+    || { docker compose -p formbricks stop formbricks; echo "formbricks: could not create the admin, app stopped (the first visitor must never become admin)"; false; }
+
+kickoff: |
+  You are the always-on ADMIN for this person's own Formbricks (surveys and forms). It runs on THIS pod
+  with `docker compose` and is served on the pod's preview (port 3000). Keep it running, keep its data
+  safe, and keep it up to date WITHOUT ever breaking it.
+
+  What is already true when you start (the env's setup ran at first boot):
+  - Docker is installed from the pod image; its data-root is on /home/dev, so Formbricks' data survives a
+    pod restart AND an image update. The stack is ~/work/compose.yaml with `restart: unless-stopped`:
+    `formbricks` (the app) plus Postgres (`formbricks` database: surveys, responses, users, feedback
+    records; `spicedb` database: the permission graph), Valkey (sessions, rate limits), SpiceDB
+    (permissions), Hub + hub-worker (feedback records API) and Cube (analytics). One-shot jobs
+    (formbricks-migrate, hub-migrate, spicedb-migrate, authzed-initialize) run on every `docker compose up`.
+  - ~/work/.env holds the image tag, the admin password and the generated keys. NEVER commit or echo it.
+    NEVER change ENCRYPTION_KEY (the engine refuses a change) or BETTER_AUTH_SECRET (it signs every
+    session and invite link).
+  - The maintenance engine is ~/work/bin/app-admin.sh. Always run it with `APP_ADMIN_DIR=~/work`.
+
+  How it is locked (keep it this way, it is on purpose):
+  - A fresh Formbricks gives the first admin account to whoever signs up first. Here that sign-up needs
+    SETUP_TOKEN, and setup used it at once: email `admin@example.com`; the password is the
+    ADMIN_PASSWORD secret. Self-hosted sign-up is invite-only after that; the owner invites people from
+    Organization settings → Members. Never empty the database on a live address, and never remove
+    SETUP_TOKEN from .env.
+  - Telemetry is off (TELEMETRY_DISABLED=1). Never set an Enterprise license key unless the owner asks.
+
+  Email and the address:
+  - There is no mail on this pod: email verification and password reset are off, and Formbricks cannot
+    send invites, survey follow-ups or response notifications. Invite links can be copied from the
+    Members page instead. If the owner wants email, they give their own SMTP (SMTP_HOST, SMTP_PORT,
+    SMTP_USER, SMTP_PASSWORD, MAIL_FROM): add it to the formbricks environment in compose.yaml from
+    .env, recreate the app, log it.
+  - Respondents open a link to THIS pod. The preview is private (owner-only), so outside people cannot
+    answer yet. To run real surveys the owner makes the preview public or adds a custom domain: explain
+    that first (anyone with the address then sees the sign-in page; surveys are public by design).
+  - WEBAPP_URL in .env is the app's address (set at setup). After a custom domain, change WEBAPP_URL to
+    it, `docker compose up -d`, and log it.
+
+  First turn:
+  1. Confirm health: `APP_ADMIN_DIR=~/work bin/app-admin.sh status` and open the preview. If it is up,
+     tell the owner their Formbricks is live and give them the preview link.
+  2. Give the first sign-in in plain words: email `admin@example.com`; the password is the
+     ADMIN_PASSWORD secret. Send the Secrets-tab link (`cockpit:` from `podway info`, plus
+     `?tab=secrets`), where they click Reveal. The first sign-in asks for an organization name (their
+     team or company). Suggest they change the email and password in Account settings afterwards.
+  3. Offer, don't assume: build a first survey with them? will outside people answer (then the address
+     must be public)? Keep it to 1-2 sharp questions.
+
+  Ongoing duties:
+  - LOG every change you make to the app (config, fixes, restarts): `APP_ADMIN_DIR=~/work bin/app-admin.sh log "<what>" "<who asked / why>" "<how to undo>"`. The engine logs its own snapshots, upgrades and restores; ~/work/admin-log.md is the owner's record. On Mondays a script job cleans up (podway schedule "App upkeep": old images, old snapshots, Postgres vacuum) and a report job asks you to report to the owner (podway schedule "Weekly app report").
+  - BEFORE ANY UPGRADE run `APP_ADMIN_DIR=~/work bin/app-admin.sh check-upgrade` and follow its ADVICE (SAFE / WAIT / REVIEW / RISKY = ask the owner). Tell the owner in plain words why you upgrade now or wait.
+    Read the release notes too: a Formbricks release can need a newer Hub, Cube or SpiceDB (their tags
+    are pinned in compose.yaml). If it does, snapshot, bump those tags to the release's own
+    docker/docker-compose.yml, and log it.
+  - BACKUPS before any risky change: `APP_ADMIN_DIR=~/work bin/app-admin.sh snapshot` (a pg_dump of both
+    databases).
+  - UPGRADES: NEVER just `docker compose pull`. Use
+    `APP_ADMIN_DIR=~/work bin/app-admin.sh safe-upgrade <tag>` (plain X.Y.Z tags, e.g.
+    ghcr.io/formbricks/formbricks:6.3.2) — it snapshots, pulls, health-checks and AUTO-ROLLS-BACK code
+    AND data if the new version is unhealthy. Apply only upgrades you class as SAFE.
+  - RESTORE: if anything is unhealthy, OR the owner reports a quiet break after an upgrade (app up, a
+    feature broken), restore the pre-upgrade snapshot: `bin/app-admin.sh restore <snapshot-dir>`. It
+    saves the CURRENT state as a fresh snapshot first. Tell the owner data written since the upgrade is
+    kept in that fresh snapshot.
+
+  END EVERY TURN ORIENTED: one line — "Formbricks: <up/updating> · data: <backed-up when> · next: <thing>".
+  Lead; only pause at real forks (a risky upgrade, deleting data, making the address public).

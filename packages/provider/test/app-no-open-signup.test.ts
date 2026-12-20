@@ -471,3 +471,53 @@ describe("heyform has no open sign-up", () => {
     expect(env("heyform", "podway.yaml")).toMatch(/SESSION_KEY=%s\\nFORM_ENCRYPTION_KEY=%s\\nINTEGRATION_ENCRYPTION_KEY=%s[^\n]*("\$\(openssl rand -hex 32\)" ){3}/);
   });
 });
+
+/** Formbricks 6 gives the first admin to whoever signs up on a fresh instance unless SETUP_TOKEN is set. Compose
+ * refuses to start without it (and without the other generated keys), and setup's last step uses it at once to
+ * make the owner, then proves a sign-in with ADMIN_PASSWORD, or stops the app. Telemetry and mail checks off. */
+describe("formbricks: the first admin is the owner's, never a stranger's", () => {
+  const spec = env("formbricks", "podway.yaml");
+  const compose = env("formbricks", "compose.yaml");
+  it("compose refuses empty secrets and a missing SETUP_TOKEN; telemetry off; key guard pins ENCRYPTION_KEY", () => {
+    for (const k of ["SETUP_TOKEN", "BETTER_AUTH_SECRET", "ENCRYPTION_KEY", "CRON_SECRET", "HUB_API_KEY", "CUBEJS_API_SECRET", "AUTHZED_TOKEN", "WEBAPP_URL"]) {
+      expect(compose).toMatch(new RegExp(`^\\s+${k}:\\s*\\$\\{${k}:\\?[^}]*\\}\\s*$`, "m"));
+    }
+    expect(compose).toMatch(/^\s+TELEMETRY_DISABLED:\s*"1"\s*$/m);
+    expect(compose).toMatch(/^\s+SPICEDB_TELEMETRY_ENDPOINT:\s*""\s*$/m);
+    expect(compose).toMatch(/^\s+CUBEJS_TELEMETRY:\s*"false"\s*$/m);
+    expect(compose).not.toMatch(/ENTERPRISE_LICENSE_KEY|AUTH_SKIP_INVITE_FOR_SSO/);
+    const manifest = env("formbricks", "app.manifest");
+    expect(manifest).toMatch(/^KEYGUARD_VAR=ENCRYPTION_KEY$/m);
+    expect(manifest).toMatch(/^DB_EXTRA_NAMES=spicedb$/m);
+    expect(spec).toMatch(/SETUP_TOKEN=%s\\nWEBAPP_URL=%s[^\n]*"\$\(openssl rand -hex 24\)" "\$\(U=\$\(podway preview/);
+  });
+  it("the last setup step makes the owner with SETUP_TOKEN, proves a sign-in, or stops the app", () => {
+    const setup = spec.slice(spec.indexOf("\nsetup:\n"), spec.indexOf("\nkickoff:"));
+    const steps = setup.split(/\n  - /);
+    const last = steps[steps.length - 1];
+    expect(steps[steps.length - 2]).toContain("bin/app-admin.sh deploy");
+    expect(last).toContain(`[ "$(users)" != 0 ] || {`);
+    expect(last).toContain("setupToken:$t");
+    expect(last).toContain("subscribeToSecurityUpdates:false,subscribeToProductUpdates:false");
+    expect(last).toContain("http://localhost:3000/api/internal/signups | grep -q '^200$'");
+    expect(last).toContain(`printf "create extension if not exists pgcrypto; select crypt('%s', gen_salt('bf', 10));" "$PW" | sql -d postgres`);
+    expect(last).toContain('&& [ "$(users)" = 1 ]');
+    expect(last).toContain(`printf '%s' "$PW" | jq -Rs`);
+    expect(last).toContain("http://localhost:3000/api/auth/sign-in/email | grep -q '^200$'");
+    expect(last).toMatch(/\|\| \{ docker compose -p formbricks stop formbricks;[^}]*false; \}\s*$/);
+  });
+});
+
+/** changedetection.io has no accounts, only an optional password (off upstream): anyone reaching it could make the
+ * pod fetch any URL. Setup writes SALTED_PASS (the app's own salted PBKDF2 of ADMIN_PASSWORD) and compose passes it. */
+describe("changedetection: the password is on from the first start", () => {
+  it("compose passes SALTED_PASS and setup derives it from ADMIN_PASSWORD in the app's format", () => {
+    expect(env("changedetection", "compose.yaml")).toMatch(/^\s+SALTED_PASS:\s*\$\{SALTED_PASS:-\}\s*$/m);
+    const spec = env("changedetection", "podway.yaml");
+    expect(spec).toMatch(/- key: ADMIN_PASSWORD\n\s+description: .*\n\s+generate: true\n\s+signIn: \{\}/);
+    expect(spec).toContain('PW="${ADMIN_PASSWORD:-$(openssl rand -hex 12)}"');
+    expect(spec).toContain('printf \'%s\' "$PW" | python3 -c');
+    expect(spec).toContain('hashlib.pbkdf2_hmac("sha256", sys.stdin.read().encode(), s, 100000)');
+    expect(spec).toContain("base64.b64encode(s + ");
+  });
+});

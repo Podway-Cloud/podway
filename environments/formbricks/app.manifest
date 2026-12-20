@@ -1,0 +1,19 @@
+# Formbricks per-app config for the shared app-admin engine (environments/_shared/app-admin).
+# The app container + Postgres, Valkey, SpiceDB, Hub (+ worker) and Cube; one-shot jobs migrate and
+# prepare the permission graph on every `docker compose up`.
+APP_PROJECT=formbricks
+APP_SERVICE=formbricks
+APP_IMAGE_VAR=FORMBRICKS_IMAGE
+# Formbricks' own liveness route. First boot waits on migrations, SpiceDB and Cube: allow 10 minutes.
+APP_HEALTH_URL=http://localhost:3000/health
+APP_HEALTH_RETRIES=200
+# Surveys, responses, users and Hub's feedback records live in the `formbricks` database; SpiceDB's
+# permission graph in `spicedb` on the same server. Both are dumped and restored together.
+DB_TYPE=postgres
+DB_SERVICE=postgres
+DB_USER=postgres
+DB_NAME=formbricks
+DB_EXTRA_NAMES=spicedb
+APP_DATA_VOLUMES=""
+# ENCRYPTION_KEY encrypts 2FA secrets and single-use survey links: a changed key makes them unreadable.
+KEYGUARD_VAR=ENCRYPTION_KEY

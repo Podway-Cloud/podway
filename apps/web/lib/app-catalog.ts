@@ -11,6 +11,8 @@ export const HIDDEN_APPS = new Set([
   // Not owner-curation: firefly-iii is committed + baked but fails restart-survival on a
   // hard pod reboot (storage-perms corruption). Hidden until fixed + re-smoked. See 0audit.md.
   "firefly-iii",
+  // Its compose + engine are baked into pod-base; hidden until an image ships them (then delete this line).
+  "formbricks",
 ]);
 
 /** Catalog wording that differs from an env's manifest title (create-wizard-v1). The manifest title stays

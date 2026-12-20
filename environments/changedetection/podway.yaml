@@ -37,9 +37,24 @@ lifecycle: always-on
 
 preview: private
 
+# ADMIN_PASSWORD: Podway makes it at pod creation (Secrets tab). changedetection.io has no accounts, only one
+# optional password, off by default: anyone who reaches the address could add watches that fetch any URL
+# from this pod. Setup turns it on from the first start (SALTED_PASS, the app's own salted PBKDF2 format,
+# so the password itself is never stored). A pod without the secret gets a local random one in .env.
+secrets:
+  - key: ADMIN_PASSWORD
+    description: "changedetection.io password (there is no user name). Change it in Settings after you sign in."
+    generate: true
+    signIn: {}
+
 setup:
   - >-
-    if [ ! -f .env ]; then printf 'CHANGEDETECTION_IMAGE=%s\n' "ghcr.io/dgtlmoon/changedetection.io:0.60.8" > .env; chmod 600 .env; fi
+    if [ ! -f .env ]; then
+    PW="${ADMIN_PASSWORD:-$(openssl rand -hex 12)}";
+    printf 'CHANGEDETECTION_IMAGE=%s\nADMIN_PASSWORD=%s\nSALTED_PASS=%s\nBASE_URL=%s\n' "ghcr.io/dgtlmoon/changedetection.io:0.71.4" "$PW"
+    "$(printf '%s' "$PW" | python3 -c 'import sys, os, hashlib, base64; s = os.urandom(32); print(base64.b64encode(s + hashlib.pbkdf2_hmac("sha256", sys.stdin.read().encode(), s, 100000)).decode())')"
+    "$(U=$(podway preview 2>/dev/null | grep -o 'https://[^ )]*' | head -1); U="${U%/}"; echo "${U:-http://localhost:3000}")" > .env;
+    chmod 600 .env; fi
   - chmod +x bin/app-admin.sh
   - APP_ADMIN_DIR="$PWD" bin/app-admin.sh deploy
 
@@ -51,12 +66,19 @@ kickoff: |
   What is already true when you start (the env's setup ran at first boot):
   - Docker is installed from the pod image; its data-root is on /home/dev, so the app's data survives a
     pod restart AND an image update. The stack is ~/work/compose.yaml with `restart: unless-stopped`.
-  - Secrets (if any) live in ~/work/.env — NEVER commit or echo them.
+  - ~/work/.env holds the image tag, ADMIN_PASSWORD and its salted hash SALTED_PASS (the app's sign-in),
+    and BASE_URL (the address in alert links). NEVER commit or echo it.
+  - The app asks for a password (no user name): the ADMIN_PASSWORD secret. Keep it on: without it, anyone
+    who reaches the address could make this pod fetch any URL. If the owner changes the password in the
+    app's Settings, that one wins only while SALTED_PASS is empty; to change it for good, write a new
+    SALTED_PASS (same format as setup) and recreate the container, and log it.
   - The maintenance engine is ~/work/bin/app-admin.sh. Always run it with `APP_ADMIN_DIR=~/work`.
 
   First turn:
   1. Confirm health: `APP_ADMIN_DIR=~/work bin/app-admin.sh status` and open the preview. If it is up,
      tell the owner their changedetection.io is live and give them the preview link.
+     The password is the ADMIN_PASSWORD secret: send the Secrets-tab link (`cockpit:` from `podway info`,
+     plus `?tab=secrets`), where they click Reveal.
   2. Offer, don't assume: back up now? Keep it to 1-2 sharp questions.
 
   Ongoing duties:

@@ -1,0 +1,194 @@
+# Formbricks stack for an app-pod, trimmed from upstream's docker/docker-compose.yml (6.3.1): every
+# service Formbricks 6 needs and none of the optional ones (no taxonomy/AI, no vLLM, no S3, no SAML).
+# Formbricks 6 will not start without SpiceDB (permissions), Hub (feedback records) and Cube
+# (analytics), so all three run here. cube/ is upstream's docker/cube at the same tag (AGPL-3.0).
+# Docker is provided by the pod image with its data-root on the persistent /home/dev volume, so the
+# volumes survive a pod restart AND an image update. `restart: unless-stopped` brings them back on boot;
+# the one-shot jobs (migrations, permission schema) run again on every `docker compose up`.
+x-db-url: &db-url postgresql://postgres:${DB_PASSWORD:?DB_PASSWORD missing from .env}@postgres:5432/formbricks?schema=public
+x-spicedb-url: &spicedb-url postgresql://postgres:${DB_PASSWORD}@postgres:5432/spicedb?sslmode=disable
+x-hub-db-url: &hub-db-url postgresql://postgres:${DB_PASSWORD}@postgres:5432/formbricks?sslmode=disable
+x-app-env: &app-env
+  # The pod's address (links, sign-in cookies). Setup writes it from `podway preview`.
+  WEBAPP_URL: ${WEBAPP_URL:?WEBAPP_URL missing from .env}
+  BETTER_AUTH_URL: ${WEBAPP_URL}
+  DATABASE_URL: *db-url
+  # Signs sessions and invite tokens; ENCRYPTION_KEY encrypts 2FA secrets and single-use links (key guard).
+  BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:?BETTER_AUTH_SECRET missing from .env}
+  ENCRYPTION_KEY: ${ENCRYPTION_KEY:?ENCRYPTION_KEY missing from .env}
+  CRON_SECRET: ${CRON_SECRET:?CRON_SECRET missing from .env}
+  REDIS_URL: redis://redis:6379
+  HUB_API_URL: http://hub:8080
+  HUB_API_KEY: ${HUB_API_KEY:?HUB_API_KEY missing from .env}
+  CUBEJS_API_URL: http://cube:4000
+  CUBEJS_API_SECRET: ${CUBEJS_API_SECRET:?CUBEJS_API_SECRET missing from .env}
+  AUTHZED_ENABLED: "true"
+  AUTHZED_ENDPOINT: spicedb:50051
+  AUTHZED_TOKEN: ${AUTHZED_TOKEN:?AUTHZED_TOKEN missing from .env}
+  AUTHZED_SYSTEM_KEY: formbricks
+  AUTHZED_INSECURE: "true"
+  AUTHZED_CONSISTENCY: fully_consistent
+  # The fresh-instance admin sign-up needs this token, so a stranger can never become the first admin.
+  # Setup makes the owner with it right after the first deploy. Self-hosted sign-up is invite-only after that.
+  SETUP_TOKEN: ${SETUP_TOKEN:?SETUP_TOKEN missing from .env}
+  # No mail on the pod: an emailed check would lock people out. The owner can add SMTP later.
+  EMAIL_VERIFICATION_DISABLED: "1"
+  PASSWORD_RESET_DISABLED: "1"
+  # No usage reports to Formbricks.
+  TELEMETRY_DISABLED: "1"
+services:
+  postgres:
+    image: pgvector/pgvector:0.8.7-pg18
+    restart: unless-stopped
+    shm_size: 256mb
+    environment:
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_DB: formbricks
+    volumes:
+      - pg:/var/lib/postgresql
+      # First init only: the second database, SpiceDB's (the engine snapshots it with formbricks).
+      - ./initdb:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U postgres" ]
+      interval: 5s
+      retries: 30
+  redis:
+    image: valkey/valkey:8.1.13-alpine
+    restart: unless-stopped
+    command: valkey-server --appendonly yes --maxmemory-policy noeviction
+    volumes: [ "redis:/data" ]
+    healthcheck:
+      test: [ "CMD", "valkey-cli", "ping" ]
+      interval: 5s
+      retries: 30
+  spicedb-migrate:
+    image: authzed/spicedb:v1.57.1
+    restart: "no"
+    command: datastore migrate head
+    environment:
+      SPICEDB_DATASTORE_ENGINE: postgres
+      SPICEDB_DATASTORE_CONN_URI: *spicedb-url
+    depends_on:
+      postgres:
+        condition: service_healthy
+  spicedb:
+    image: authzed/spicedb:v1.57.1
+    restart: unless-stopped
+    command: serve
+    environment:
+      SPICEDB_DATASTORE_ENGINE: postgres
+      SPICEDB_DATASTORE_CONN_URI: *spicedb-url
+      SPICEDB_GRPC_PRESHARED_KEY: ${AUTHZED_TOKEN}
+      SPICEDB_LOG_LEVEL: warn
+      SPICEDB_TELEMETRY_ENDPOINT: ""
+      SPICEDB_SKIP_RELEASE_CHECK: "true"
+    depends_on:
+      spicedb-migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: [ "CMD", "/usr/local/bin/grpc_health_probe", "-addr=localhost:50051" ]
+      interval: 5s
+      retries: 24
+  # A fresh database runs ~260 migrations: 5+ minutes on a small pod, so the timeout is 15 (upstream: 5).
+  formbricks-migrate:
+    image: ${FORMBRICKS_IMAGE}
+    restart: "no"
+    entrypoint: [ "sh", "-c" ]
+    command: [ "node /home/nextjs/validate-env.mjs && timeout 900 node packages/database/dist/scripts/apply-migrations.js" ]
+    environment: *app-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+  # Applies the permission schema and reconciles SpiceDB from Postgres (the source of truth). Runs on
+  # every `up`, so a restore or an upgrade leaves the two in step. Retried: right after SpiceDB turns
+  # healthy on a small pod, the first try can fail ("authzed_internal") and the next one passes.
+  authzed-initialize:
+    image: ${FORMBRICKS_IMAGE}
+    restart: "no"
+    entrypoint: [ "sh", "-c" ]
+    command: [ "for i in 1 2 3 4 5; do formbricks-authzed upgrade prepare && exit 0; sleep 10; done; exit 1" ]
+    environment:
+      <<: *app-env
+      LOG_LEVEL: warn
+    depends_on:
+      formbricks-migrate:
+        condition: service_completed_successfully
+      spicedb:
+        condition: service_healthy
+  hub-migrate:
+    image: ghcr.io/formbricks/hub:0.15.0
+    restart: "no"
+    entrypoint: [ "sh", "-c" ]
+    command: [ '/usr/local/bin/goose -dir /app/migrations postgres "$$DATABASE_URL" up && /usr/local/bin/river migrate-up --database-url "$$DATABASE_URL"' ]
+    environment:
+      DATABASE_URL: *hub-db-url
+    depends_on:
+      formbricks-migrate:
+        condition: service_completed_successfully
+  hub:
+    image: ghcr.io/formbricks/hub:0.15.0
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: *hub-db-url
+      API_KEY: ${HUB_API_KEY}
+      TAXONOMY_ORGANIZATION_POLICY_URL: http://formbricks:3000/api/v1/hub/taxonomy-policy
+    depends_on:
+      hub-migrate:
+        condition: service_completed_successfully
+  hub-worker:
+    image: ghcr.io/formbricks/hub:0.15.0
+    restart: unless-stopped
+    entrypoint: [ "/app/hub-worker" ]
+    environment:
+      DATABASE_URL: *hub-db-url
+    depends_on:
+      hub-migrate:
+        condition: service_completed_successfully
+  cube:
+    image: ghcr.io/formbricks/cube:1.8.35-2
+    restart: unless-stopped
+    environment:
+      CUBEJS_DB_TYPE: postgres
+      CUBEJS_DB_HOST: postgres
+      CUBEJS_DB_NAME: formbricks
+      CUBEJS_DB_USER: postgres
+      CUBEJS_DB_PASS: ${DB_PASSWORD}
+      CUBEJS_DB_PORT: "5432"
+      CUBEJS_API_SECRET: ${CUBEJS_API_SECRET}
+      CUBEJS_JWT_ISSUER: formbricks-web
+      CUBEJS_JWT_AUDIENCE: formbricks-cube
+      CUBEJS_DEFAULT_API_SCOPES: meta,data
+      CUBEJS_EXTERNAL_DEFAULT: "false"
+      CUBEJS_CACHE_AND_QUEUE_DRIVER: memory
+      CUBEJS_DB_QUERY_TIMEOUT: 60s
+      CUBEJS_TELEMETRY: "false"
+    volumes:
+      - ./cube/cube.js:/cube/conf/cube.js:ro
+      - ./cube/schema:/cube/conf/model:ro
+    depends_on:
+      hub-migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: [ "CMD", "node", "-e", "require('http').get('http://127.0.0.1:4000/readyz', (r) => process.exit(r.statusCode === 200 ? 0 : 1)).on('error', () => process.exit(1))" ]
+      interval: 10s
+      retries: 18
+  formbricks:
+    image: ${FORMBRICKS_IMAGE}
+    restart: unless-stopped
+    # The cockpit preview forwards ONLY port 3000; Formbricks listens on 3000.
+    ports: [ "3000:3000" ]
+    environment:
+      <<: *app-env
+      SKIP_STARTUP_MIGRATION: "true"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      cube:
+        condition: service_healthy
+      authzed-initialize:
+        condition: service_completed_successfully
+volumes:
+  pg: {}
+  redis: {}

@@ -21,6 +21,7 @@ SNAP_ROOT="$DIR/snapshots"
 #   APP_HEALTH_URL    health probe URL (default http://localhost:3000/)
 #   DB_TYPE           postgres | mysql | mongo | none
 #   DB_SERVICE/DB_USER/DB_NAME   the DB container + creds (when DB_TYPE != none)
+#   DB_EXTRA_NAMES    postgres only: more databases on DB_SERVICE snapshotted/restored with DB_NAME
 #   APP_DATA_VOLUMES  space-separated named volumes to snapshot/restore via tar (project-prefixed), e.g. "n8n"
 #   APP_DATA_DIRS     space-separated BIND-MOUNTED dirs (relative to $APP_ADMIN_DIR) to snapshot/restore, e.g. "data"
 #   APP_SNAPSHOT_STOP 1 = stop the app while a snapshot copies its data (live SQLite files can be torn)
@@ -40,6 +41,7 @@ APP_HEALTH_URL="${APP_HEALTH_URL:-http://localhost:3000/}"
 APP_HEALTH_RETRIES="${APP_HEALTH_RETRIES:-40}"
 DB_TYPE="${DB_TYPE:-none}"
 APP_DATA_VOLUMES="${APP_DATA_VOLUMES:-}"
+DB_EXTRA_NAMES="${DB_EXTRA_NAMES:-}"
 APP_DATA_DIRS="${APP_DATA_DIRS:-}"
 APP_SNAPSHOT_STOP="${APP_SNAPSHOT_STOP:-}"
 
@@ -106,10 +108,19 @@ db_ready() {
 db_dump() { # -> writes the dump to $1
   case "$DB_TYPE" in
     none) : ;;
-    postgres) $DC exec -T "$DB_SERVICE" pg_dump -U "$DB_USER" -Fc "$DB_NAME" > "$1" ;;
+    postgres) $DC exec -T "$DB_SERVICE" pg_dump -U "$DB_USER" -Fc "$DB_NAME" > "$1"
+      # DB_EXTRA_NAMES: more databases on the same server that must roll back WITH the app's (Formbricks'
+      # SpiceDB graph). Each goes next to db.dump as db-<name>.dump.
+      local n; for n in $DB_EXTRA_NAMES; do $DC exec -T "$DB_SERVICE" pg_dump -U "$DB_USER" -Fc "$n" > "$(dirname "$1")/db-$n.dump"; done ;;
     mysql) $DC exec -T "$DB_SERVICE" sh -c "exec mysqldump -u$DB_USER $DB_NAME" > "$1" ;;
     mongo) $DC exec -T "$DB_SERVICE" mongodump --quiet --archive --db "$DB_NAME" > "$1" ;;
   esac
+}
+pg_load() { # <db> <dump>: rebuild one Postgres database from scratch, then load the dump
+  $DC exec -T "$DB_SERVICE" psql -U "$DB_USER" -d postgres -v ON_ERROR_STOP=1 -q \
+    -c "select pg_terminate_backend(pid) from pg_stat_activity where datname = '$1' and pid <> pg_backend_pid()" \
+    -c "drop database if exists \"$1\"" -c "create database \"$1\" owner \"$DB_USER\"" >/dev/null || return 1
+  $DC exec -T "$DB_SERVICE" pg_restore -U "$DB_USER" -d "$1" --no-owner --exit-on-error < "$2" >/dev/null
 }
 db_restore() { # <- restores from $1
   case "$DB_TYPE" in
@@ -119,10 +130,10 @@ db_restore() { # <- restores from $1
     # looked healthy, then the next upgrade died on "already exists" (proved on Umami 3.1→3.3,
     # 2026-10-06). Errors are no longer swallowed: a failed restore must surface as MANUAL ATTENTION.
     postgres)
-      $DC exec -T "$DB_SERVICE" psql -U "$DB_USER" -d postgres -v ON_ERROR_STOP=1 -q \
-        -c "select pg_terminate_backend(pid) from pg_stat_activity where datname = '$DB_NAME' and pid <> pg_backend_pid()" \
-        -c "drop database if exists \"$DB_NAME\"" -c "create database \"$DB_NAME\" owner \"$DB_USER\"" >/dev/null || return 1
-      $DC exec -T "$DB_SERVICE" pg_restore -U "$DB_USER" -d "$DB_NAME" --no-owner --exit-on-error < "$1" >/dev/null || return 1 ;;
+      pg_load "$DB_NAME" "$1" || return 1
+      local n; for n in $DB_EXTRA_NAMES; do
+        if [ -f "$(dirname "$1")/db-$n.dump" ]; then pg_load "$n" "$(dirname "$1")/db-$n.dump" || return 1; fi
+      done ;;
     mysql)
       $DC exec -T "$DB_SERVICE" sh -c "exec mysql -u$DB_USER -e 'drop database if exists \`$DB_NAME\`; create database \`$DB_NAME\`'" >/dev/null || return 1
       $DC exec -T "$DB_SERVICE" sh -c "exec mysql -u$DB_USER $DB_NAME" < "$1" >/dev/null || return 1 ;;

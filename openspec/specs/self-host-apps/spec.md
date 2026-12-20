@@ -55,6 +55,10 @@ container, since the app writes them as its own uid). `APP_SNAPSHOT_STOP=1` stop
 a snapshot copies its data and starts it again only if it was running, for apps that keep live SQLite
 files there (OpenClaw). Apps that set neither behave exactly as before.
 
+A Postgres app whose state spans more than one database on its server lists the others in
+`DB_EXTRA_NAMES`; snapshot dumps each to `db-<name>.dump` beside `db.dump`, and restore rebuilds and loads
+each the same way, so they roll back together (Formbricks' `spicedb` permission graph).
+
 An ON-DEMAND restore (`app-admin.sh restore <snapshot>`, e.g. for a QUIET break found days after an
 upgrade, when the app stayed healthy) SHALL first snapshot the CURRENT state, so data written since the
 older snapshot is never lost for good — the owner can restore that newer snapshot back (2026-10-07).
@@ -423,7 +427,8 @@ unknown-app fallback (sign-in when signed out, the catalog when signed in), neve
 A pod's address can become public, so a FRESH app pod SHALL NOT give its admin account to whoever opens
 it first, SHALL NOT accept a login the app ships with, and SHALL NOT serve a dashboard with no login.
 Every app that would (Umami, Glance, Uptime Kuma, Metabase, Ghost, Actual Budget, listmonk, Password
-Pusher, Checkmate, Dolibarr, Headscale's web admin, Kener, DocuSeal, HeyForm) declares a
+Pusher, Checkmate, Dolibarr, Headscale's web admin, Kener, DocuSeal, HeyForm, Formbricks, changedetection.io)
+declares a
 generated `ADMIN_PASSWORD` pod secret (Secrets tab; setup writes a local random one to `.env` on a pod
 without it), and its kickoff tells the owner the sign-in and that the password is in the Secrets tab.
 The lock is the smallest the app supports:
@@ -497,6 +502,24 @@ The lock is the smallest the app supports:
   and `INTEGRATION_ENCRYPTION_KEY` are generated per pod (the key guard pins the last); `TRUST_PROXY: "1"`
   (podway-gateway is the one proxy). MongoDB is the official `mongo` image (it carries mongodump for
   snapshots) and Redis replaces upstream's KeyDB.
+- the app has no accounts, only one optional password that is off by default: changedetection.io (anyone who
+  reaches it could add watches that make the pod fetch any URL). Setup writes `SALTED_PASS` (the app's own
+  format: base64 of a 32-byte salt + PBKDF2-SHA256 of `ADMIN_PASSWORD`, 100000 rounds) to `.env` and compose
+  passes it, so the password is on from the first start; the secret's sign-in has no user name. `BASE_URL`
+  (links in change alerts) is the pod's preview URL. An `.env` from before has no `SALTED_PASS` and runs as
+  it did (the preview stays owner-only).
+- the app gives the first admin to whoever signs up on a FRESH instance unless `SETUP_TOKEN` is set:
+  Formbricks 6. Compose refuses to start without a generated `SETUP_TOKEN`; setup's last step uses it at once
+  on the app's own `/api/internal/signups` (mailing-list opt-ins false) with a throwaway password, because
+  Formbricks' password rule (an upper-case letter and a digit) refuses the generated hex `ADMIN_PASSWORD`;
+  it then sets the credential account's bcrypt hash to `ADMIN_PASSWORD` (pgcrypto, computed in the server's
+  maintenance database, password on stdin) and passes only with exactly one user and a Better Auth sign-in
+  (`/api/auth/sign-in/email`) with `ADMIN_PASSWORD`. After the first user, self-hosted sign-up is invite-only
+  upstream. `TELEMETRY_DISABLED=1`; email verification and password reset are off (a pod has no mail; the
+  owner can add SMTP). Formbricks 6 needs SpiceDB, Hub and Cube, so the stack is upstream's compose minus
+  the optional services; SpiceDB keeps its graph in a `spicedb` database on the same Postgres, which the
+  engine dumps and restores with the app's (`DB_EXTRA_NAMES`), and `authzed-initialize` (`formbricks-authzed
+  upgrade prepare`) reconciles it from Postgres on every `up`. `ENCRYPTION_KEY` is pinned by the key guard.
 If such a setup step fails, it SHALL stop the app container and fail setup, so the open setup screen or
 the default login never serves (wallabag's rule). Ghost runs with `security__staffDeviceVerification=false`
 because a pod has no mail and the emailed new-device code would lock the owner out. Pods created before
@@ -507,7 +530,8 @@ this change keep their files unchanged; new pods only (the envs ship in the next
   setup, Actual `/account/bootstrap`, listmonk's first-user form, Password Pusher's first-run page or
   sign-up form, Checkmate's `/api/v1/auth/register` with or without a made-up invite token, Dolibarr's
   `install.php` or any `/install/` step, Kener's sign-up action, DocuSeal's `/setup`, HeyForm's `signUp`
-  with or without a made-up invite) on a new
+  with or without a made-up invite, Formbricks' `/api/internal/signups` with or without a made-up setup
+  token) on a new
   pod after setup
 - **THEN** the app refuses (already set up) and no new admin exists
 
@@ -520,7 +544,8 @@ this change keep their files unchanged; new pods only (the envs ship in the next
 - **WHEN** the owner signs in with the app's admin user and the `ADMIN_PASSWORD` secret
 - **THEN** they are signed in as the app's admin (Uptime Kuma, Metabase superuser, Ghost Owner,
   listmonk Super Admin, Umami admin, Glance, Actual Budget, Password Pusher admin, Checkmate Super Admin,
-  Dolibarr `admin`, Headscale's Headplane owner, Kener owner, DocuSeal admin, HeyForm account)
+  Dolibarr `admin`, Headscale's Headplane owner, Kener owner, DocuSeal admin, HeyForm account, Formbricks
+  owner, changedetection.io)
 
 #### Scenario: A stranger cannot create a Password Pusher push
 - **WHEN** someone who is not signed in tries to create a push (the web form or `POST /p.json`)

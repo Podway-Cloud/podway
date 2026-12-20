@@ -8,5 +8,12 @@ services:
     # The cockpit preview forwards ONLY port 3000 → map the app's internal 5000 onto 3000.
     ports: [ "3000:5000" ]
     volumes: [ "data:/datastore" ]
+    environment:
+      # The sign-in password: a salted PBKDF2 hash of ADMIN_PASSWORD that setup writes to .env. Without it
+      # (an .env from before 2026-12) the app runs with no password, as it did then; the preview stays
+      # owner-only either way.
+      SALTED_PASS: ${SALTED_PASS:-}
+      # The pod's address, used in the links of change alerts. Setup writes it from `podway preview`.
+      BASE_URL: ${BASE_URL:-}
 volumes:
   data: {}
