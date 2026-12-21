@@ -310,6 +310,9 @@ from another, so the launch IP alone missed 14 of the first 38): any of them tak
 sha256 of the network peppered with the server secret SHALL be stored (`free_pod_networks`), never the IP,
 and it SHALL outlive the account. A card or credit, a `support-restored` or `creator-*` offer, admins, an
 unknown IP, self-host and billing-off deployments are exempt; the same account retrying is never refused.
+A network (an exact `session.ip_address`, the /64 for IPv6) that MORE THAN 2 accounts signed in from SHALL
+be skipped, neither checked nor recorded (owner, 2026-12-21: one shared VPN exit blocked a real user on every
+network after another account made a free pod through it); so a farm on one network can get 2 free pods.
 Shared networks (offices, carrier NAT) can refuse a second real person; support restores them.
 
 #### Scenario: A second account on the same network
@@ -319,6 +322,10 @@ Shared networks (offices, carrier NAT) can refuse a second real person; support 
 #### Scenario: Signed in from the same network, launched from another
 - **WHEN** a no-card account's sign-in session shares a network with another no-card account's free pod, but its launch request comes from a different IP
 - **THEN** the create is still refused
+
+#### Scenario: A shared VPN exit does not block
+- **WHEN** 3 or more accounts signed in from one network and one of them made a free pod there
+- **THEN** that network refuses nobody, and another of those accounts gets its free pod from its own network
 
 #### Scenario: A card lifts it
 - **WHEN** an account on that network has a card or credit, or a creator or support-restored offer

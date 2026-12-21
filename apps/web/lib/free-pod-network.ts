@@ -2,7 +2,7 @@ import "server-only";
 
 import { createHash } from "node:crypto";
 import { isIPv6 } from "node:net";
-import { createAppDb, freePodNetworks, session, and, eq, gt, ne, inArray } from "@podway/db";
+import { createAppDb, freePodNetworks, session, and, eq, gt, ne, inArray, sql } from "@podway/db";
 import { stripeConfigured } from "@podway/control-plane";
 import { isAdmin } from "./access-rules";
 import { editionOss } from "./session";
@@ -21,9 +21,12 @@ const log = createLogger("web");
  * The launch request's IP alone missed 14 of the first 38 free pods (2026-12-21): a visitor signs in from one
  * address and launches from another (dual-stack v4/v6, a rotating proxy) — two accounts whose sessions share
  * one IPv6 got two free pods. So the networks of the account's sign-in sessions count too: checked and recorded.
+ * A network that more than SHARED_ACCOUNTS accounts signed in from is skipped (owner, 2026-12-21): a shared VPN
+ * exit blocked a real user on every network after one other account made a free pod through it.
  * ponytail: check-then-record is not atomic; two launches in the same second can both pass. Fine for a speed bump.
  */
 const WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
+const SHARED_ACCOUNTS = 2;
 
 /** The stored form of a visitor IP: sha256(pepper + network). Null when the IP is unknown (no gate). */
 export function networkHash(ip: string): string | null {
@@ -86,7 +89,17 @@ export async function freePodNetwork(userId: string, email: string, ip: string):
   }
   const db = createAppDb();
   const sessions = await db.select({ ip: session.ipAddress }).from(session).where(eq(session.userId, userId));
-  const hashes = [...new Set([ip, ...sessions.map((s) => s.ip ?? "")].map(networkHash).filter((h): h is string => !!h))];
+  const ips = [...new Set([ip, ...sessions.map((s) => s.ip ?? "")].filter(Boolean))];
+  const shared = new Set(
+    (await db
+      .select({ ip: session.ipAddress, n: sql<number>`count(distinct ${session.userId})::int` })
+      .from(session)
+      .where(inArray(session.ipAddress, ips))
+      .groupBy(session.ipAddress))
+      .filter((r) => r.n > SHARED_ACCOUNTS)
+      .map((r) => r.ip),
+  );
+  const hashes = [...new Set(ips.filter((a) => !shared.has(a)).map(networkHash).filter((h): h is string => !!h))];
   if (!hashes.length) return { free: true, blocked: false, taken: false, hashes };
   const [other] = await db
     .select({ id: freePodNetworks.id })

@@ -115,6 +115,20 @@ describe("one free pod per network", () => {
     expect(await launch("c", "2a01:db8:aa:bb::9")).toBe("refused"); // the launch IP still counts on its own
   }, 60_000);
 
+  it("a network more than 2 accounts signed in from (a shared VPN exit) does not count (2026-12-21)", async () => {
+    const { db, app, launch } = await setup();
+    const signIn = (id: string, userId: string, ip: string) =>
+      app.insert(db.session).values({ id, token: `t-${id}`, userId, ipAddress: ip, expiresAt: new Date(Date.now() + 86_400_000) });
+    const VPN = "43.0.2.25";
+    await signIn("s-a", "a", VPN);
+    expect(await launch("a", VPN)).toBe("ok"); // a's free pod records the VPN exit
+    await signIn("s-b", "b", VPN);
+    await signIn("s-c", "c", VPN);
+    await signIn("s-c2", "c", "198.51.100.40");
+    expect(await launch("c", "198.51.100.40")).toBe("ok"); // 3 accounts on the VPN exit: it no longer blocks c at home
+    expect(await launch("b", VPN)).toBe("ok"); // nor a launch through the shared exit itself
+  }, 60_000);
+
   it("v4-mapped v6 and a plain v4 are one network", async () => {
     const { launch } = await setup();
     expect(await launch("a", "::ffff:203.0.113.7")).toBe("ok");
