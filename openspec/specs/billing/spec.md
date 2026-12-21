@@ -303,7 +303,10 @@ On cloud with billing on (owner, 2026-12-20; one Mac made 4 accounts in 30 minut
 account's free pod SHALL be refused, server-side in the launch action, when ANOTHER no-card account created a
 free pod from the same network in the last 30 days, with "One free pod per person during early access. This
 network already has one. Contact support if this is a mistake." The network is the visitor
-IP Fly reports (`Fly-Client-IP`, falling back to `X-Forwarded-For`), an IPv6 address cut to its /64. Only a
+IP Fly reports (`Fly-Client-IP`, falling back to `X-Forwarded-For`), an IPv6 address cut to its /64
+(`::ffff:` v4-mapped is the v4 address). An account's networks are the launch request's AND those of its
+sign-in sessions (`session.ip_address`; 2026-12-21: a visitor often signs in from one address and launches
+from another, so the launch IP alone missed 14 of the first 38): any of them taken refuses, all are recorded. Only a
 sha256 of the network peppered with the server secret SHALL be stored (`free_pod_networks`), never the IP,
 and it SHALL outlive the account. A card or credit, a `support-restored` or `creator-*` offer, admins, an
 unknown IP, self-host and billing-off deployments are exempt; the same account retrying is never refused.
@@ -312,6 +315,10 @@ Shared networks (offices, carrier NAT) can refuse a second real person; support 
 #### Scenario: A second account on the same network
 - **WHEN** a no-card account creates its free pod, and within 30 days another no-card account on the same IP tries to create one
 - **THEN** the second create is refused with the one-free-pod-per-network message, and nothing is launched
+
+#### Scenario: Signed in from the same network, launched from another
+- **WHEN** a no-card account's sign-in session shares a network with another no-card account's free pod, but its launch request comes from a different IP
+- **THEN** the create is still refused
 
 #### Scenario: A card lifts it
 - **WHEN** an account on that network has a card or credit, or a creator or support-restored offer

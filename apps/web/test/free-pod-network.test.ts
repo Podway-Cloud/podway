@@ -40,7 +40,7 @@ async function setup() {
     const net = await mod.freePodNetwork(userId, `${userId}@example.com`, ip);
     if (net.blocked) return "blocked";
     if (net.taken) return "refused";
-    if (net.hash) await mod.recordFreePodNetwork(net.hash, userId);
+    await mod.recordFreePodNetwork(net.hashes, userId);
     return "ok";
   };
   return { db, app, mod, launch };
@@ -101,6 +101,24 @@ describe("one free pod per network", () => {
     editionOss.mockReturnValue(false);
     stripeConfigured.mockReturnValue(false);
     expect(await free("b")).toBe(false);
+  }, 60_000);
+
+  it("two accounts that signed in from one network are one network, whatever IP each launch came from (2026-12-21)", async () => {
+    const { db, app, launch } = await setup();
+    const signIn = (userId: string, ip: string) =>
+      app.insert(db.session).values({ id: `s-${userId}`, token: `t-${userId}`, userId, ipAddress: ip, expiresAt: new Date(Date.now() + 86_400_000) });
+    await signIn("a", "2a01:db8:aa:bb::1");
+    await signIn("b", "2a01:db8:aa:bb::1");
+    expect(await launch("a", "2a01:db8:aa:bb::1")).toBe("ok");
+    expect(await launch("b", "198.51.100.9")).toBe("refused"); // b's launch came over v4; its sign-in shares a's /64
+    await signIn("c", "192.0.2.50");
+    expect(await launch("c", "2a01:db8:aa:bb::9")).toBe("refused"); // the launch IP still counts on its own
+  }, 60_000);
+
+  it("v4-mapped v6 and a plain v4 are one network", async () => {
+    const { launch } = await setup();
+    expect(await launch("a", "::ffff:203.0.113.7")).toBe("ok");
+    expect(await launch("b", "203.0.113.7")).toBe("refused");
   }, 60_000);
 
   it("an unknown IP never gates (no shared 'unknown' bucket)", async () => {
@@ -236,7 +254,7 @@ describe("the launch action uses the gate", () => {
     expect(hold).toBeGreaterThan(refuse);
     expect(held).toBeGreaterThan(hold);
     expect(launch).toBeGreaterThan(held);
-    const record = src.indexOf("recordFreePodNetwork(network.hash, user.id)");
+    const record = src.indexOf("recordFreePodNetwork(network.hashes, user.id)");
     expect(check).toBeGreaterThan(0);
     expect(refuse).toBeGreaterThan(check);
     expect(launch).toBeGreaterThan(refuse);

@@ -425,7 +425,7 @@ export async function launchPod(
       brief: signed ? kickoffBrief(signed.prompt, signed.agreement) : undefined,
       box: launchBoxFor(user, config?.box, incusBoxList()),
     });
-    if (network.hash) await recordFreePodNetwork(network.hash, user.id).catch((err) => log.error("free_pod_network_record_failed", { userId: user.id, err }));
+    await recordFreePodNetwork(network.hashes, user.id).catch((err) => log.error("free_pod_network_record_failed", { userId: user.id, err }));
     if (agreementId && signed) await markAgreementSigned(agreementId, user.id, rec.id).catch(() => undefined);
     if (!editionOss()) await recordAttributedUserEvent(user.id, "pod_created", rec.id);
     await syncOwnerBilling(user.id); // new pod → a subscription item at its size price

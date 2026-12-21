@@ -2,7 +2,7 @@ import "server-only";
 
 import { createHash } from "node:crypto";
 import { isIPv6 } from "node:net";
-import { createAppDb, freePodNetworks, and, eq, gt, ne } from "@podway/db";
+import { createAppDb, freePodNetworks, session, and, eq, gt, ne, inArray } from "@podway/db";
 import { stripeConfigured } from "@podway/control-plane";
 import { isAdmin } from "./access-rules";
 import { editionOss } from "./session";
@@ -18,6 +18,9 @@ const log = createLogger("web");
  * made one from the same network in the last 30 days. The network is the visitor IP Fly sees
  * (rate-limit.ts clientIp; podway.io is served by Fly directly, not proxied), an IPv6 address cut to its
  * /64 (one home rotates through it). Only a peppered sha256 is stored, never the IP.
+ * The launch request's IP alone missed 14 of the first 38 free pods (2026-12-21): a visitor signs in from one
+ * address and launches from another (dual-stack v4/v6, a rotating proxy) — two accounts whose sessions share
+ * one IPv6 got two free pods. So the networks of the account's sign-in sessions count too: checked and recorded.
  * ponytail: check-then-record is not atomic; two launches in the same second can both pass. Fine for a speed bump.
  */
 const WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
@@ -68,28 +71,31 @@ async function onFreePath(userId: string, email: string, offer: string | null): 
 }
 
 /** Before a launch: `blocked` (relay/disposable email, GitHub login < 7 days old or with no public activity) or `taken` (another account's
- * free pod on this network) refuses it; a non-null `hash` is recorded once the pod exists. */
-export async function freePodNetwork(userId: string, email: string, ip: string): Promise<{ free: boolean; blocked: boolean; taken: boolean; hash: string | null }> {
+ * free pod on one of this account's networks: the launch IP's or a sign-in session's) refuses it; `hashes` are
+ * recorded once the pod exists. */
+export async function freePodNetwork(userId: string, email: string, ip: string): Promise<{ free: boolean; blocked: boolean; taken: boolean; hashes: string[] }> {
   const meta = await accountMeta(userId);
-  if (!(await onFreePath(userId, email, meta.offer))) return { free: false, blocked: false, taken: false, hash: null };
+  if (!(await onFreePath(userId, email, meta.offer))) return { free: false, blocked: false, taken: false, hashes: [] };
   // Unknown GitHub age (older accounts, Google sign-in, API failure) fails open: auth logs the failure.
   const newGithub = !!meta.githubCreatedAt && Date.now() - meta.githubCreatedAt.getTime() < NEW_GITHUB_MS;
   // Aged bot logins have no public activity: 0 public repos AND 0 followers (unknown = allowed).
   const quietGithub = meta.githubPublicRepos === 0 && meta.githubFollowers === 0;
   if (isRelayEmail(email) || newGithub || quietGithub) {
     log.info("free_pod_account_blocked", { userId, relay: isRelayEmail(email), newGithub, quietGithub });
-    return { free: true, blocked: true, taken: false, hash: null };
+    return { free: true, blocked: true, taken: false, hashes: [] };
   }
-  const hash = networkHash(ip);
-  if (!hash) return { free: true, blocked: false, taken: false, hash: null };
-  const [other] = await createAppDb()
+  const db = createAppDb();
+  const sessions = await db.select({ ip: session.ipAddress }).from(session).where(eq(session.userId, userId));
+  const hashes = [...new Set([ip, ...sessions.map((s) => s.ip ?? "")].map(networkHash).filter((h): h is string => !!h))];
+  if (!hashes.length) return { free: true, blocked: false, taken: false, hashes };
+  const [other] = await db
     .select({ id: freePodNetworks.id })
     .from(freePodNetworks)
-    .where(and(eq(freePodNetworks.ipHash, hash), ne(freePodNetworks.userId, userId), gt(freePodNetworks.createdAt, new Date(Date.now() - WINDOW_MS))))
+    .where(and(inArray(freePodNetworks.ipHash, hashes), ne(freePodNetworks.userId, userId), gt(freePodNetworks.createdAt, new Date(Date.now() - WINDOW_MS))))
     .limit(1);
-  return { free: true, blocked: false, taken: !!other, hash };
+  return { free: true, blocked: false, taken: !!other, hashes };
 }
 
-export async function recordFreePodNetwork(hash: string, userId: string): Promise<void> {
-  await createAppDb().insert(freePodNetworks).values({ ipHash: hash, userId });
+export async function recordFreePodNetwork(hashes: string[], userId: string): Promise<void> {
+  if (hashes.length) await createAppDb().insert(freePodNetworks).values(hashes.map((ipHash) => ({ ipHash, userId })));
 }

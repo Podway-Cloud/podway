@@ -37,7 +37,7 @@ export async function decideFreePodHold(holdId: number, approve: boolean): Promi
       ramCap: await accountRamCapGb(hold.userId, u?.email ?? ""),
     });
     await db.update(freePodHolds).set({ podId: rec.id }).where(eq(freePodHolds.id, hold.id));
-    if (hold.ipHash) await recordFreePodNetwork(hold.ipHash, hold.userId).catch(() => undefined);
+    if (hold.ipHash) await recordFreePodNetwork([hold.ipHash], hold.userId).catch(() => undefined);
     await syncOwnerBilling(hold.userId).catch(() => undefined);
     return { ok: true };
   } catch (e) {
