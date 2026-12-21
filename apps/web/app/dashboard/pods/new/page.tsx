@@ -29,10 +29,13 @@ export const metadata = { title: "New pod" };
 export default async function NewPodPage({
   searchParams,
 }: {
-  searchParams: Promise<{ env?: string; step?: string; from?: string; ref?: string; name?: string; size?: string; agreement?: string; go?: string }>;
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
 }) {
   const user = await requireUser();
-  const { env, step, from, ref: rawRef, name: rawName, size: rawSize, agreement: rawAgreement, go } = await searchParams;
+  // A repeated key (?env=a&env=b) arrives as an array; take the first value (same crash as /start, 2026-12-21).
+  const sp = await searchParams;
+  const one = (k: string): string | undefined => (Array.isArray(sp[k]) ? (sp[k] as string[])[0] : (sp[k] as string | undefined));
+  const [env, step, from, rawRef, rawName, rawSize, rawAgreement, go] = ["env", "step", "from", "ref", "name", "size", "agreement", "go"].map(one);
   if (!env) redirect("/dashboard/create");
   const detail = await getEnvironmentDetail(env);
   if (!detail) redirect("/dashboard/create");

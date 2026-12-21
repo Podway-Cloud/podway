@@ -50,9 +50,12 @@ export const metadata: Metadata = { robots: { index: false, follow: true } };
 export default async function StartPage({
   searchParams,
 }: {
-  searchParams: Promise<{ app?: string; ref?: string; name?: string; size?: string; tab?: string; all?: string; agreement?: string; remote_signin?: string; go?: string }>;
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
 }) {
-  const { app, ref: rawRef, name: rawName, size: rawSize, tab: rawTab, all: rawAll, agreement: rawAgreement, remote_signin, go } = await searchParams;
+  // A repeated key (?app=a&app=b) arrives as an array; take the first value (a crash, 2026-12-21).
+  const sp = await searchParams;
+  const one = (k: string): string | undefined => (Array.isArray(sp[k]) ? (sp[k] as string[])[0] : (sp[k] as string | undefined));
+  const [app, rawRef, rawName, rawSize, rawTab, rawAll, rawAgreement, remote_signin, go] = ["app", "ref", "name", "size", "tab", "all", "agreement", "remote_signin", "go"].map(one);
   // "Sign in through your pod" (agent-credentials): carried through sign-in and into the wizard.
   const remoteSignin = remote_signin === "1";
   // The landing agreement the visitor signed (landing-agreement spec): carried through sign-up to launch.
