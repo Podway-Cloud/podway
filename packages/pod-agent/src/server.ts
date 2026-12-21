@@ -365,6 +365,11 @@ export class AgentServer {
   private lastSessionUrl?: string;
   /** Last recorded pane hash — the terminal recorder only writes on change. */
   private lastPaneHash?: string;
+  /** Idle back-off (see idleTickDue): when someone last asked us something (HTTP or a WS attach), when
+   * the pane last changed, and how many ticks were skipped in a row. */
+  private lastInterestAt = Date.now();
+  private lastPaneChangeAt = Date.now();
+  private idleSkips = 0;
   /** Whether the Codex remote-control daemon is up, refreshed on each tick. This is
    * an HONEST signal — "this pod is registered and available in your Codex app" —
    * NOT "an app is paired": pairing lives server-side and nothing local reveals it
@@ -657,6 +662,7 @@ export class AgentServer {
     });
 
     this.http = http.createServer((req, res) => {
+      this.lastInterestAt = Date.now(); // someone is looking (cockpit, CLI): tick at full speed
       // An aborted in-flight client request makes Node emit `Error: aborted` on `req`; with no
       // listener it crashes the process (node:_http_server abortIncoming). Guard it — an aborted
       // request must never take down the pod-agent (confirmed via the e2e stack, 2026-09-08).
@@ -3059,6 +3065,7 @@ export class AgentServer {
 
   private onConnection(ws: WebSocket): void {
     this.clients.add(ws);
+    this.lastInterestAt = Date.now();
     this.log.info("client_attached", { clients: this.clients.size });
     // Immediately report status so a fresh client can render chips/idle.
     this.sendStatus(ws);
@@ -3701,6 +3708,7 @@ export class AgentServer {
     const hash = paneHash(pane);
     if (hash === this.lastPaneHash) return;
     this.lastPaneHash = hash;
+    this.lastPaneChangeAt = Date.now();
     try {
       appendFileSync(TERMINAL_LOG, `\n=== ${new Date().toISOString()} ===\n${pane}\n`);
       if (statSync(TERMINAL_LOG).size > TERMINAL_LOG_CAP) {
@@ -4256,8 +4264,16 @@ export class AgentServer {
     await new Promise<void>((resolve) => this.http.listen(this.opts.port, this.opts.host, resolve));
     this.metrics.start();
     await this.startRelayProxy();
-    this.tick = setInterval(() => void this.onTick(), this.opts.tickMs);
-    this.windowTick = setInterval(() => void this.refreshWindows(), 1_000); // fast tab-close reflection
+    this.tick = setInterval(() => {
+      const now = Date.now();
+      const r = idleTickDue({ clients: this.clients.size, sinceActiveMs: now - Math.max(this.lastInterestAt, this.lastPaneChangeAt), skips: this.idleSkips });
+      this.idleSkips = r.skips;
+      if (r.run) void this.onTick();
+    }, this.opts.tickMs);
+    // Fast tab-close reflection — only someone watching the tab strip needs it (a tmux spawn per second).
+    this.windowTick = setInterval(() => {
+      if (this.clients.size > 0) void this.refreshWindows();
+    }, 1_000);
     // Cache the agent's window index before the first greet, so agentTarget()
     // resolves to the agent window (not the bare session) from the very start.
     await this.refreshWindows();
@@ -4373,6 +4389,18 @@ export class AgentServer {
 /** The app bundle in /usr/local/lib/podway/current/VERSION (podway-bundle-apply); null when the image has
  * no releases. The server reads it ONCE at start (startedBundleId): /healthz must name the bundle this
  * process runs, never one switched in after it started. */
+/** Idle back-off (Phoenix box at load 160 / 24 threads, 2026-12-20): every tick spawns ~9 tmux
+ * clients (capture-pane x7, list-windows) and the 1 s window poll 3 more — ~4 forks/s, ~10-15 % of a
+ * core per idle pod. Nobody watching and nothing changed for IDLE_AFTER_MS → run only every
+ * IDLE_TICK_EVERY-th tick (3 s → 15 s). A WS client, any HTTP request or a pane change is back at
+ * full speed on the next tick. */
+export const IDLE_AFTER_MS = 2 * 60_000;
+export const IDLE_TICK_EVERY = 5;
+export function idleTickDue(o: { clients: number; sinceActiveMs: number; skips: number }): { run: boolean; skips: number } {
+  if (o.clients > 0 || o.sinceActiveMs < IDLE_AFTER_MS) return { run: true, skips: 0 };
+  return o.skips + 1 >= IDLE_TICK_EVERY ? { run: true, skips: 0 } : { run: false, skips: o.skips + 1 };
+}
+
 export function currentBundleId(path = "/usr/local/lib/podway/current/VERSION"): string | null {
   try {
     const v = readFileSync(path, "utf8").trim();

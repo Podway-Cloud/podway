@@ -1742,3 +1742,20 @@ or unparseable SHALL mean the previous behaviour exactly (the fixed back-off; pi
 #### Scenario: No saved schedule
 - **WHEN** the spec's `relentless` block has only `hold`, `wake`, `autopick`
 - **THEN** wakes SHALL come 20 idle minutes, then 20, 40, 80, 160 minutes, then every 4 hours, every day
+
+### Requirement: The status tick backs off when nobody is watching
+
+The pod-agent's status tick (`tickMs`, 3 s) and its window-list poll (1 s) each spawn tmux clients. When no
+WebSocket client is attached, no HTTP request arrived and the session pane has not changed for 2 minutes
+(`IDLE_AFTER_MS`), the tick SHALL run only every 5th time (`IDLE_TICK_EVERY`, i.e. every 15 s), and the 1 s
+window-list poll SHALL run only while a WebSocket client is attached. An attach, any HTTP request or a pane
+change SHALL return the tick to full speed on its next run. (Measured 2026-12-20: an idle pod went from 242 to
+36 tmux spawns a minute and its VM's host CPU from 5.9 % to 3.0 % of a core.)
+
+#### Scenario: Idle pod with no viewer
+- **WHEN** no client is attached and nothing changed for 2 minutes
+- **THEN** the watchdogs, link scan and status capture SHALL run every 15 s instead of every 3 s
+
+#### Scenario: The owner opens the cockpit
+- **WHEN** a WebSocket client attaches or an HTTP request arrives
+- **THEN** the next tick SHALL run at full speed
