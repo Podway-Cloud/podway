@@ -6,6 +6,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { dirname as pathDirname } from "node:path";
 import { execFile, execFileSync } from "node:child_process";
 import { OomWatcher } from "./oom-watcher.js";
+import { readAccessToken, syncRcTitles } from "./rc-title-sync.js";
 import { parseOomKillCount } from "./oom-cgroup.js";
 import { TunnelMux } from "./relay-tunnel.js";
 import { RelayProxy } from "./relay-proxy.js";
@@ -25,6 +26,7 @@ import {
   credentialPlan,
   reconnectLanded,
   sessionStateFromDisk,
+  liveBridgeSessions,
   codexActivityFromDisk,
   lastAgentActivityMs,
   firstOwnerTurnReader,
@@ -353,6 +355,10 @@ export class AgentServer {
   // — no web action we can hook) disappears from the tab strip within ~1s instead of waiting up to a
   // full tickMs (3s) for the next onTick. refreshWindows broadcasts only on change, so this is cheap.
   private windowTick?: NodeJS.Timeout;
+  /** RC title sync (rc-title-sync.ts): its timer, an in-flight guard, failure kinds already logged. */
+  private rcTitleTick?: NodeJS.Timeout;
+  private rcTitleBusy = false;
+  private readonly rcTitleFailed = new Set<string>();
   private refreshingWindows = false;
   private lastLinks: string[] = [];
   private lastWindows: WindowInfo[] = [];
@@ -3906,6 +3912,26 @@ export class AgentServer {
    * 3×/30s retry budget and re-arm on every resume (the afisha loop). Skip it; the cockpit's
    * loginExpired detection + Reconnect own recovery. Fail OPEN (unreadable creds → not expired) so a
    * transient read error never silently disables RC for a healthy login. */
+  /** One RC title sync pass — skipped while RC is yielded to T3 or the login is expired. Never throws. */
+  private async syncRcTitle(): Promise<void> {
+    if (this.rcTitleBusy || !this.greeter || !this.credential) return;
+    if (existsSync(CLAUDE_RC_OFF) || this.primaryLoginExpired()) return;
+    this.rcTitleBusy = true;
+    try {
+      await syncRcTitles({
+        sessions: liveBridgeSessions(),
+        podTitle: this.greeter.rcTitle,
+        token: readAccessToken(this.credential.path),
+        log: (event, detail) => this.log.info(event, detail),
+        failed: this.rcTitleFailed,
+      });
+    } catch {
+      /* syncRcTitles never throws; belt and braces for a timer callback */
+    } finally {
+      this.rcTitleBusy = false;
+    }
+  }
+
   private primaryLoginExpired(): boolean {
     if (!this.credential) return false;
     try {
@@ -4297,6 +4323,11 @@ export class AgentServer {
     // pairable from the Codex app. No-ops unless codex + authed + standalone present;
     // when unauthed at boot it starts after login (maybeRespawnAfterLogin).
     this.ensureCodexDaemon("boot");
+    // Claude only (the greeter exists only for a Claude primary): keep the app's RC title = Claude's own.
+    if (this.greeter && this.credential && this.credential.agent !== "codex" && process.env.PODWAY_RC_TITLE_SYNC !== "0") {
+      this.rcTitleTick = setInterval(() => void this.syncRcTitle(), 60_000);
+      this.rcTitleTick.unref?.();
+    }
     // Watch for suspend/resume so remote control comes back on every wake — for
     // Claude re-run the greeter's /remote-control, for Codex restart the daemon.
     if (this.greeter || this.credential?.agent === "codex") {
@@ -4369,6 +4400,7 @@ export class AgentServer {
     if (this.exitTimer) clearTimeout(this.exitTimer);
     if (this.tick) clearInterval(this.tick);
     if (this.windowTick) clearInterval(this.windowTick);
+    if (this.rcTitleTick) clearInterval(this.rcTitleTick);
     this.metrics.stop();
     this.remoteSignin.stop("shutdown");
     this.stopResumeWatch?.();

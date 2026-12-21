@@ -229,6 +229,30 @@ observed, in a mode-0600 state file. On each greet it compares the currently obs
 - **WHEN** a pod whose agent is Codex boots
 - **THEN** the boot command contains no `--remote-control` flag
 
+### Requirement: The app's Remote Control title follows Claude's own session title
+
+Claude Code's local `/rename` (and so the greeter's) only writes a `custom-title` line into the session
+transcript; the Claude app's RC title is derived server-side from the session's 1st and 3rd message,
+so a scheduler line could become the title. A rename made IN the app also lands in the transcript as
+a `custom-title` line. The pod-agent SHALL therefore, for a Claude primary only, about every 60 s,
+set each live RC session's app title to the LAST `customTitle` in that session's transcript (read
+from a bounded tail, never the whole file), or to the pod title if there is none, sanitized like the
+boot title. It reads the title with `GET /v1/code/sessions/<id>` and writes it only when it differs,
+with `PATCH /v1/sessions/<id>`, using the agent's own OAuth token. This API is not public: any
+failure (missing token or session, non-2xx, network error, unexpected JSON) SHALL do nothing, never
+throw, and be logged at most once per failure kind. It SHALL NOT run while RC is yielded to T3, while
+the primary login is expired, or with `PODWAY_RC_TITLE_SYNC=0`.
+
+#### Scenario: A job line that became the app title is put back
+
+- **GIVEN** the transcript's last `custom-title` is "podway dev" and the app shows "⏰ backup — podway job start"
+- **WHEN** the title sync runs
+- **THEN** the pod-agent SHALL PATCH the RC session title to "podway dev" and log `rc_title_synced` once
+
+#### Scenario: The sessions API refuses
+
+- **WHEN** the title GET returns non-2xx, fails, or returns unexpected JSON
+- **THEN** no PATCH SHALL be sent and the failure SHALL be logged once per kind, not every minute
 
 ### Requirement: The environment's .claude layer is seeded once the pod-spec is present
 

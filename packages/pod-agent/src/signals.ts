@@ -552,6 +552,30 @@ const CODEX_SESSIONS_DIR = "/home/dev/.codex/sessions";
  * afisha crawler (2026-10-25) that file was 475 MB, so the pod-agent peaked at 2.75 GB and the pod
  * hit out-of-memory when its crawl spiked too.
  */
+/** Every live Claude with Remote Control on: its bridge id ("session_…") and its transcript path
+ * (`~/.claude/projects/<cwd-with-slashes-as-dashes>/<sessionId>.jsonl`, the mapping boot.ts uses). */
+export function liveBridgeSessions(claudeRoot = CLAUDE_PROJECTS_DIR): { bridgeSessionId: string; transcript: string }[] {
+  let files: string[];
+  try {
+    files = readdirSync(sessionsDir());
+  } catch {
+    return [];
+  }
+  const out: { bridgeSessionId: string; transcript: string }[] = [];
+  for (const f of files) {
+    if (!f.endsWith(".json") || !pidAlive(f.slice(0, -".json".length))) continue;
+    try {
+      const j = JSON.parse(readFileSync(`${sessionsDir()}/${f}`, "utf8")) as { bridgeSessionId?: unknown; sessionId?: unknown; cwd?: unknown };
+      if (typeof j.bridgeSessionId !== "string" || !j.bridgeSessionId.startsWith("session_")) continue;
+      if (typeof j.sessionId !== "string" || typeof j.cwd !== "string") continue;
+      out.push({ bridgeSessionId: j.bridgeSessionId, transcript: `${claudeRoot}/${j.cwd.replace(/\//g, "-")}/${j.sessionId}.jsonl` });
+    } catch {
+      // skip unreadable/partial files
+    }
+  }
+  return out;
+}
+
 /** PIDs of the live Claude sessions (~/.claude/sessions/<pid>.json). */
 export function claudeSessionPids(): number[] {
   try {
