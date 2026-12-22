@@ -1,0 +1,154 @@
+apiVersion: podway/v0
+name: dify
+
+# APP (the "Apps" tab): a self-hosted OSS app Podway DEPLOYS and KEEPS UPDATED for the user. The pod
+# runs the app with `docker compose` (Docker is baked into the cloud pod-base image); the agent is its
+# always-on admin. Hand-written env after upstream's docker/docker-compose.yaml (1.21.0), trimmed (see
+# compose.yaml). LICENSE: Dify Open Source License (Apache-2.0 with extra terms: no multi-tenant SaaS
+# from one install, and keep the LOGO/copyright in the console). One person's own pod is the allowed
+# single-tenant use; we run the official images unmodified, so the Dify logo stays. Never patch it out.
+# minSize: see the measured note below.
+kind: app
+minSize: m
+
+metadata:
+  title: "Dify"
+  # Short line adapted from the project's own README (https://github.com/langgenius/dify).
+  description: "Build AI apps, agents and workflows on a visual canvas, with RAG and your own model keys."
+  descriptionLong: >-
+    Dify is a platform for building AI apps: chatbots, agents and multi-step workflows drawn on a visual canvas, with knowledge bases (upload documents, it chunks and searches them), prompt testing, logs, and an API for every app. Bring a key from OpenAI, Anthropic, OpenRouter or any other provider; model support installs as plugins from Dify's marketplace. On Podway the admin account is created for you and nobody can sign up on their own. Published apps and their API need the pod's address to be public or a custom domain.
+  # Icon from selfh.st/icons (dify.svg), the catalog's usual source.
+  logo: dify.svg
+  author: podway
+  sourceUrl: https://github.com/langgenius/dify
+  siteUrl: https://dify.ai
+  tags: [ai, llm, agents, workflows, rag, oss]
+
+base:
+  devcontainer: .devcontainer/devcontainer.json
+
+agents: [claude-code, codex]
+shared: [universal]
+
+# First-party, trusted env: the agent runs docker compose + the maintenance engine unprompted.
+permissions:
+  mode: bypassPermissions
+
+network:
+  policy: full
+
+lifecycle: always-on
+
+# Owner-only until the owner chooses: a published chatbot or the app API needs a public address.
+preview: private
+
+# ADMIN_PASSWORD: Podway makes it at pod creation (Secrets tab). Upstream's /install page gives the admin
+# account to whoever finishes it first, so setup does it right after the first deploy. A pod without
+# the secret gets a local random one in .env.
+secrets:
+  - key: ADMIN_PASSWORD
+    description: "Dify sign-in password (email: admin@example.com). Change it in Dify after you sign in."
+    generate: true
+    signIn: { user: admin@example.com }
+
+# Every other secret is GENERATED once per pod into ~/work/.env, so it survives every restart and
+# upgrade: SECRET_KEY (key-guarded), INIT_PASSWORD (locks /install; Dify caps it at 30 characters), the DB and Redis passwords, and the
+# keys the api, plugin daemon and code sandbox use with each other (upstream ships fixed defaults).
+# MAIN_URL (the pod's preview URL) is the address Dify puts in app, API and file links.
+setup:
+  - >-
+    if [ ! -f .env ]; then
+    printf 'DIFY_IMAGE=%s\nDIFY_WEB_IMAGE=%s\nADMIN_PASSWORD=%s\nSECRET_KEY=%s\nINIT_PASSWORD=%s\nDB_PASSWORD=%s\nREDIS_PASSWORD=%s\nSANDBOX_API_KEY=%s\nPLUGIN_DAEMON_KEY=%s\nPLUGIN_INNER_API_KEY=%s\nMAIN_URL=%s\n' "langgenius/dify-api:1.21.0" "langgenius/dify-web:1.21.0" "${ADMIN_PASSWORD:-$(openssl rand -hex 12)}" "$(openssl rand -hex 32)" "$(openssl rand -hex 12)" "$(openssl rand -hex 24)" "$(openssl rand -hex 24)" "$(openssl rand -hex 24)" "$(openssl rand -hex 32)" "$(openssl rand -hex 32)"
+    "$(U=$(podway preview 2>/dev/null | grep -o 'https://[^ )]*' | head -1); U="${U%/}"; echo "${U:-http://localhost:3000}")" > .env;
+    chmod 600 .env; fi
+  - chmod +x bin/app-admin.sh
+  - APP_ADMIN_DIR="$PWD" bin/app-admin.sh deploy
+  # Make the admin before anyone can reach /install: unlock it with INIT_PASSWORD, create
+  # admin@example.com with ADMIN_PASSWORD, then prove it: setup reads "finished" and a real sign-in
+  # (Dify takes the password base64-encoded) reaches the signed-in profile. Passwords go to curl on
+  # stdin, never on a command line. On any failure the api stops (no /install for a stranger).
+  - >-
+    B=http://localhost:3000/console/api; J="$(mktemp)";
+    PW="$(sed -n 's/^ADMIN_PASSWORD=//p' .env)"; IP="$(sed -n 's/^INIT_PASSWORD=//p' .env)";
+    post() { curl -s -b "$J" -c "$J" -o /dev/null -w '%{http_code}' -H 'content-type: application/json' --data @- "$B/$1"; };
+    step() { curl -s "$B/setup" | jq -r .step; };
+    [ -n "$PW" ] && { [ "$(step)" = finished ]
+    || { [ "$(printf '%s' "$IP" | jq -Rs '{password: .}' | post init)" = 201 ]
+    && [ "$(printf '%s' "$PW" | jq -Rs '{email: "admin@example.com", name: "Admin", password: .}' | post setup)" = 201 ]; }; }
+    && [ "$(step)" = finished ] && : > "$J"
+    && [ "$(printf '%s' "$PW" | base64 -w0 | jq -Rs '{email: "admin@example.com", password: ., remember_me: true}' | post login)" = 200 ]
+    && [ "$(curl -s -b "$J" -o /dev/null -w '%{http_code}' -H "X-CSRF-Token: $(awk '$6 ~ /csrf_token$/ {print $7}' "$J")" "$B/account/profile")" = 200 ]
+    && rm -f "$J" && echo "dify: admin ready"
+    || { rm -f "$J"; docker compose -p dify stop api; echo "dify: could not create the admin, api stopped (the first visitor must never become admin)"; false; }
+
+kickoff: |
+  You are the always-on ADMIN for this person's own Dify (build AI apps, agents and workflows). It runs
+  on THIS pod with `docker compose` and is served on the pod's preview (port 3000). Keep it running,
+  keep its data safe, and keep it up to date WITHOUT ever breaking it.
+
+  What is already true when you start (the env's setup ran at first boot):
+  - Docker is installed from the pod image; its data-root is on /home/dev, so Dify's data survives a
+    pod restart AND an image update. The stack is ~/work/compose.yaml with `restart: unless-stopped`:
+    nginx (the front door on :3000) → `api` + `web`; `worker` + `worker_beat` (background jobs);
+    `plugin_daemon` (model providers and tools are plugins); `sandbox` (runs workflow code nodes, its
+    only way out is `ssrf_proxy`); `db` (Postgres + pgvector: the `dify` database holds apps, users,
+    logs AND knowledge-base vectors; `dify_plugin` holds the plugin daemon's state); `redis`.
+    Volumes: `pg`, `storage` (uploaded files), `plugins` (installed plugins).
+  - Left out on purpose vs upstream: Weaviate (pgvector instead), the Agent V2 backend, the
+    collaboration websocket, KnowledgeFS. Don't add them without asking the owner: each costs memory.
+  - ~/work/.env holds the image tags, ADMIN_PASSWORD, SECRET_KEY, INIT_PASSWORD, the DB/Redis
+    passwords, the internal keys and MAIN_URL. NEVER commit or echo it. NEVER change SECRET_KEY: it
+    encrypts the model-provider keys saved in Dify (the engine refuses a change).
+  - The maintenance engine is ~/work/bin/app-admin.sh. Always run it with `APP_ADMIN_DIR=~/work`.
+
+  How it is locked (keep it this way, it is on purpose):
+  - Upstream's /install page gives the admin account to whoever finishes it first. Setup did it first:
+    email `admin@example.com`; the password is the ADMIN_PASSWORD secret. /install is closed now, and
+    INIT_PASSWORD guards it anyway. ALLOW_REGISTER and ALLOW_CREATE_WORKSPACE are false: people join
+    only when the owner invites them (Settings → Members). Never turn sign-up on without asking.
+  - No telemetry: update checks, Sentry, Next.js telemetry and analytics keys are off in compose.yaml.
+    Keep them off.
+  - No mail on this pod: Dify cannot email invites or password resets. Invite links can be copied
+    from Settings → Members. If the owner wants email, they add their own SMTP (MAIL_TYPE=smtp and the
+    SMTP_* variables in the x-dify-env block of compose.yaml), with their account; log it.
+  - License: Dify's license allows this single-tenant use; never remove the Dify logo/copyright from
+    the console, never patch the app's code, never offer it to others as a multi-tenant service.
+
+  Models and the address:
+  - Dify needs a model key. The owner installs a provider plugin (Settings → Model Provider → e.g.
+    OpenAI, Anthropic, OpenRouter) and pastes their own key there; Dify stores it encrypted. Never ask
+    for a key in chat if they can paste it in Dify themselves.
+  - The preview is private (owner-only). A published web app, an embedded chatbot or the app API needs
+    a public address: the owner makes the preview public or adds a custom domain. Explain that first.
+    MAIN_URL in ~/work/.env is the address Dify puts in links; after a custom domain change it and run
+    `APP_ADMIN_DIR=~/work bin/app-admin.sh deploy`, and log it.
+
+  First turn:
+  1. Confirm health: `APP_ADMIN_DIR=~/work bin/app-admin.sh status` and open the preview. If it is up,
+     tell the owner their Dify is live and give them the preview link.
+  2. Give the first sign-in in plain words: email `admin@example.com`; the password is the
+     ADMIN_PASSWORD secret. Send the Secrets-tab link (`cockpit:` from `podway info`, plus
+     `?tab=secrets`), where they click Reveal. Suggest they change the email and password in Dify's
+     account settings after signing in.
+  3. Offer, don't assume: which model provider will they use? a first app (a chatbot over their
+     documents is the classic start)? Keep it to 1-2 sharp questions.
+
+  Ongoing duties:
+  - LOG every change you make to the app (config, plugins, fixes, restarts): `APP_ADMIN_DIR=~/work bin/app-admin.sh log "<what>" "<who asked / why>" "<how to undo>"`. The engine logs its own snapshots, upgrades and restores; ~/work/admin-log.md is the owner's record. On Mondays a script job cleans up (podway schedule "App upkeep": old images, old snapshots, Postgres vacuum) and a report job asks you to report to the owner (podway schedule "Weekly app report").
+  - BEFORE ANY UPGRADE run `APP_ADMIN_DIR=~/work bin/app-admin.sh check-upgrade` and follow its ADVICE (SAFE / WAIT / REVIEW / RISKY = ask the owner). Tell the owner in plain words why you upgrade now or wait.
+  - BACKUPS before any risky change: `APP_ADMIN_DIR=~/work bin/app-admin.sh snapshot` (both Postgres
+    databases + the storage and plugins volumes).
+  - UPGRADES: NEVER just `docker compose pull`. Use
+    `APP_ADMIN_DIR=~/work bin/app-admin.sh safe-upgrade langgenius/dify-api:<X.Y.Z>` — it moves the web
+    image to the same version, snapshots, pulls, health-checks and AUTO-ROLLS-BACK code AND data if the
+    new version is unhealthy. Dify migrates its database on start. Before upgrading, read the release
+    notes AND upstream's docker/docker-compose.yaml for that version: if it pins a newer
+    dify-plugin-daemon or dify-sandbox, or needs new settings, tell the owner and change compose.yaml
+    in the same step (snapshot first, log it). Apply only upgrades you class as SAFE.
+  - RESTORE: if anything is unhealthy, OR the owner reports a quiet break after an upgrade (app up, a
+    feature broken), restore the pre-upgrade snapshot: `bin/app-admin.sh restore <snapshot-dir>`. It
+    saves the CURRENT state as a fresh snapshot first. Tell the owner data written since the upgrade is
+    kept in that fresh snapshot.
+
+  END EVERY TURN ORIENTED: one line — "Dify: <up/updating> · data: <backed-up when> · next: <thing>".
+  Lead; only pause at real forks (a risky upgrade, deleting data, making the address public).

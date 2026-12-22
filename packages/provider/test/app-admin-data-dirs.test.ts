@@ -150,6 +150,60 @@ describe("app-admin mongo adapter", () => {
   });
 });
 
+/** Multi-service apps (Dify, SigNoz): a second postgres database, a sibling image on the same tag, and a
+ * list of services to stop while volumes are copied. */
+describe("app-admin multi-service knobs", () => {
+  it("DB_EXTRA_NAMES dumps every database and restore rebuilds each from its own dump", () => {
+    const t = setup('DB_TYPE=postgres\nDB_SERVICE=db\nDB_USER=postgres\nDB_NAME=dify\nDB_EXTRA_NAMES="dify_plugin"\n');
+    try {
+      t.run(["snapshot"]);
+      const [snap] = t.snaps();
+      expect(readdirSync(snap).sort()).toEqual(["db-dify_plugin.dump", "db.dump", "env"]);
+      expect(t.dockerLog()).toContain("docker compose exec -T db pg_dump -U postgres -Fc dify\n");
+      expect(t.dockerLog()).toContain("docker compose exec -T db pg_dump -U postgres -Fc dify_plugin\n");
+      expect(t.run(["restore", snap])).toMatch(/RESTORED healthy/);
+      expect(t.dockerLog()).toContain("pg_restore -U postgres -d dify --no-owner --exit-on-error");
+      expect(t.dockerLog()).toContain("pg_restore -U postgres -d dify_plugin --no-owner --exit-on-error");
+    } finally {
+      t.done();
+    }
+  });
+
+  it("APP_TAG_VARS moves a sibling image to the upgrade's tag, and a failed pull touches neither", () => {
+    const t = setup('APP_TAG_VARS="W_IMAGE"\n');
+    try {
+      writeFileSync(path.join(t.dir, ".env"), "T_IMAGE=example/app:1.0\nW_IMAGE=example/web:1.0\n");
+      expect(() => t.run(["safe-upgrade", "example/app:nope"], { FAKE_PULL_FAIL: "1" })).toThrow();
+      expect(readFileSync(path.join(t.dir, ".env"), "utf8")).toBe("T_IMAGE=example/app:1.0\nW_IMAGE=example/web:1.0\n");
+      expect(t.run(["safe-upgrade", "example/app:2.0"])).toMatch(/UPGRADE OK/);
+      expect(readFileSync(path.join(t.dir, ".env"), "utf8")).toBe("T_IMAGE=example/app:2.0\nW_IMAGE=example/web:2.0\n");
+      // the whole stack is pulled (both images), not just the app service
+      expect(t.dockerLog()).toMatch(/^docker compose pull\s*$/m);
+      // the pre-upgrade snapshot carries BOTH old tags, so a rollback brings them back together
+      const [snap] = t.snaps();
+      expect(readFileSync(path.join(snap, "env"), "utf8")).toBe("T_IMAGE=example/app:1.0\nW_IMAGE=example/web:1.0\n");
+    } finally {
+      t.done();
+    }
+  });
+
+  it("APP_SNAPSHOT_STOP can name the services to stop around the copy", () => {
+    const t = setup('APP_DATA_DIRS="data"\nAPP_SNAPSHOT_STOP="ingester app store"\n');
+    try {
+      t.run(["snapshot"], { FAKE_RUNNING: "1" });
+      const lines = t.dockerLog().split("\n");
+      const stop = lines.indexOf("docker compose stop ingester app store");
+      const tar = lines.findIndex((l) => l.startsWith("docker run") && l.includes("dir-data.tgz"));
+      const start = lines.indexOf("docker compose start ingester app store");
+      expect(stop).toBeGreaterThanOrEqual(0);
+      expect(tar).toBeGreaterThan(stop);
+      expect(start).toBeGreaterThan(tar);
+    } finally {
+      t.done();
+    }
+  });
+});
+
 /** DB_EXTRA_NAMES (Formbricks: SpiceDB's permission graph lives in its own `spicedb` database on the same
  * Postgres): a snapshot dumps every listed database next to db.dump, and a restore rebuilds and loads each,
  * so the graph rolls back WITH the app's data instead of staying on the failed release's state. */

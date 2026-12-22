@@ -53,7 +53,16 @@ An app whose state is BIND-MOUNTED instead of a named volume lists those dirs (r
 `APP_DATA_DIRS`; snapshot and restore archive them like volumes (`dir-<name>.tgz`, through a root
 container, since the app writes them as its own uid). `APP_SNAPSHOT_STOP=1` stops the app service while
 a snapshot copies its data and starts it again only if it was running, for apps that keep live SQLite
-files there (OpenClaw). Apps that set neither behave exactly as before.
+files there (OpenClaw); `APP_SNAPSHOT_STOP` may instead name the services to stop (SigNoz stops nginx,
+the collector, SigNoz and ClickHouse so ClickHouse's files hold still). Apps that set neither behave
+exactly as before.
+
+Multi-image apps: `APP_TAG_VARS` lists more `.env` image vars that run the SAME tag as the app's image
+(Dify's `langgenius/dify-web` next to `langgenius/dify-api`). `safe-upgrade` pulls the whole stack on the
+target tag before it touches anything, moves every listed var to that tag after the snapshot, and the
+snapshot's `.env` carries the old tags, so a rollback brings them back together. `DB_EXTRA_NAMES`
+(postgres) lists more databases on the same server that are dumped next to `DB_NAME`
+(`db-<name>.dump`) and rebuilt from their own dump on restore (Dify's plugin daemon keeps `dify_plugin`).
 
 A Postgres app whose state spans more than one database on its server lists the others in
 `DB_EXTRA_NAMES`; snapshot dumps each to `db-<name>.dump` beside `db.dump`, and restore rebuilds and loads
@@ -427,7 +436,8 @@ unknown-app fallback (sign-in when signed out, the catalog when signed in), neve
 A pod's address can become public, so a FRESH app pod SHALL NOT give its admin account to whoever opens
 it first, SHALL NOT accept a login the app ships with, and SHALL NOT serve a dashboard with no login.
 Every app that would (Umami, Glance, Uptime Kuma, Metabase, Ghost, Actual Budget, listmonk, Password
-Pusher, Checkmate, Dolibarr, Headscale's web admin, Kener, DocuSeal, HeyForm, Formbricks, changedetection.io)
+Pusher, Checkmate, Dolibarr, Headscale's web admin, Kener, DocuSeal, HeyForm, Formbricks, changedetection.io,
+Dify, Discourse, SigNoz)
 declares a
 generated `ADMIN_PASSWORD` pod secret (Secrets tab; setup writes a local random one to `.env` on a pod
 without it), and its kickoff tells the owner the sign-in and that the password is in the Secrets tab.
@@ -502,6 +512,32 @@ The lock is the smallest the app supports:
   and `INTEGRATION_ENCRYPTION_KEY` are generated per pod (the key guard pins the last); `TRUST_PROXY: "1"`
   (podway-gateway is the one proxy). MongoDB is the official `mongo` image (it carries mongodump for
   snapshots) and Redis replaces upstream's KeyDB.
+- the app gives its admin to whoever finishes `/install` first: Dify. `INIT_PASSWORD` (generated per pod,
+  ≤30 characters, Dify's cap) locks `/install` from the first start; setup's last step unlocks it
+  (`/console/api/init`), creates `admin@example.com` with `ADMIN_PASSWORD` (`/console/api/setup`), and
+  passes only when setup reads `finished` and a real sign-in (Dify takes the password base64-encoded)
+  reaches `/console/api/account/profile`; on failure it stops the `api` service. `ALLOW_REGISTER` and
+  `ALLOW_CREATE_WORKSPACE` are false (people join by invite). The secrets upstream ships as fixed defaults
+  (plugin daemon key, inner API key, sandbox key, Redis password) are generated per pod, `SECRET_KEY`
+  (encrypts saved model-provider keys) is pinned by the key guard, the update check, Sentry and Next.js
+  telemetry are off, and the code sandbox's only route out is the SSRF proxy (an `internal` network).
+- the app's first admin would confirm by EMAIL, which a pod cannot send: Discourse (the official prebuilt
+  `discourse/discourse` web image, ESR line, with Postgres 18 + pgvector and Redis). Setup's last step runs
+  `admin.rb` through `rails runner` (password in the environment, script on stdin): an active, approved
+  `admin@example.com` admin, then `invite_only` and `must_approve_users` on, anonymous statistics and
+  version checks off; it passes only with exactly one user who is the admin and a real CSRF + session
+  sign-in. With `invite_only`, Discourse answers a sign-up with a fake "activation mail sent" and creates no
+  user. Without SMTP it sends no mail at all (sign-up, invite, reset): people join through invite LINKS,
+  and the long description and kickoff say so; optional `DISCOURSE_SMTP_*` in `.env` turn mail on.
+- the app makes whoever registers first the admin of its only organisation: SigNoz. Setup's last step
+  registers `admin@example.com` (`/api/v1/register`) with a throwaway password, because SigNoz's rule (upper,
+  lower, digit, symbol) refuses the generated hex, sets the stored bcrypt hash to `ADMIN_PASSWORD`
+  (`config/admin-password.sql`, pgcrypto in the maintenance database), and passes only with a sign-in that
+  reads the signed-in user; SigNoz then answers further registrations "self-registration is disabled".
+  Telemetry INTO SigNoz (OTLP/HTTP `/v1/traces|metrics|logs` through the :3000 front door) needs the
+  generated `INGEST_TOKEN` secret (`Authorization: Bearer` or `signoz-ingestion-key`), else 401; the
+  collector's own ports are never published. The stats reporter and analytics are off and the JWT secret
+  is generated per pod.
 - the app has no accounts, only one optional password that is off by default: changedetection.io (anyone who
   reaches it could add watches that make the pod fetch any URL). Setup writes `SALTED_PASS` (the app's own
   format: base64 of a 32-byte salt + PBKDF2-SHA256 of `ADMIN_PASSWORD`, 100000 rounds) to `.env` and compose
@@ -531,7 +567,8 @@ this change keep their files unchanged; new pods only (the envs ship in the next
   sign-up form, Checkmate's `/api/v1/auth/register` with or without a made-up invite token, Dolibarr's
   `install.php` or any `/install/` step, Kener's sign-up action, DocuSeal's `/setup`, HeyForm's `signUp`
   with or without a made-up invite, Formbricks' `/api/internal/signups` with or without a made-up setup
-  token) on a new
+  token, Dify's `/console/api/setup` with or without `/console/api/init`, Discourse's sign-up, SigNoz's
+  `/api/v1/register`) on a new
   pod after setup
 - **THEN** the app refuses (already set up) and no new admin exists
 
@@ -545,7 +582,7 @@ this change keep their files unchanged; new pods only (the envs ship in the next
 - **THEN** they are signed in as the app's admin (Uptime Kuma, Metabase superuser, Ghost Owner,
   listmonk Super Admin, Umami admin, Glance, Actual Budget, Password Pusher admin, Checkmate Super Admin,
   Dolibarr `admin`, Headscale's Headplane owner, Kener owner, DocuSeal admin, HeyForm account, Formbricks
-  owner, changedetection.io)
+  owner, changedetection.io, Dify admin, Discourse admin, SigNoz admin)
 
 #### Scenario: A stranger cannot create a Password Pusher push
 - **WHEN** someone who is not signed in tries to create a push (the web form or `POST /p.json`)

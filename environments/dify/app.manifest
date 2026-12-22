@@ -1,0 +1,24 @@
+# Dify per-app config for the shared app-admin engine (environments/_shared/app-admin).
+APP_PROJECT=dify
+APP_SERVICE=api
+APP_IMAGE_VAR=DIFY_IMAGE
+# The web container runs the same Dify version from its own repo (langgenius/dify-web): a safe-upgrade
+# moves it with the api, and a rollback brings both back.
+APP_TAG_VARS="DIFY_WEB_IMAGE"
+# Through nginx to the api's own health route: a dead api, nginx or route fails it.
+APP_HEALTH_URL=http://localhost:3000/console/api/setup
+# First boot runs ~10 min of database migrations on a busy box (Medium scratch pod,
+# 2026-12-22): 100 (5 min) gave up and stopped the api in the middle of one. 400 = 20 min.
+APP_HEALTH_RETRIES=400
+# Postgres holds the app data AND the knowledge-base vectors (pgvector) in `dify`; the plugin daemon
+# keeps its own `dify_plugin` database on the same server. Both are dumped and restored together.
+DB_TYPE=postgres
+DB_SERVICE=db
+DB_USER=postgres
+DB_NAME=dify
+DB_EXTRA_NAMES="dify_plugin"
+# Uploaded files (storage) and installed plugins with their Python environments (plugins).
+APP_DATA_VOLUMES="storage plugins"
+# SECRET_KEY signs sessions and encrypts the model-provider API keys stored in the database: a changed
+# key makes every saved provider key unreadable.
+KEYGUARD_VAR=SECRET_KEY

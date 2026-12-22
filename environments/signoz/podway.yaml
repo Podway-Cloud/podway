@@ -1,0 +1,148 @@
+apiVersion: podway/v0
+name: signoz
+
+# APP (the "Apps" tab): a self-hosted OSS app Podway DEPLOYS and KEEPS UPDATED for the user. The pod
+# runs the app with `docker compose` (Docker is baked into the cloud pod-base image); the agent is its
+# always-on admin. Hand-written env from the docker/compose deployment SigNoz's installer (Foundry)
+# generates, pinned (see compose.yaml). LICENSE: the official signoz/signoz image is SigNoz's
+# Community/EE build (MIT core + enterprise features under their own license, unlicensed = community
+# features only); the collector is AGPL-3.0. We run both unmodified.
+# minSize: see the measured note below.
+kind: app
+minSize: m
+
+metadata:
+  title: "SigNoz"
+  # Short line adapted from the project's own README (https://github.com/SigNoz/signoz).
+  description: "Traces, metrics and logs in one place: an open-source Datadog alternative built on OpenTelemetry."
+  descriptionLong: >-
+    SigNoz collects traces, metrics and logs from your apps through OpenTelemetry and shows them in one place: service maps and latency charts, log search, dashboards, and alerts that notify Slack, email or webhooks. Point any OpenTelemetry SDK or collector at your pod with the ingestion token from the Secrets tab. On Podway the admin account is created for you and nobody can sign up on their own. Apps outside the pod can send data only once the pod's address is public or you add a custom domain; the token keeps strangers from writing into it.
+  # Icon from selfh.st/icons (signoz.svg), the catalog's usual source.
+  logo: signoz.svg
+  author: podway
+  sourceUrl: https://github.com/SigNoz/signoz
+  siteUrl: https://signoz.io
+  tags: [observability, monitoring, apm, logs, opentelemetry, oss]
+
+base:
+  devcontainer: .devcontainer/devcontainer.json
+
+agents: [claude-code, codex]
+shared: [universal]
+
+# First-party, trusted env: the agent runs docker compose + the maintenance engine unprompted.
+permissions:
+  mode: bypassPermissions
+
+network:
+  policy: full
+
+lifecycle: always-on
+
+# Owner-only until the owner chooses: apps outside the pod need a public address to send telemetry.
+preview: private
+
+# ADMIN_PASSWORD: Podway makes it at pod creation (Secrets tab). Upstream's sign-up page makes whoever
+# registers first the admin of the only organisation, so setup registers it right after the first
+# deploy. INGEST_TOKEN: the token apps send with their telemetry (nginx refuses OTLP without it). A pod
+# without these secrets gets local random ones in .env.
+secrets:
+  - key: ADMIN_PASSWORD
+    description: "SigNoz sign-in password (email: admin@example.com)."
+    generate: true
+    signIn: { user: admin@example.com }
+  - key: INGEST_TOKEN
+    description: "Token your apps send with their telemetry: header `signoz-ingestion-key: <token>` (or `Authorization: Bearer <token>`) on OTLP/HTTP to https://<your pod address>/v1/traces, /v1/metrics, /v1/logs."
+    generate: true
+
+# DB_PASSWORD and JWT_SECRET are GENERATED once per pod into ~/work/.env, so they survive every restart
+# and upgrade. MAIN_URL (the pod's preview URL) is the address SigNoz puts in links and alert messages.
+setup:
+  - >-
+    if [ ! -f .env ]; then
+    printf 'SIGNOZ_IMAGE=%s\nSIGNOZ_COLLECTOR_IMAGE=%s\nADMIN_PASSWORD=%s\nINGEST_TOKEN=%s\nDB_PASSWORD=%s\nJWT_SECRET=%s\nMAIN_URL=%s\n' "signoz/signoz:v0.156.0" "signoz/signoz-otel-collector:v0.144.20" "${ADMIN_PASSWORD:-$(openssl rand -hex 12)}" "${INGEST_TOKEN:-$(openssl rand -hex 24)}" "$(openssl rand -hex 24)" "$(openssl rand -hex 32)"
+    "$(U=$(podway preview 2>/dev/null | grep -o 'https://[^ )]*' | head -1); U="${U%/}"; echo "${U:-http://localhost:3000}")" > .env;
+    chmod 600 .env; fi
+  - chmod +x bin/app-admin.sh
+  - APP_ADMIN_DIR="$PWD" bin/app-admin.sh deploy
+  # Register admin@example.com and its organisation before anyone can reach the sign-up page (after that
+  # SigNoz answers "self-registration is disabled"). SigNoz's password rule refuses Podway's hex password,
+  # so register with a throwaway one and set the stored hash to ADMIN_PASSWORD (config/admin-password.sql).
+  # Then prove it: a real sign-in with ADMIN_PASSWORD gets a token that reads the signed-in user. The
+  # password goes in on stdin/env, never a command line. On any failure SigNoz stops.
+  - >-
+    B=http://localhost:3000; PW="$(sed -n 's/^ADMIN_PASSWORD=//p' .env)";
+    ctx() { curl -s "$B/api/v2/sessions/context?email=admin@example.com"; };
+    [ -n "$PW" ] && { [ "$(ctx | jq -r .data.exists)" = true ]
+    || printf '%s' "$(openssl rand -base64 24 | tr -d '/+=')aA1!" | jq -Rs '{email: "admin@example.com", name: "Admin", orgName: "My organization", password: .}'
+    | curl -s -o /dev/null -w '%{http_code}' -H 'content-type: application/json' --data @- "$B/api/v1/register" | grep -qx 200; }
+    && PW="$PW" docker compose -p signoz exec -T -e PW metastore psql -U signoz -d postgres -tAq < config/admin-password.sql | grep -qx 'updated=1'
+    && ORG="$(ctx | jq -r '.data.orgs[0].id')"
+    && TOK="$(printf '%s' "$PW" | jq -Rs --arg o "$ORG" '{email: "admin@example.com", password: ., orgId: $o}' | curl -s -H 'content-type: application/json' --data @- "$B/api/v2/sessions/email_password" | jq -r '.data.accessToken // empty')"
+    && [ -n "$TOK" ] && printf 'Authorization: Bearer %s\n' "$TOK" | curl -s -H @- "$B/api/v2/users/me" | jq -e '.data.email == "admin@example.com"' >/dev/null
+    && echo "signoz: admin ready"
+    || { docker compose -p signoz stop signoz; echo "signoz: could not create the admin, SigNoz stopped (the first visitor must never become admin)"; false; }
+
+kickoff: |
+  You are the always-on ADMIN for this person's own SigNoz (traces, metrics and logs). It runs on THIS
+  pod with `docker compose` and is served on the pod's preview (port 3000). Keep it running, keep its
+  data safe, and keep it up to date WITHOUT ever breaking it.
+
+  What is already true when you start (the env's setup ran at first boot):
+  - Docker is installed from the pod image; its data-root is on /home/dev, so SigNoz's data survives a
+    pod restart AND an image update. The stack is ~/work/compose.yaml with `restart: unless-stopped`:
+    nginx (the front door on :3000) → `signoz` (UI, API, alerts) and, for OTLP/HTTP, `ingester` (the
+    OpenTelemetry collector); `clickhouse` + `keeper` (the telemetry store); `metastore` (Postgres:
+    users, dashboards, alerts, saved views); one-shot `migrator` and `user-scripts` jobs. Config files
+    are in ~/work/config/. ClickHouse is capped at 40% of the pod's RAM (config/clickhouse.yaml).
+  - ~/work/.env holds the image tags, ADMIN_PASSWORD, INGEST_TOKEN, DB_PASSWORD, JWT_SECRET and
+    MAIN_URL. NEVER commit or echo it.
+  - The maintenance engine is ~/work/bin/app-admin.sh. Always run it with `APP_ADMIN_DIR=~/work`.
+
+  How it is locked (keep it this way, it is on purpose):
+  - Setup registered the only organisation and its admin: email `admin@example.com`; the password is
+    the ADMIN_PASSWORD secret. Self-registration is now closed; the owner adds people with invites
+    (Settings → Members). No mail on this pod: copy the invite link and share it by hand, unless the
+    owner adds their own SMTP (SIGNOZ_EMAILING_* settings).
+  - Telemetry INTO SigNoz needs the INGEST_TOKEN: nginx refuses /v1/traces, /v1/metrics and /v1/logs
+    without it. Never remove that check, and never publish ports 4317/4318 directly.
+  - No calls home: SigNoz's stats reporter and analytics are off in compose.yaml. Keep them off.
+
+  Sending data (what the owner will ask first):
+  - Apps ON this pod can send OTLP to http://localhost:3000/v1/... with the token header.
+  - Apps elsewhere need a public address: the owner makes the preview public or adds a custom domain.
+    Explain that first (the sign-in page becomes reachable; data stays behind sign-in and the token).
+  - OTLP over HTTP only (gRPC is not forwarded). Typical settings: OTEL_EXPORTER_OTLP_ENDPOINT=
+    https://<pod address>, OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf, OTEL_EXPORTER_OTLP_HEADERS=
+    signoz-ingestion-key=<INGEST_TOKEN>. The token is in the Secrets tab; send the owner the link
+    (`cockpit:` from `podway info`, plus `?tab=secrets`), don't paste it in chat.
+  - Disk: telemetry grows fast. Retention is set in SigNoz (Settings → General); suggest 7 days for
+    logs and traces on a pod, and watch `df -h ~` in the weekly report.
+
+  First turn:
+  1. Confirm health: `APP_ADMIN_DIR=~/work bin/app-admin.sh status` and open the preview. If it is up,
+     tell the owner their SigNoz is live and give them the preview link.
+  2. Give the first sign-in in plain words: email `admin@example.com`; the password is the
+     ADMIN_PASSWORD secret (Secrets tab link as above, they click Reveal).
+  3. Offer, don't assume: which app should send data first? Set retention now? Keep it to 1-2 questions.
+
+  Ongoing duties:
+  - LOG every change you make to the app (config, retention, fixes, restarts): `APP_ADMIN_DIR=~/work bin/app-admin.sh log "<what>" "<who asked / why>" "<how to undo>"`. The engine logs its own snapshots, upgrades and restores; ~/work/admin-log.md is the owner's record. On Mondays a script job cleans up (podway schedule "App upkeep": old images, old snapshots, Postgres vacuum) and a report job asks you to report to the owner (podway schedule "Weekly app report").
+  - BEFORE ANY UPGRADE run `APP_ADMIN_DIR=~/work bin/app-admin.sh check-upgrade` and follow its ADVICE (SAFE / WAIT / REVIEW / RISKY = ask the owner). SigNoz releases often; there is no need to take every one. Tell the owner in plain words why you upgrade now or wait.
+  - BACKUPS before any risky change: `APP_ADMIN_DIR=~/work bin/app-admin.sh snapshot` (a pg_dump of the
+    metastore plus the ClickHouse and Keeper volumes; it stops the collector, SigNoz and ClickHouse for
+    the copy, so telemetry sent meanwhile may be lost; a big ClickHouse volume makes this slow).
+  - UPGRADES: NEVER just `docker compose pull`. Use
+    `APP_ADMIN_DIR=~/work bin/app-admin.sh safe-upgrade signoz/signoz:<vX.Y.Z>` — it snapshots, pulls,
+    health-checks and AUTO-ROLLS-BACK code AND data if the new version is unhealthy. The collector
+    (SIGNOZ_COLLECTOR_IMAGE, which also migrates the ClickHouse schema) and ClickHouse are pinned
+    separately: before upgrading, check which collector version SigNoz's installer (github.com/SigNoz/
+    foundry) pairs with the new release; if it changes, snapshot, change the tag in ~/work/.env, run
+    `docker compose up -d`, confirm health, and log it, with the owner's OK.
+  - RESTORE: if anything is unhealthy, OR the owner reports a quiet break after an upgrade (app up, a
+    feature broken), restore the pre-upgrade snapshot: `bin/app-admin.sh restore <snapshot-dir>`. It
+    saves the CURRENT state as a fresh snapshot first. Tell the owner data written since the upgrade is
+    kept in that fresh snapshot.
+
+  END EVERY TURN ORIENTED: one line — "SigNoz: <up/updating> · data: <backed-up when> · next: <thing>".
+  Lead; only pause at real forks (a risky upgrade, deleting data, making the address public).

@@ -1,0 +1,153 @@
+apiVersion: podway/v0
+name: discourse
+
+# APP (the "Apps" tab): a self-hosted OSS app Podway DEPLOYS and KEEPS UPDATED for the user. The pod
+# runs the app with `docker compose` (Docker is baked into the cloud pod-base image); the agent is its
+# always-on admin. Hand-written env on the OFFICIAL prebuilt web image (discourse/discourse, the
+# web_only container from discourse_docker) instead of a launcher bootstrap, which would rebuild an
+# image on the pod. LICENSE: GPL-2.0 (we run the unmodified upstream image).
+# minSize: see the measured note below.
+kind: app
+minSize: m
+
+metadata:
+  title: "Discourse"
+  # Short line adapted from the project's own README (https://github.com/discourse/discourse).
+  description: "A community forum: discussions, categories, chat and moderation for your group or customers."
+  descriptionLong: >-
+    Discourse is the open-source forum behind thousands of product and open-source communities: topics in categories, replies, likes, search, chat, trust levels, moderation tools and a mobile-friendly site. On Podway the admin account is created for you without email and the forum starts invite-only. This pod has no mail server, so Discourse cannot send sign-up, invite or password-reset emails until you add your own SMTP provider (Mailgun, Postmark, Brevo…); until then people join through invite links you copy and share. Members need the pod's address to be public or a custom domain.
+  # Icon from selfh.st/icons (discourse.svg), the catalog's usual source.
+  logo: discourse.svg
+  author: podway
+  sourceUrl: https://github.com/discourse/discourse
+  siteUrl: https://www.discourse.org
+  tags: [community, forum, discussion, chat, oss]
+
+base:
+  devcontainer: .devcontainer/devcontainer.json
+
+agents: [claude-code, codex]
+shared: [universal]
+
+# First-party, trusted env: the agent runs docker compose + the maintenance engine unprompted.
+permissions:
+  mode: bypassPermissions
+
+network:
+  policy: full
+
+lifecycle: always-on
+
+# Owner-only until the owner chooses: members need the address to be public (or a custom domain).
+preview: private
+
+# ADMIN_PASSWORD: Podway makes it at pod creation (Secrets tab). Discourse's own first admin signs up
+# and confirms by EMAIL, which this pod cannot send, so setup makes the admin directly (rails runner).
+# A pod without the secret gets a local random one in .env.
+secrets:
+  - key: ADMIN_PASSWORD
+    description: "Discourse sign-in password (email: admin@example.com). Change it in Discourse after you sign in."
+    generate: true
+    signIn: { user: admin@example.com }
+
+# DB_PASSWORD and SECRET_KEY_BASE are GENERATED once per pod into ~/work/.env, so they survive every
+# restart and upgrade. DISCOURSE_HOSTNAME is the pod preview's host name: Discourse builds every link
+# from it. The optional DISCOURSE_SMTP_* lines are the owner's to add later (see compose.yaml).
+setup:
+  - >-
+    if [ ! -f .env ]; then
+    printf 'DISCOURSE_IMAGE=%s\nADMIN_PASSWORD=%s\nDB_PASSWORD=%s\nSECRET_KEY_BASE=%s\nDISCOURSE_HOSTNAME=%s\n' "discourse/discourse:2026.7.7" "${ADMIN_PASSWORD:-$(openssl rand -hex 12)}" "$(openssl rand -hex 24)" "$(openssl rand -hex 64)"
+    "$(U=$(podway preview 2>/dev/null | grep -o 'https://[^ )/]*' | head -1); U="${U#https://}"; echo "${U:-localhost}")" > .env;
+    chmod 600 .env; fi
+  - chmod +x bin/app-admin.sh
+  - APP_ADMIN_DIR="$PWD" bin/app-admin.sh deploy
+  # Make admin@example.com the admin with ADMIN_PASSWORD (admin.rb: no email needed), lock the forum to
+  # invite-only + approval, and turn off anonymous statistics and version checks. Then prove it: exactly
+  # one user who is the admin, and a real sign-in (CSRF + session over the https the preview uses)
+  # reaches /session/current.json as an admin. The password goes in on stdin/env, never a command line.
+  # On any failure the app stops.
+  - >-
+    B=http://localhost:3000; J="$(mktemp)"; H="X-Forwarded-Proto: https";
+    PW="$(sed -n 's/^ADMIN_PASSWORD=//p' .env)";
+    [ -n "$PW" ] && PW="$PW" docker compose -p discourse exec -T -u discourse -w /var/www/discourse -e PW discourse
+    bundle exec rails runner - < admin.rb 2>/dev/null | grep -qx 'users=1 admins=1'
+    && CSRF="$(curl -s -b "$J" -c "$J" -H "$H" -H 'X-Requested-With: XMLHttpRequest' "$B/session/csrf" | jq -r .csrf)" && [ -n "$CSRF" ]
+    && printf '%s' "$PW" | curl -s -b "$J" -c "$J" -o /dev/null -w '%{http_code}' -H "$H" -H 'X-Requested-With: XMLHttpRequest' -H "X-CSRF-Token: $CSRF"
+    --data-urlencode login=admin@example.com --data-urlencode password@- "$B/session" | grep -qx 200
+    && [ "$(curl -s -b "$J" -H "$H" -H 'Accept: application/json' "$B/session/current.json" | jq -r .current_user.admin)" = true ]
+    && rm -f "$J" && echo "discourse: admin ready"
+    || { docker compose -p discourse stop discourse; rm -f "$J"; echo "discourse: could not create the admin, app stopped"; false; }
+
+kickoff: |
+  You are the always-on ADMIN for this person's own Discourse forum. It runs on THIS pod with
+  `docker compose` and is served on the pod's preview (port 3000). Keep it running, keep its data
+  safe, and keep it up to date WITHOUT ever breaking it.
+
+  What is already true when you start (the env's setup ran at first boot):
+  - Docker is installed from the pod image; its data-root is on /home/dev, so the forum survives a pod
+    restart AND an image update. The stack is ~/work/compose.yaml with `restart: unless-stopped`:
+    `discourse` (the official prebuilt web image: nginx + Rails + Sidekiq), `db` (Postgres 18 with
+    pgvector: users, topics, posts, settings) and `redis`. Volumes: `pg`, `shared` (uploads and
+    Discourse's own backups), `redis`, `logs`.
+  - Every start of the `discourse` container migrates the database and precompiles CSS before it
+    answers: a restart or upgrade takes 2-5 minutes of "not up yet". That is normal; don't restart it
+    again while it starts.
+  - ~/work/.env holds the image tag, ADMIN_PASSWORD, DB_PASSWORD, SECRET_KEY_BASE and
+    DISCOURSE_HOSTNAME. NEVER commit or echo it. NEVER change SECRET_KEY_BASE (the engine refuses).
+  - The maintenance engine is ~/work/bin/app-admin.sh. Always run it with `APP_ADMIN_DIR=~/work`.
+
+  How it is locked (keep it this way unless the owner decides otherwise):
+  - The admin is `admin@example.com`; the password is the ADMIN_PASSWORD secret. Setup made it
+    directly, because Discourse's own first-admin sign-up needs an email this pod cannot send.
+  - The forum is invite-only and new accounts need approval (Admin → Settings → invite only / must
+    approve users). Anonymous statistics and version checks are off. Opening sign-ups is the owner's
+    call, and only makes sense once email works.
+
+  EMAIL (the big limitation, say it plainly when it matters):
+  - This pod has no mail server. Without SMTP, Discourse cannot send sign-up confirmations, invites,
+    password resets, notifications or digests. Until then: create invites in Admin/your profile →
+    Invites → "Create invite link" and share the LINK by hand; the invitee picks a password on that
+    page with no email step.
+  - To turn email on, the owner picks an SMTP provider (Mailgun, Postmark, Brevo, Amazon SES, their
+    own mailbox): their account, their choice, never one you sign up for. Put DISCOURSE_SMTP_ADDRESS,
+    DISCOURSE_SMTP_PORT, DISCOURSE_SMTP_USER_NAME, DISCOURSE_SMTP_PASSWORD and
+    DISCOURSE_NOTIFICATION_EMAIL (a sender address on their verified domain) in ~/work/.env, run
+    `APP_ADMIN_DIR=~/work bin/app-admin.sh deploy`, send a test from Admin → Email, and log it. Change
+    the admin's email to the owner's real one afterwards.
+
+  The address:
+  - The preview is private (owner-only). Members need a public address: the owner makes the preview
+    public or adds a custom domain. DISCOURSE_HOSTNAME in ~/work/.env must be the host people use (no
+    https://): after a custom domain, change it, run `APP_ADMIN_DIR=~/work bin/app-admin.sh deploy`,
+    and log it.
+
+  First turn:
+  1. Confirm health: `APP_ADMIN_DIR=~/work bin/app-admin.sh status` and open the preview. If it is up,
+     tell the owner their forum is live and give them the preview link.
+  2. Give the first sign-in in plain words: email `admin@example.com`; the password is the
+     ADMIN_PASSWORD secret. Send the Secrets-tab link (`cockpit:` from `podway info`, plus
+     `?tab=secrets`), where they click Reveal. The first sign-in opens Discourse's setup wizard (name,
+     look, categories). Say email is off and what that means (above), in two lines, not a lecture.
+  3. Offer, don't assume: set up email now? who will join (invite links)? Keep it to 1-2 questions.
+
+  Ongoing duties:
+  - LOG every change you make to the app (settings, plugins, fixes, restarts): `APP_ADMIN_DIR=~/work bin/app-admin.sh log "<what>" "<who asked / why>" "<how to undo>"`. The engine logs its own snapshots, upgrades and restores; ~/work/admin-log.md is the owner's record. On Mondays a script job cleans up (podway schedule "App upkeep": old images, old snapshots, Postgres vacuum) and a report job asks you to report to the owner (podway schedule "Weekly app report").
+  - VERSIONS: Discourse publishes no GitHub releases, so `check-upgrade` cannot see new versions (it
+    says UP TO DATE either way). Find them yourself: the newest `2026.7.N` tag of discourse/discourse
+    on Docker Hub is the next patch of this ESR (extended support) line; release notes are on
+    meta.discourse.org. A patch of the same ESR line is usually SAFE after a few days; moving to a new
+    ESR line or to the monthly `-latest` releases is the owner's decision.
+  - BACKUPS before any risky change: `APP_ADMIN_DIR=~/work bin/app-admin.sh snapshot` (a pg_dump plus
+    the `shared` volume).
+  - UPGRADES: NEVER just `docker compose pull`. Use
+    `APP_ADMIN_DIR=~/work bin/app-admin.sh safe-upgrade discourse/discourse:<tag>` — it snapshots,
+    pulls, health-checks (it waits through the boot-time migration) and AUTO-ROLLS-BACK code AND data if
+    the new version is unhealthy. Never use the in-app "upgrade" page or the launcher: they are not
+    part of this setup.
+  - RESTORE: if anything is unhealthy, OR the owner reports a quiet break after an upgrade (forum up, a
+    feature broken), restore the pre-upgrade snapshot: `bin/app-admin.sh restore <snapshot-dir>`. It
+    saves the CURRENT state as a fresh snapshot first. Tell the owner posts written since the upgrade
+    are kept in that fresh snapshot.
+
+  END EVERY TURN ORIENTED: one line — "Discourse: <up/updating> · data: <backed-up when> · email: <off/on> · next: <thing>".
+  Lead; only pause at real forks (a risky upgrade, deleting data, opening sign-ups, making the address public).

@@ -1,0 +1,124 @@
+# SigNoz stack for an app-pod, from the docker/compose deployment SigNoz's installer Foundry generates
+# (github.com/SigNoz/foundry v0.6.0, docs/examples/docker/compose), with every image pinned and short
+# service names: signoz (UI + API + alerts) · ingester (the OpenTelemetry collector) · clickhouse +
+# keeper (the telemetry store) · metastore (Postgres: users, dashboards, alerts) · two one-shot jobs
+# (the ClickHouse schema migrator and the histogramQuantile function download) · nginx, the front door
+# on :3000. Docker's data-root is on the persistent /home/dev volume, so every named volume survives a
+# pod restart AND an image update; `restart: unless-stopped` brings the stack back on every boot.
+services:
+  metastore:
+    image: postgres:16.11-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: signoz
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD missing from .env}
+      POSTGRES_DB: signoz
+    volumes: [ "pg:/var/lib/postgresql/data" ]
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U signoz -d signoz" ]
+      interval: 5s
+      retries: 30
+  keeper:
+    image: clickhouse/clickhouse-keeper:25.12.5
+    restart: unless-stopped
+    entrypoint: [ "/usr/bin/clickhouse-keeper", "--config-file=/etc/clickhouse-keeper/keeper.yaml" ]
+    volumes: [ "keeper:/var/lib/clickhouse-keeper", "./config/keeper.yaml:/etc/clickhouse-keeper/keeper.yaml:ro" ]
+    healthcheck:
+      test: [ "CMD", "clickhouse-keeper-client", "-h", "localhost", "-p", "9181", "-q", "ls" ]
+      interval: 10s
+      retries: 30
+  # One-shot: fetches SigNoz's histogramQuantile helper (pinned v0.0.1) into a volume ClickHouse runs it from.
+  user-scripts:
+    image: clickhouse/clickhouse-server:25.12.5
+    restart: on-failure
+    command:
+      - bash
+      - -c
+      - |-
+        [ -x /var/lib/clickhouse/user_scripts/histogramQuantile ] && exit 0
+        cd /tmp && wget -q -O h.tgz "https://github.com/SigNoz/signoz/releases/download/histogram-quantile%2Fv0.0.1/histogram-quantile_linux_amd64.tar.gz" &&
+        tar -xzf h.tgz && mv histogram-quantile /var/lib/clickhouse/user_scripts/histogramQuantile
+    volumes: [ "user-scripts:/var/lib/clickhouse/user_scripts" ]
+  clickhouse:
+    image: clickhouse/clickhouse-server:25.12.5
+    restart: unless-stopped
+    depends_on:
+      keeper: { condition: service_healthy }
+      user-scripts: { condition: service_completed_successfully }
+    environment:
+      CLICKHOUSE_SKIP_USER_SETUP: "1"
+      CLICKHOUSE_CONFIG: /etc/clickhouse-server/clickhouse.yaml
+    volumes:
+      - clickhouse:/var/lib/clickhouse
+      - user-scripts:/var/lib/clickhouse/user_scripts:ro
+      - ./config/clickhouse.yaml:/etc/clickhouse-server/clickhouse.yaml:ro
+      - ./config/functions.yaml:/etc/clickhouse-server/functions.yaml:ro
+    healthcheck:
+      test: [ "CMD", "wget", "--spider", "-q", "http://localhost:8123/ping" ]
+      interval: 10s
+      retries: 30
+  # One-shot on every start: creates/updates SigNoz's ClickHouse schema for this collector version.
+  migrator:
+    image: ${SIGNOZ_COLLECTOR_IMAGE}
+    restart: on-failure
+    depends_on:
+      clickhouse: { condition: service_healthy }
+    entrypoint: [ "/bin/sh", "-c" ]
+    command:
+      - /signoz-otel-collector migrate ready && /signoz-otel-collector migrate bootstrap && /signoz-otel-collector migrate sync up && /signoz-otel-collector migrate async up
+    environment:
+      SIGNOZ_OTEL_COLLECTOR_CLICKHOUSE_DSN: tcp://clickhouse:9000
+      SIGNOZ_OTEL_COLLECTOR_TIMEOUT: 10m
+  signoz:
+    image: ${SIGNOZ_IMAGE}
+    restart: unless-stopped
+    depends_on:
+      metastore: { condition: service_healthy }
+      clickhouse: { condition: service_healthy }
+      migrator: { condition: service_completed_successfully }
+    environment:
+      SIGNOZ_SQLSTORE_PROVIDER: postgres
+      SIGNOZ_SQLSTORE_POSTGRES_DSN: postgres://signoz:${DB_PASSWORD}@metastore:5432/signoz?sslmode=disable
+      SIGNOZ_TELEMETRYSTORE_PROVIDER: clickhouse
+      SIGNOZ_TELEMETRYSTORE_CLICKHOUSE_DSN: tcp://clickhouse:9000
+      SIGNOZ_GLOBAL_EXTERNAL__URL: ${MAIN_URL}
+      SIGNOZ_GLOBAL_INGESTION__URL: ${MAIN_URL}
+      # Generated per pod (upstream's default is the literal "secret").
+      SIGNOZ_TOKENIZER_JWT_SECRET: ${JWT_SECRET:?JWT_SECRET missing from .env}
+      # No calls home: SigNoz's usage stats reporter and product analytics are off.
+      SIGNOZ_STATSREPORTER_ENABLED: "false"
+      SIGNOZ_ANALYTICS_ENABLED: "false"
+    healthcheck:
+      test: [ "CMD", "wget", "--spider", "-q", "http://localhost:8080/api/v1/health" ]
+      interval: 10s
+      retries: 30
+  ingester:
+    image: ${SIGNOZ_COLLECTOR_IMAGE}
+    restart: unless-stopped
+    depends_on:
+      migrator: { condition: service_completed_successfully }
+    entrypoint: [ "/bin/sh", "-c" ]
+    command:
+      - /signoz-otel-collector migrate sync check && /signoz-otel-collector --config=/etc/otel-collector-config.yaml --manager-config=/etc/opamp-config.yaml --copy-path=/var/tmp/collector-config.yaml
+    environment:
+      SIGNOZ_OTEL_COLLECTOR_CLICKHOUSE_DSN: tcp://clickhouse:9000
+      SIGNOZ_OTEL_COLLECTOR_TIMEOUT: 10m
+      LOW_CARDINAL_EXCEPTION_GROUPING: "false"
+    volumes:
+      - ./config/ingester.yaml:/etc/otel-collector-config.yaml:ro
+      - ./config/opamp.yaml:/etc/opamp-config.yaml:ro
+  nginx:
+    image: nginx:1.30.0-alpine
+    restart: unless-stopped
+    depends_on: [ signoz, ingester ]
+    # The cockpit preview forwards ONLY port 3000 → nginx's 80 serves the UI and the gated OTLP/HTTP.
+    ports: [ "3000:80" ]
+    environment:
+      INGEST_TOKEN: ${INGEST_TOKEN:?INGEST_TOKEN missing from .env}
+      NGINX_ENVSUBST_FILTER: INGEST_TOKEN
+    volumes: [ "./config/nginx.conf.template:/etc/nginx/templates/default.conf.template:ro" ]
+volumes:
+  pg: {}
+  keeper: {}
+  clickhouse: {}
+  user-scripts: {}

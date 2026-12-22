@@ -24,8 +24,11 @@ SNAP_ROOT="$DIR/snapshots"
 #   DB_EXTRA_NAMES    postgres only: more databases on DB_SERVICE snapshotted/restored with DB_NAME
 #   APP_DATA_VOLUMES  space-separated named volumes to snapshot/restore via tar (project-prefixed), e.g. "n8n"
 #   APP_DATA_DIRS     space-separated BIND-MOUNTED dirs (relative to $APP_ADMIN_DIR) to snapshot/restore, e.g. "data"
-#   APP_SNAPSHOT_STOP 1 = stop the app while a snapshot copies its data (live SQLite files can be torn)
+#   APP_SNAPSHOT_STOP 1 = stop the app while a snapshot copies its data (live SQLite files can be torn);
+#                     or a list of services to stop instead (SigNoz: its collector, app and ClickHouse)
 #   KEYGUARD_VAR      the encryption-key .env var to pin+guard; empty/unset = key-guard OFF
+#   APP_TAG_VARS      more .env image vars that must run the SAME tag as APP_IMAGE_VAR (Dify's web image):
+#                     safe-upgrade moves them together, and a rollback brings them back together
 #   APP_PLAIN_TAG_IS_STABLE 1 = check-upgrade treats a plain vX.Y.Z release as stable even when GitHub flags it prerelease
 #   UPGRADE_MINOR_STEP 1 = check-upgrade never skips a minor (Headscale): newer patches of the current minor
 #                     first, then the lowest newer minor only (for 0.x the second number is the minor)
@@ -211,13 +214,15 @@ do_snapshot() { # -> prints the snapshot dir
   while ! mkdir "$s" 2>/dev/null; do n=$((n + 1)); s="$SNAP_ROOT/$ts-$n"; done
   [ "$DB_TYPE" = none ] || db_dump "$s/db.dump"
   # APP_SNAPSHOT_STOP: copy the data with the app stopped, then start it again only if it was running.
-  local was_up=""
-  if [ -n "$APP_SNAPSHOT_STOP" ] && [ -n "$($DC ps -q --status running "$APP_SERVICE" 2>/dev/null)" ]; then
-    was_up=1; $DC stop "$APP_SERVICE" >/dev/null 2>&1 || true
+  local was_up="" stop="$APP_SNAPSHOT_STOP"; [ "$stop" != 1 ] || stop="$APP_SERVICE"
+  # shellcheck disable=SC2086
+  if [ -n "$stop" ] && [ -n "$($DC ps -q --status running $stop 2>/dev/null)" ]; then
+    was_up=1; $DC stop $stop >/dev/null 2>&1 || true
   fi
   vol_tar save "$s"
   dir_tar save "$s"
-  [ -z "$was_up" ] || $DC start "$APP_SERVICE" >/dev/null 2>&1 || true
+  # shellcheck disable=SC2086
+  [ -z "$was_up" ] || $DC start $stop >/dev/null 2>&1 || true
   cp "$DIR/.env" "$s/env"   # carries the encryption key + the exact image tag
   echo "$s"
 }
@@ -379,11 +384,16 @@ case "$cmd" in
     echo ">> safe-upgrade: $old -> $target"
     # Pull FIRST (the shell var overrides .env for compose): a bad tag then changes nothing and costs no
     # snapshot — which, for an APP_SNAPSHOT_STOP app, would also mean a needless stop/start.
-    if ! env "${APP_IMAGE_VAR}=$target" $DC pull "$APP_SERVICE" 2>/dev/null; then
+    # APP_TAG_VARS: each sibling image (own repo, same tag) moves with the app. Pull them all first too.
+    sib=(); pullsvc="$APP_SERVICE"
+    for v in ${APP_TAG_VARS:-}; do cur="$(grep "^$v=" .env | cut -d= -f2)"; sib+=("$v=${cur%:*}:${target##*:}"); pullsvc=""; done
+    # shellcheck disable=SC2086
+    if ! env "${APP_IMAGE_VAR}=$target" "${sib[@]}" $DC pull $pullsvc 2>/dev/null; then
       echo "!! pull failed for $target — aborting, nothing changed"; exit 2
     fi
     snap=$(do_snapshot); echo ">> pre-upgrade snapshot: $snap"
     sed -i "s|^${APP_IMAGE_VAR}=.*|${APP_IMAGE_VAR}=$target|" .env
+    for kv in "${sib[@]}"; do sed -i "s|^${kv%%=*}=.*|$kv|" .env; done
     dc_up   # every service on the new tag (a sidecar sharing the image, e.g. Twenty's worker, too)
     if health; then alog "upgrade $old -> $target" "${3:-}" "restore $snap"; echo "++ UPGRADE OK: $target is healthy"; exit 0
     else

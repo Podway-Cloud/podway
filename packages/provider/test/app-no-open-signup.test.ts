@@ -66,7 +66,7 @@ describe("open-webui has no open sign-up or first-visitor admin", () => {
 const env = (app: string, file: string) =>
   readFileSync(join(__dirname, "../../../environments", app, file), "utf8");
 
-const LOCKED = ["umami", "glance", "uptime-kuma", "metabase", "ghost", "actual-budget", "listmonk", "password-pusher", "checkmate", "dolibarr", "headscale", "kener", "docuseal", "heyform"];
+const LOCKED = ["umami", "glance", "uptime-kuma", "metabase", "ghost", "actual-budget", "listmonk", "password-pusher", "checkmate", "dolibarr", "headscale", "kener", "docuseal", "heyform", "dify", "discourse", "signoz"];
 
 describe.each(LOCKED)("%s: generated admin password", (app) => {
   it("declares a generated ADMIN_PASSWORD secret and setup always writes one", () => {
@@ -104,6 +104,12 @@ const API_LOCKS: [string, RegExp][] = [
   // HeyForm: registration is closed from the first start, so setup makes the owner's user with the app's own
   // schema (only while there are no users) and proves a GraphQL sign-in with ADMIN_PASSWORD and one user.
   ["heyform", /printf '%s\\n' "\$PW" \| docker compose -p heyform exec -T heyform node[\s\S]*if \(\(await User\.countDocuments\(\)\) === 0\) await User\.create\(\{[^}]*email, password: await bcrypt\.hash\(pw, 10\)[\s\S]*query login[\s\S]*n !== 1 \|\| res\.data\?\.login !== true/],
+  // Discourse: the first admin would confirm by email (none on the pod), so a rails runner makes it directly
+  // (password via env, script on stdin) and locks the forum invite-only; then a real CSRF + session sign-in.
+  ["discourse", /PW="\$PW" docker compose -p discourse exec -T -u discourse -w \/var\/www\/discourse -e PW discourse\s+bundle exec rails runner - < admin\.rb[^\n]*grep -qx 'users=1 admins=1'[\s\S]*"\$B\/session"[\s\S]*current_user\.admin\)" = true \]/],
+  // SigNoz: whoever registers first owns the only organisation. Register with a throwaway password (its rule
+  // refuses the hex), set the hash to ADMIN_PASSWORD, and prove a sign-in that reads the signed-in user.
+  ["signoz", /\/api\/v1\/register"[\s\S]*PW="\$PW" docker compose -p signoz exec -T -e PW metastore psql[^\n]*< config\/admin-password\.sql \| grep -qx 'updated=1'[\s\S]*\/api\/v2\/sessions\/email_password[\s\S]*\/api\/v2\/users\/me[^\n]*\.data\.email == "admin@example\.com"/],
 ];
 
 describe.each(API_LOCKS)("%s: admin created at setup, app stopped if that fails", (app, call) => {
@@ -469,6 +475,81 @@ describe("heyform has no open sign-up", () => {
     expect(compose).not.toMatch(/DISABLE_LOGIN_WITH_PASSWORD|OIDC_ALLOW_PROVISIONING/);
     expect(env("heyform", "app.manifest")).toMatch(/^KEYGUARD_VAR=INTEGRATION_ENCRYPTION_KEY$/m);
     expect(env("heyform", "podway.yaml")).toMatch(/SESSION_KEY=%s\\nFORM_ENCRYPTION_KEY=%s\\nINTEGRATION_ENCRYPTION_KEY=%s[^\n]*("\$\(openssl rand -hex 32\)" ){3}/);
+  });
+});
+
+/** Dify's /install page gives the admin account to whoever finishes it first. Setup unlocks it with the
+ * generated INIT_PASSWORD, makes admin@example.com, proves a sign-in, and stops the api if any of that
+ * fails; registration and new workspaces stay off; the shared keys upstream ships as fixed defaults are
+ * generated per pod; nothing phones home. */
+describe("dify: the admin is the owner's before /install can serve", () => {
+  const spec = env("dify", "podway.yaml");
+  const compose = env("dify", "compose.yaml");
+  it("compose refuses missing secrets, keeps sign-up off and calls home off", () => {
+    for (const k of ["SECRET_KEY", "INIT_PASSWORD", "DB_PASSWORD", "REDIS_PASSWORD", "SANDBOX_API_KEY", "PLUGIN_DAEMON_KEY", "PLUGIN_INNER_API_KEY"]) {
+      expect(compose).toMatch(new RegExp(`\\$\\{${k}:\\?[^}]*\\}`));
+    }
+    expect(compose).toMatch(/^\s+ALLOW_REGISTER:\s*"false"\s*$/m);
+    expect(compose).toMatch(/^\s+ALLOW_CREATE_WORKSPACE:\s*"false"\s*$/m);
+    expect(compose).toMatch(/^\s+CHECK_UPDATE_URL:\s*""\s*$/m);
+    expect(compose).toMatch(/^\s+NEXT_TELEMETRY_DISABLED:\s*"1"\s*$/m);
+    // upstream's published defaults must never appear
+    expect(compose).not.toMatch(/lYkiYYT6owG|QaHbTe77CtuXms|difyai123456|dify-sandbox"/);
+    // the code sandbox has no way out but the SSRF proxy
+    expect(compose).toMatch(/ssrf_proxy_network:\n\s+driver: bridge\n\s+internal: true/);
+    expect(env("dify", "app.manifest")).toMatch(/^KEYGUARD_VAR=SECRET_KEY$/m);
+  });
+  it("the last setup step unlocks /install, makes the admin, proves a sign-in, or stops the api", () => {
+    const setup = spec.slice(spec.indexOf("\nsetup:\n"), spec.indexOf("\nkickoff:"));
+    const steps = setup.split(/\n  - /);
+    const last = steps[steps.length - 1];
+    expect(steps[steps.length - 2]).toContain("bin/app-admin.sh deploy");
+    expect(last).toContain("PW=\"$(sed -n 's/^ADMIN_PASSWORD=//p' .env)\"");
+    expect(last).toMatch(/printf '%s' "\$IP" \| jq -Rs '\{password: \.\}' \| post init\)" = 201 \]/);
+    expect(last).toMatch(/printf '%s' "\$PW" \| jq -Rs '\{email: "admin@example\.com"[^']*\}' \| post setup\)" = 201 \]/);
+    expect(last).toMatch(/printf '%s' "\$PW" \| base64 -w0 \| jq -Rs[^|]*\| post login\)" = 200 \]/);
+    expect(last).toMatch(/\|\| \{ rm -f "\$J"; docker compose -p dify stop api;[^}]*false; \}\s*$/);
+  });
+});
+
+/** Discourse starts invite-only with approval, and its admin needs no email (the pod has none). */
+describe("discourse: invite-only, no calls home, admin without email", () => {
+  it("admin.rb makes one active admin and locks sign-ups", () => {
+    const rb = env("discourse", "admin.rb");
+    expect(rb).toContain('pw = ENV.fetch("PW")');
+    expect(rb).toMatch(/active: true, approved: true/);
+    expect(rb).toContain("u.grant_admin!");
+    expect(rb).toContain("SiteSetting.invite_only = true");
+    expect(rb).toContain("SiteSetting.must_approve_users = true");
+    expect(rb).toContain("SiteSetting.share_anonymized_statistics = false");
+    expect(rb).toContain("SiteSetting.version_checks = false");
+  });
+  it("compose refuses missing secrets and the key guard pins SECRET_KEY_BASE", () => {
+    const compose = env("discourse", "compose.yaml");
+    expect(compose).toMatch(/^\s+DISCOURSE_SECRET_KEY_BASE:\s*\$\{SECRET_KEY_BASE:\?[^}]*\}\s*$/m);
+    expect(compose).toMatch(/^\s+POSTGRES_PASSWORD:\s*\$\{DB_PASSWORD:\?[^}]*\}\s*$/m);
+    expect(env("discourse", "app.manifest")).toMatch(/^KEYGUARD_VAR=SECRET_KEY_BASE$/m);
+  });
+});
+
+/** SigNoz: OTLP into the pod needs the generated INGEST_TOKEN (nginx refuses without it); the collector
+ * ports are never published; the stats reporter and analytics are off; the JWT secret is per pod. */
+describe("signoz: ingestion needs the token, nothing phones home", () => {
+  const compose = env("signoz", "compose.yaml");
+  it("nginx gates /v1/{traces,metrics,logs} on INGEST_TOKEN and only :3000 is published", () => {
+    const ng = env("signoz", "config/nginx.conf.template");
+    expect(ng).toMatch(/map \$http_authorization \$bearer_ok \{ default 0; "Bearer \$\{INGEST_TOKEN\}" 1; \}/);
+    expect(ng).toMatch(/map \$http_signoz_ingestion_key \$key_ok \{ default 0; "\$\{INGEST_TOKEN\}" 1; \}/);
+    expect(ng).toMatch(/location ~ \^\/v1\/\(traces\|metrics\|logs\)\$ \{\n\s+if \(\$ingest_ok = 0\) \{ return 401; \}/);
+    expect(compose).toMatch(/^\s+INGEST_TOKEN:\s*\$\{INGEST_TOKEN:\?[^}]*\}\s*$/m);
+    expect([...compose.matchAll(/^\s+ports:/gm)]).toHaveLength(1);
+    expect(compose).toMatch(/ports: \[ "3000:80" \]/);
+  });
+  it("stats reporter and analytics are off, the JWT secret is generated", () => {
+    expect(compose).toMatch(/^\s+SIGNOZ_STATSREPORTER_ENABLED:\s*"false"\s*$/m);
+    expect(compose).toMatch(/^\s+SIGNOZ_ANALYTICS_ENABLED:\s*"false"\s*$/m);
+    expect(compose).toMatch(/^\s+SIGNOZ_TOKENIZER_JWT_SECRET:\s*\$\{JWT_SECRET:\?[^}]*\}\s*$/m);
+    expect(env("signoz", "podway.yaml")).toMatch(/- key: INGEST_TOKEN\n\s+description: .*\n\s+generate: true/);
   });
 });
 

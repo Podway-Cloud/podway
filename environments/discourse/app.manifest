@@ -1,0 +1,16 @@
+# Discourse per-app config for the shared app-admin engine (environments/_shared/app-admin).
+APP_PROJECT=discourse
+APP_SERVICE=discourse
+APP_IMAGE_VAR=DISCOURSE_IMAGE
+# Rails' own status route (answers "ok" once a web worker serves). The image migrates the database and
+# precompiles assets before it serves, which takes a few minutes on a pod: wait up to 10 minutes.
+APP_HEALTH_URL=http://localhost:3000/srv/status
+APP_HEALTH_RETRIES=200
+# Users, topics, posts and settings live in Postgres; uploads and Discourse's own backups in `shared`.
+DB_TYPE=postgres
+DB_SERVICE=db
+DB_USER=discourse
+DB_NAME=discourse
+APP_DATA_VOLUMES="shared"
+# SECRET_KEY_BASE signs sessions and derives the keys for encrypted settings: keep it.
+KEYGUARD_VAR=SECRET_KEY_BASE

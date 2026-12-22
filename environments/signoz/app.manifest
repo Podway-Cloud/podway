@@ -1,0 +1,18 @@
+# SigNoz per-app config for the shared app-admin engine (environments/_shared/app-admin).
+APP_PROJECT=signoz
+APP_SERVICE=signoz
+APP_IMAGE_VAR=SIGNOZ_IMAGE
+# Through nginx to SigNoz's own health route (it answers once the API and its stores are up).
+APP_HEALTH_URL=http://localhost:3000/api/v1/health
+APP_HEALTH_RETRIES=100
+# Users, dashboards, alerts and saved views live in the Postgres metastore; traces, metrics and logs in
+# ClickHouse (`clickhouse`, with its coordination state in `keeper`).
+DB_TYPE=postgres
+DB_SERVICE=metastore
+DB_USER=signoz
+DB_NAME=signoz
+APP_DATA_VOLUMES="clickhouse keeper"
+# ClickHouse files must not change while they are copied: stop the writers and the store for the copy
+# (telemetry sent meanwhile waits in the senders' retry queues or is dropped).
+APP_SNAPSHOT_STOP="nginx ingester signoz clickhouse keeper"
+# JWT_SECRET signs sign-in tokens: a change signs everyone out, it breaks no data. No key guard.

@@ -1,0 +1,71 @@
+# Discourse stack for an app-pod: the OFFICIAL prebuilt web image (discourse/discourse, the same
+# web_only container discourse_docker's launcher builds, published nightly by discourse_docker's
+# build-web-only workflow) + Postgres 18 with pgvector (Discourse AI's embeddings need it) + Redis.
+# No launcher bootstrap on the pod: the image migrates the database and precompiles assets on every
+# start (MIGRATE_ON_BOOT / PRECOMPILE_ON_BOOT, set in the image), so a restart takes a few minutes.
+# Docker's data-root is on the persistent /home/dev volume, so every named volume survives a pod restart
+# AND an image update; `restart: unless-stopped` brings the stack back on every boot.
+services:
+  db:
+    image: pgvector/pgvector:0.8.1-pg18
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: discourse
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD missing from .env}
+      POSTGRES_DB: discourse
+    # Postgres 18 images keep their data under /var/lib/postgresql/18 (mount the parent).
+    volumes: [ "pg:/var/lib/postgresql" ]
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U discourse -d discourse" ]
+      interval: 5s
+      retries: 30
+  redis:
+    image: redis:7.4.12-alpine
+    restart: unless-stopped
+    volumes: [ "redis:/data" ]
+    healthcheck:
+      test: [ "CMD", "redis-cli", "ping" ]
+      interval: 5s
+      retries: 20
+  discourse:
+    image: ${DISCOURSE_IMAGE}
+    restart: unless-stopped
+    depends_on:
+      db: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    # The cockpit preview forwards ONLY port 3000 → the image's nginx listens on 80.
+    ports: [ "3000:80" ]
+    # /shared holds uploads, backups and logs.
+    volumes: [ "shared:/shared", "logs:/var/log" ]
+    environment:
+      DISCOURSE_HOSTNAME: ${DISCOURSE_HOSTNAME:?DISCOURSE_HOSTNAME missing from .env}
+      # The pod preview is HTTPS in front of this container: links and cookies must say https.
+      DISCOURSE_FORCE_HTTPS: "true"
+      DISCOURSE_DEVELOPER_EMAILS: admin@example.com
+      DISCOURSE_DB_HOST: db
+      DISCOURSE_DB_SOCKET: ""
+      DISCOURSE_DB_USERNAME: discourse
+      DISCOURSE_DB_PASSWORD: ${DB_PASSWORD}
+      DISCOURSE_DB_NAME: discourse
+      DISCOURSE_REDIS_HOST: redis
+      # Generated per pod (Discourse would otherwise keep one in Redis): signs sessions and cookies.
+      DISCOURSE_SECRET_KEY_BASE: ${SECRET_KEY_BASE:?SECRET_KEY_BASE missing from .env}
+      # Two web workers + one Sidekiq: upstream's own sizing for a 2-4 GB server (discourse-setup).
+      UNICORN_WORKERS: "2"
+      UNICORN_SIDEKIQS: "1"
+      # Every visitor reaches the container through the pod preview, so per-IP blocking would block
+      # everyone at once: log instead of block.
+      DISCOURSE_MAX_REQS_PER_IP_MODE: warn
+      # Mail is OFF until the owner adds their own SMTP here in ~/work/.env (then redeploy). Without
+      # it Discourse cannot send sign-up, invite or password-reset emails.
+      DISCOURSE_SMTP_ADDRESS: ${DISCOURSE_SMTP_ADDRESS:-}
+      DISCOURSE_SMTP_PORT: ${DISCOURSE_SMTP_PORT:-587}
+      DISCOURSE_SMTP_USER_NAME: ${DISCOURSE_SMTP_USER_NAME:-}
+      DISCOURSE_SMTP_PASSWORD: ${DISCOURSE_SMTP_PASSWORD:-}
+      DISCOURSE_SMTP_ENABLE_START_TLS: ${DISCOURSE_SMTP_ENABLE_START_TLS:-true}
+      DISCOURSE_NOTIFICATION_EMAIL: ${DISCOURSE_NOTIFICATION_EMAIL:-noreply@example.com}
+volumes:
+  pg: {}
+  redis: {}
+  shared: {}
+  logs: {}

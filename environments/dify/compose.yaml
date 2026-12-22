@@ -1,0 +1,216 @@
+# Dify stack for an app-pod, adapted from upstream docker/docker-compose.yaml (1.21.0) and trimmed to
+# what one person's pod needs: api + worker + beat + web + plugin daemon + code sandbox + SSRF proxy +
+# nginx (the front door on :3000) + Postgres with pgvector (app data AND the knowledge-base vectors, so
+# one engine snapshot holds both) + Redis. Left out on purpose: Weaviate (pgvector replaces it), the
+# Agent V2 backend + its shell sandbox, the collaboration websocket and KnowledgeFS (opt-in upstream
+# profiles; the web flag NEXT_PUBLIC_ENABLE_AGENT_V2=false hides Agent V2).
+# Docker's data-root is on the persistent /home/dev volume, so every named volume survives a pod
+# restart AND an image update; `restart: unless-stopped` brings the stack back on every boot.
+# Every shared secret upstream ships as a fixed default (plugin daemon key, inner API key, sandbox key,
+# Redis password) is GENERATED per pod into ~/work/.env instead.
+
+x-dify-env: &dify-env
+  SECRET_KEY: ${SECRET_KEY:?SECRET_KEY missing from .env}
+  # Belt and braces for the one-time /install page: setup creates the admin right after the first
+  # deploy, and even before that nobody can start the install without this generated password.
+  INIT_PASSWORD: ${INIT_PASSWORD:?INIT_PASSWORD missing from .env}
+  CONSOLE_API_URL: ${MAIN_URL}
+  CONSOLE_WEB_URL: ${MAIN_URL}
+  SERVICE_API_URL: ${MAIN_URL}
+  APP_API_URL: ${MAIN_URL}
+  APP_WEB_URL: ${MAIN_URL}
+  FILES_URL: ${MAIN_URL}
+  TRIGGER_URL: ${MAIN_URL}
+  ENDPOINT_URL_TEMPLATE: ${MAIN_URL}/e/{hook_id}
+  DEPLOY_ENV: PRODUCTION
+  LOG_LEVEL: WARNING
+  LOG_FILE: ""
+  # Nobody can sign up or make a workspace on their own: the owner invites people.
+  ALLOW_REGISTER: "false"
+  ALLOW_CREATE_WORKSPACE: "false"
+  ENABLE_COLLABORATION_MODE: "false"
+  # No phoning home: no update check, no Sentry, no analytics/telemetry opt-ins.
+  CHECK_UPDATE_URL: ""
+  SENTRY_DSN: ""
+  SCARF_NO_ANALYTICS: "true"
+  DEEPEVAL_TELEMETRY_OPT_OUT: "1"
+  DB_TYPE: postgresql
+  DB_USERNAME: postgres
+  DB_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD missing from .env}
+  DB_HOST: db
+  DB_PORT: "5432"
+  DB_DATABASE: dify
+  REDIS_HOST: redis
+  REDIS_PORT: "6379"
+  REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD missing from .env}
+  CELERY_BROKER_URL: redis://:${REDIS_PASSWORD}@redis:6379/1
+  STORAGE_TYPE: opendal
+  OPENDAL_SCHEME: fs
+  OPENDAL_FS_ROOT: storage
+  VECTOR_STORE: pgvector
+  PGVECTOR_HOST: db
+  PGVECTOR_PORT: "5432"
+  PGVECTOR_USER: postgres
+  PGVECTOR_PASSWORD: ${DB_PASSWORD}
+  PGVECTOR_DATABASE: dify
+  CODE_EXECUTION_ENDPOINT: http://sandbox:8194
+  CODE_EXECUTION_API_KEY: ${SANDBOX_API_KEY:?SANDBOX_API_KEY missing from .env}
+  SSRF_PROXY_HTTP_URL: http://ssrf_proxy:3128
+  SSRF_PROXY_HTTPS_URL: http://ssrf_proxy:3128
+  PLUGIN_DAEMON_URL: http://plugin_daemon:5002
+  PLUGIN_DAEMON_KEY: ${PLUGIN_DAEMON_KEY:?PLUGIN_DAEMON_KEY missing from .env}
+  INNER_API_KEY_FOR_PLUGIN: ${PLUGIN_INNER_API_KEY:?PLUGIN_INNER_API_KEY missing from .env}
+  MARKETPLACE_ENABLED: "true"
+  CELERY_WORKER_AMOUNT: "2"
+
+services:
+  db:
+    image: pgvector/pgvector:0.8.1-pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_DB: dify
+    volumes: [ "pg:/var/lib/postgresql/data" ]
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U postgres -d dify" ]
+      interval: 5s
+      retries: 30
+  redis:
+    image: redis:7.4.12-alpine
+    restart: unless-stopped
+    command: [ "redis-server", "--requirepass", "${REDIS_PASSWORD}" ]
+    healthcheck:
+      test: [ "CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" --no-auth-warning ping | grep -q PONG" ]
+      interval: 5s
+      retries: 20
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+  # Uploaded files live in the `storage` volume; the api image runs as uid 1001.
+  init_permissions:
+    image: busybox:1.37.0
+    command: [ "sh", "-c", "chown -R 1001:1001 /app/api/storage /app/plugin_daemon/storage" ]
+    volumes: [ "storage:/app/api/storage", "plugins:/app/plugin_daemon/storage" ]
+    restart: "no"
+  api:
+    image: ${DIFY_IMAGE}
+    restart: unless-stopped
+    environment:
+      <<: *dify-env
+      MODE: api
+      MIGRATION_ENABLED: "true"
+    depends_on:
+      init_permissions: { condition: service_completed_successfully }
+      db: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    volumes: [ "storage:/app/api/storage" ]
+    networks: [ ssrf_proxy_network, default ]
+  worker:
+    image: ${DIFY_IMAGE}
+    restart: unless-stopped
+    environment:
+      <<: *dify-env
+      MODE: worker
+      MIGRATION_ENABLED: "false"
+    depends_on:
+      init_permissions: { condition: service_completed_successfully }
+      db: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    volumes: [ "storage:/app/api/storage" ]
+    networks: [ ssrf_proxy_network, default ]
+  worker_beat:
+    image: ${DIFY_IMAGE}
+    restart: unless-stopped
+    environment:
+      <<: *dify-env
+      MODE: beat
+      MIGRATION_ENABLED: "false"
+    depends_on:
+      db: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    networks: [ ssrf_proxy_network, default ]
+  web:
+    # Same version as the api, always: the engine's APP_TAG_VARS moves both together on an upgrade.
+    image: ${DIFY_WEB_IMAGE}
+    restart: unless-stopped
+    environment:
+      CONSOLE_API_URL: ${MAIN_URL}
+      APP_API_URL: ${MAIN_URL}
+      SERVER_CONSOLE_API_URL: http://api:5001
+      NEXT_TELEMETRY_DISABLED: "1"
+      NEXT_PUBLIC_ENABLE_AGENT_V2: "false"
+      MARKETPLACE_API_URL: https://marketplace.dify.ai
+      MARKETPLACE_URL: https://marketplace.dify.ai
+      AMPLITUDE_API_KEY: ""
+      SENTRY_DSN: ""
+  plugin_daemon:
+    image: langgenius/dify-plugin-daemon:0.6.17-local
+    restart: unless-stopped
+    environment:
+      SERVER_PORT: "5002"
+      SERVER_KEY: ${PLUGIN_DAEMON_KEY}
+      DIFY_INNER_API_URL: http://api:5001
+      DIFY_INNER_API_KEY: ${PLUGIN_INNER_API_KEY}
+      DB_HOST: db
+      DB_PORT: "5432"
+      DB_USERNAME: postgres
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_DATABASE: dify_plugin
+      DB_SSL_MODE: disable
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      PLUGIN_STORAGE_TYPE: local
+      PLUGIN_STORAGE_LOCAL_ROOT: /app/storage
+      PLUGIN_WORKING_PATH: /app/storage/cwd
+      PLUGIN_INSTALLED_PATH: plugin
+      PLUGIN_PACKAGE_CACHE_PATH: plugin_packages
+      PLUGIN_MEDIA_CACHE_PATH: assets
+      PLUGIN_REMOTE_INSTALLING_HOST: 0.0.0.0
+      PLUGIN_REMOTE_INSTALLING_PORT: "5003"
+      FORCE_VERIFYING_SIGNATURE: "true"
+      PYTHON_ENV_INIT_TIMEOUT: "300"
+      SENTRY_ENABLED: "false"
+    depends_on:
+      init_permissions: { condition: service_completed_successfully }
+      db: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    volumes: [ "plugins:/app/storage" ]
+    networks: [ ssrf_proxy_network, default ]
+  sandbox:
+    image: langgenius/dify-sandbox:0.2.15
+    restart: unless-stopped
+    environment:
+      API_KEY: ${SANDBOX_API_KEY}
+      GIN_MODE: release
+      WORKER_TIMEOUT: "15"
+      ENABLE_NETWORK: "true"
+      HTTP_PROXY: http://ssrf_proxy:3128
+      HTTPS_PROXY: http://ssrf_proxy:3128
+      SANDBOX_PORT: "8194"
+    volumes: [ "sandbox-deps:/dependencies" ]
+    networks: [ ssrf_proxy_network ]
+  ssrf_proxy:
+    image: ubuntu/squid:6.6-24.04_edge
+    restart: unless-stopped
+    volumes: [ "./squid.conf:/etc/squid/squid.conf:ro" ]
+    networks: [ ssrf_proxy_network, default ]
+  nginx:
+    image: nginx:1.30.0-alpine
+    restart: unless-stopped
+    depends_on: [ api, web ]
+    # The cockpit preview forwards ONLY port 3000 → nginx's 80 is the single front door.
+    ports: [ "3000:80" ]
+    volumes: [ "./nginx.conf:/etc/nginx/nginx.conf:ro" ]
+
+networks:
+  # The sandbox lives only here: no route to the internet except through the SSRF proxy.
+  ssrf_proxy_network:
+    driver: bridge
+    internal: true
+
+volumes:
+  pg: {}
+  storage: {}
+  plugins: {}
+  sandbox-deps: {}

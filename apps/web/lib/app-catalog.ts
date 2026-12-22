@@ -11,6 +11,10 @@ export const HIDDEN_APPS = new Set([
   // Not owner-curation: firefly-iii is committed + baked but fails restart-survival on a
   // hard pod reboot (storage-perms corruption). Hidden until fixed + re-smoked. See 0audit.md.
   "firefly-iii",
+  // Committed, not yet baked: shown once a pod-base image carries their templates.
+  "dify",
+  "discourse",
+  "signoz",
   // Its compose + engine are baked into pod-base; hidden until an image ships them (then delete this line).
   "formbricks",
 ]);
