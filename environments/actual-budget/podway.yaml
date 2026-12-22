@@ -55,8 +55,10 @@ setup:
   - APP_ADMIN_DIR="$PWD" bin/app-admin.sh deploy
   - >-
     PW="$(sed -n 's/^ADMIN_PASSWORD=//p' .env)";
-    [ -n "$PW" ] && curl -sf -m 30 -o /dev/null -H 'Content-Type: application/json'
+    [ -n "$PW" ] && { curl -sf -m 30 -o /dev/null -H 'Content-Type: application/json'
     -d "$(jq -nc --arg p "$PW" '{password:$p}')" http://localhost:3000/account/bootstrap
+    || curl -sf -m 30 -o /dev/null -H 'Content-Type: application/json'
+    -d "$(jq -nc --arg p "$PW" '{loginMethod:"password",password:$p}')" http://localhost:3000/account/login; }
     || { docker compose -p actual-budget stop actual-budget; echo "actual-budget: could not set the server password, app stopped (the first visitor must never set it)"; false; }
 
 kickoff: |

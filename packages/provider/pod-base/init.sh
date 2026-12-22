@@ -15,22 +15,53 @@ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 # --- Final cleanup of the 2026-09 rename ------------------------------------------------
 
-SPEC=/etc/podway/pod-spec.json
 # The pod-spec lives on the EPHEMERAL root fs, so an image update (which recreates
 # the instance from a fresh root fs) wipes it — and then this whole script skips
 # the env setup (node_modules bind-mount, permissions, egress). Keep a copy on the
 # persistent /home/dev volume and restore it when the root-fs copy is missing, so
 # a recreate can never strip a pod's env config. Runs before any SPEC read below.
-SPEC_BACKUP=/home/dev/.podway-pod-spec.json
 mkdir -p /etc/podway
-if [ -f "$SPEC" ]; then
-  cp -f "$SPEC" "$SPEC_BACKUP" 2>/dev/null && chown dev:dev "$SPEC_BACKUP" 2>/dev/null || true
-elif [ -f "$SPEC_BACKUP" ]; then
-  cp -f "$SPEC_BACKUP" "$SPEC" 2>/dev/null || true
-fi
+# ONE SNAPSHOT PER RUN. The provider pushes the spec from outside, at any moment. A run that found no spec
+# at the start but read it again later mixed "no spec" (empty envName, no template copy) with the new
+# spec's setup steps: setup failed in an empty ~/work and was marked done (4 pods, 2026-12-18..21). So this
+# run copies the live file once, and everything below (refresh-common.sh too, through SPEC / PODWAY_SPEC)
+# reads only the copy. No spec at the start = no seed and no setup in this run; the post-push restart does both.
+# >>> podway:spec-snapshot
+SPEC_LIVE="${PB_SPEC_LIVE:-/etc/podway/pod-spec.json}"
+SPEC_BACKUP="${PB_SPEC_BACKUP:-/home/dev/.podway-pod-spec.json}"
+SPEC="${PB_SPEC_SNAPSHOT:-/run/podway-init-spec.$$.json}"
+pb_spec_valid() { python3 -c 'import json,sys; sys.exit(0 if isinstance(json.load(open(sys.argv[1])), dict) else 1)' "$1" 2>/dev/null; }
+pb_snapshot_spec() {
+  local n=0
+  rm -f "$SPEC"
+  # -n: never write over a spec that is being pushed right now.
+  if [ ! -f "$SPEC_LIVE" ] && pb_spec_valid "$SPEC_BACKUP"; then cp -n "$SPEC_BACKUP" "$SPEC_LIVE" 2>/dev/null || true; fi
+  # A file that does not parse yet is still being written: give it a moment (self-host has no second start).
+  while [ -f "$SPEC_LIVE" ]; do
+    cp -f "$SPEC_LIVE" "$SPEC.tmp" 2>/dev/null || true
+    if pb_spec_valid "$SPEC.tmp"; then
+      mv -f "$SPEC.tmp" "$SPEC"
+      cp -f "$SPEC" "$SPEC_BACKUP" 2>/dev/null && chown dev:dev "$SPEC_BACKUP" 2>/dev/null || true
+      return 0
+    fi
+    n=$((n + 1))
+    if [ "$n" -ge "${PB_SPEC_TRIES:-20}" ]; then echo "podway: pod-spec is not valid JSON; this run goes on without it"; break; fi
+    sleep 0.5
+  done
+  rm -f "$SPEC.tmp"
+}
+pb_snapshot_spec
+export SPEC PODWAY_SPEC="$SPEC"
+# <<< podway:spec-snapshot
+trap 'rm -f "$SPEC"' EXIT
 MARKER=/home/dev/.podway-seeded
 SETUP_MARKER=/home/dev/.podway-setup-done
 SETUP_RUNNING=/home/dev/.podway-setup-running
+# Setup ended with a failed step. A pod with this file and no SETUP_MARKER runs setup again at the next
+# start, unless its app answers by then (the file then says "app-answers"); a pod with SETUP_MARKER never does.
+SETUP_FAILED=/home/dev/.podway-setup-failed
+# The env template is in ~/work: a repeated setup only adds files that are missing, never overwrites one.
+TEMPLATE_COPIED=/home/dev/.podway-template-copied
 SETUP_LOG=/home/dev/.podway-setup.log
 WORK=/home/dev/work
 
@@ -263,7 +294,7 @@ chown dev:dev /home/dev/.codex /home/dev/.codex/config.toml 2>/dev/null || true
 # to nothing. Renaming a pod LATER cannot move the Codex label; that is a
 # platform limit, not an oversight.
 # >>> podway:pod-hostname
-POD_NAME_RAW="${POD_NAME_RAW:-$(python3 -c 'import json; print(json.load(open("/etc/podway/pod-spec.json")).get("podName") or "")' 2>/dev/null || true)}"
+POD_NAME_RAW="${POD_NAME_RAW:-$(python3 -c 'import json,os; print(json.load(open(os.environ["PODWAY_SPEC"])).get("podName") or "")' 2>/dev/null || true)}"
 POD_HOSTNAME="$(printf '%s' "$POD_NAME_RAW" | tr "[:upper:]" "[:lower:]" | tr -c "a-z0-9-" "-" | sed "s/-\{2,\}/-/g; s/^-//; s/-$//" | cut -c1-63)"
 if [ -n "$POD_HOSTNAME" ] && [ "$POD_HOSTNAME" != "$(hostname)" ]; then
   echo "podway: hostname → $POD_HOSTNAME (pod name)"
@@ -285,7 +316,7 @@ fi
 # ANY declared agent, not agents[0]. Keying on the PRIMARY meant a Claude pod that
 # later gained Codex never got the daemon binary — so its "turn remote control on"
 # could never work, silently, forever (live find: cheerful-donkey-6bc4, 2026-07-29).
-CODEX_SA_AGENT="${CODEX_SA_AGENT:-$(python3 -c 'import json; a=json.load(open("/etc/podway/pod-spec.json")).get("agents") or []; print("codex" if "codex" in a else (a[0] if a else ""))' 2>/dev/null || true)}"
+CODEX_SA_AGENT="${CODEX_SA_AGENT:-$(python3 -c 'import json,os; a=json.load(open(os.environ["PODWAY_SPEC"])).get("agents") or []; print("codex" if "codex" in a else (a[0] if a else ""))' 2>/dev/null || true)}"
 CODEX_SA_SRC="${CODEX_SA_SRC:-/opt/podway/codex-standalone/packages/standalone}"
 CODEX_SA_DST="${CODEX_SA_DST:-/home/dev/.codex/packages/standalone}"
 CODEX_SA_OWNER="${CODEX_SA_OWNER:-dev:dev}"
@@ -540,10 +571,10 @@ fi
 # control net (inbound SSH via hallpass + logs), the redirected→proxy hop, and
 # the proxy's own upstream dials (fwmark 0x1, which also breaks the redirect loop).
 if [ -f "$SPEC" ] && [ -x /usr/local/bin/podway-egress ]; then
-  EGRESS_ENFORCE=$(python3 -c 'import json; e=json.load(open("/etc/podway/pod-spec.json")).get("egress") or {}; print("1" if e.get("enforce") else "")' 2>/dev/null || true)
+  EGRESS_ENFORCE=$(python3 -c 'import json,os; e=json.load(open(os.environ["PODWAY_SPEC"])).get("egress") or {}; print("1" if e.get("enforce") else "")' 2>/dev/null || true)
   if [ -n "$EGRESS_ENFORCE" ]; then
     mkdir -p /etc/podway
-    python3 -c 'import json; e=json.load(open("/etc/podway/pod-spec.json")).get("egress") or {}; open("/etc/podway/egress-domains","w").write("\n".join(e.get("domains",[]))+"\n")' 2>/dev/null || true
+    python3 -c 'import json,os; e=json.load(open(os.environ["PODWAY_SPEC"])).get("egress") or {}; open("/etc/podway/egress-domains","w").write("\n".join(e.get("domains",[]))+"\n")' 2>/dev/null || true
 
     # Root-owned, started before the rules so :3129 is bound (dev can't rebind it);
     # if it ever dies the REDIRECT fails closed. Reads the allowlist once at start.
@@ -634,7 +665,7 @@ else
     # which would dirty `git status` and clobber their own CLAUDE.md. A normal env
     # workspace (prebuilt template) seeds into ~/work as before. Claude Code loads
     # user-level ~/.claude/skills too, so byo-project's skills still activate.
-    GH_REPO=$(python3 -c 'import json; print(json.load(open("/etc/podway/pod-spec.json")).get("githubRepo") or "")' 2>/dev/null || true)
+    GH_REPO=$(python3 -c 'import json,os; print(json.load(open(os.environ["PODWAY_SPEC"])).get("githubRepo") or "")' 2>/dev/null || true)
     # BYO seeds at USER level (~/.claude), a normal workspace into ~/work. Never
     # swallow the result: a missing layer means the env's skills/rules are silently
     # dead in the pod, which is invisible until an agent tries to run a skill.
@@ -647,7 +678,7 @@ else
         echo "podway: ERROR copying .claude layer → $CLAUDE_DEST"
       fi
       chown -R dev:dev "$CLAUDE_DEST" 2>/dev/null || true
-    elif python3 -c 'import json,sys; sys.exit(0 if json.load(open("/etc/podway/pod-spec.json")).get("claudeFiles") else 1)' 2>/dev/null; then
+    elif python3 -c 'import json,os,sys; sys.exit(0 if json.load(open(os.environ["PODWAY_SPEC"])).get("claudeFiles") else 1)' 2>/dev/null; then
       # The spec's claudeFiles manifest lists files the provider meant to push, but
       # /etc/podway/claude is absent — the push dropped them (see the Incus
       # start-before-push rule in incus/provider.ts). Loud, not silent.
@@ -679,7 +710,7 @@ else
   echo "podway: seed complete"
 fi
 
-ENV_NAME=$(python3 -c 'import json; print(json.load(open("/etc/podway/pod-spec.json")).get("envName",""))' 2>/dev/null || true)
+ENV_NAME=$(python3 -c 'import json,os; print(json.load(open(os.environ["PODWAY_SPEC"])).get("envName",""))' 2>/dev/null || true)
 
 # Free the other env templates' prebuilt node_modules from the root disk (EVERY boot — an image update
 # restores them; refresh-common.sh). Background: it walks ~60k files and nothing below waits on it.
@@ -834,7 +865,7 @@ boot_health_check() {
   # dead on "next: not found", unhealed (found dogfooding 2026-08-13). The check must never delay
   # the boot path, so this waits in the background (boot_health_check runs with &).
   local setup_waited=0
-  while [ -f "$SETUP_RUNNING" ] && [ ! -f "$SETUP_MARKER" ] && [ "$setup_waited" -lt 900 ]; do
+  while [ -f "$SETUP_RUNNING" ] && [ ! -f "$SETUP_MARKER" ] && [ ! -f "$SETUP_FAILED" ] && [ "$setup_waited" -lt 900 ]; do
     sleep 10; setup_waited=$((setup_waited + 10))
   done
   if [ -f "$WORK/package.json" ] && su dev -c "jq -e '.scripts.dev // empty' '$WORK/package.json'" >/dev/null 2>&1; then
@@ -944,17 +975,68 @@ pb_own_scope() {
     || echo "podway: could not move setup into its own scope (it dies if pod-agent restarts)"
 }
 
-# ---- Background phase: repo clone + env setup (run-once, non-blocking) ----
+# Run the env's setup steps, and all of them again (PB_SETUP_TRIES runs, with a growing pause) when one fails.
+# On a slow box a last step like "create the owner" met an app that was up but not ready yet, failed closed
+# (app stopped) and never ran again (ghost, umami, openclaw, 2026-12-20). The whole list runs again, not
+# the failed step alone: that step stopped the app, and the deploy step before it starts it. So every env's
+# setup steps must be safe to run twice.
+# >>> podway:setup-steps
+# The steps as one script: one shell for all, EVERY step runs (a later step is what closes an app whose
+# deploy failed), and the exit code is 1 when ANY failed (it used to be the last step's only).
+pb_setup_script() {
+  python3 -c '
+import json, os
+steps = [s for s in json.load(open(os.environ["PODWAY_SPEC"])).get("setup") or [] if s.strip()]
+if steps:
+    print("cd \"$PB_WORK\" || exit 1\nPB_SETUP_RC=0")
+    for s in steps:
+        print(s + "\n[ $? -eq 0 ] || PB_SETUP_RC=1")
+    print("exit $PB_SETUP_RC")
+' 2>/dev/null || true
+}
+pb_run_setup() { # <script text>
+  local try=1 tries="${PB_SETUP_TRIES:-3}" pause progress="${PB_PROGRESS:-/home/dev/.podway-progress}"
+  while :; do
+    su - dev -c "PB_WORK='$WORK'; $1" && return 0
+    echo "podway: setup step FAILED (run $try of $tries)"
+    [ "$try" -lt "$tries" ] || return 1
+    pause=$((try * ${PB_SETUP_PAUSE:-60})); try=$((try + 1))
+    printf 'A setup step failed. Trying again (%s of %s)…' "$try" "$tries" > "$progress"
+    chown dev:dev "$progress" 2>/dev/null || true
+    sleep "$pause"
+  done
+}
+# Does the app of a FAILED setup work now (someone fixed it by hand)? Running setup again could stop it: an
+# admin step fails closed when the owner changed the password. Any answer below 500 counts, as in app watch.
+# After a reboot the app needs time, so wait while its container is up, as long as the engine's own health
+# wait; a container that is stopped or gone needs none. No app.manifest = no app: a retry there only adds
+# missing files.
+pb_app_answers() {
+  [ -f "$WORK/app.manifest" ] || return 1
+  su - dev -c "cd '$WORK' && . ./app.manifest || exit 1"'
+    n=0; until docker info >/dev/null 2>&1; do n=$((n + 1)); [ "$n" -lt 30 ] || break; sleep 2; done
+    n=0
+    while :; do
+      code=$(curl -s -o /dev/null -m 15 -w "%{http_code}" "${APP_HEALTH_URL:-http://localhost:3000/}" 2>/dev/null)
+      case "$code" in [1-4]??) exit 0 ;; esac
+      n=$((n + 1)); [ "$n" -lt "${APP_HEALTH_RETRIES:-40}" ] || exit 1
+      [ -n "$(docker compose -p "$APP_PROJECT" ps -q --status running --status restarting "$APP_SERVICE" 2>/dev/null)" ] || exit 1
+      sleep 3
+    done'
+}
+# <<< podway:setup-steps
+
+# ---- Background phase: repo clone + env setup (until it succeeds once, non-blocking) ----
 if [ -f "$SPEC" ] && [ ! -f "$SETUP_MARKER" ]; then
-  REPO_URL=$(python3 -c 'import json; r=json.load(open("/etc/podway/pod-spec.json")).get("repo") or {}; print(r.get("url",""))' 2>/dev/null || true)
-  REPO_REF=$(python3 -c 'import json; r=json.load(open("/etc/podway/pod-spec.json")).get("repo") or {}; print(r.get("ref") or "")' 2>/dev/null || true)
-  SETUP=$(python3 -c 'import json; print("\n".join(json.load(open("/etc/podway/pod-spec.json")).get("setup",[])))' 2>/dev/null || true)
+  REPO_URL=$(python3 -c 'import json,os; r=json.load(open(os.environ["PODWAY_SPEC"])).get("repo") or {}; print(r.get("url",""))' 2>/dev/null || true)
+  REPO_REF=$(python3 -c 'import json,os; r=json.load(open(os.environ["PODWAY_SPEC"])).get("repo") or {}; print(r.get("ref") or "")' 2>/dev/null || true)
+  SETUP=$(pb_setup_script)
   # BYO-repo: the user's chosen "owner/name" (docs/plans/byo-repo-plan.md). When set it
   # IS the workspace — clone it instead of the env template. The clone token is a
   # reserved secret; read it from secrets.env in a subshell so it never lands in
   # this shell's env, and clone via a git CREDENTIAL STORE (not a token-in-URL) so
   # it never appears in the setup log or `ps`.
-  GH_REPO=$(python3 -c 'import json; print(json.load(open("/etc/podway/pod-spec.json")).get("githubRepo") or "")' 2>/dev/null || true)
+  GH_REPO=$(python3 -c 'import json,os; print(json.load(open(os.environ["PODWAY_SPEC"])).get("githubRepo") or "")' 2>/dev/null || true)
 
   # Mark setup as in-flight SYNCHRONOUSLY, before forking the background phase.
   # The agent boot command (boot.ts) blocks on this: it waits for $SETUP_MARKER
@@ -970,7 +1052,28 @@ if [ -f "$SPEC" ] && [ ! -f "$SETUP_MARKER" ]; then
     set +e
     if ! pb_setup_lock; then echo "podway: setup already running (pod-agent restarted); not starting a second one"; exit 0; fi
     pb_own_scope "$BASHPID"
-    echo "podway: setup starting $(date -Is)"
+    SETUP_RETRY=""
+    if [ -f "$SETUP_FAILED" ]; then
+      SETUP_RETRY=1
+      if pb_app_answers; then
+        # Leave it running, and leave the warning: an answer does not prove that the app has the owner's
+        # admin (something may have started an app that setup stopped for having none).
+        echo app-answers > "$SETUP_FAILED"
+        echo "podway: the last setup failed, but the app answers: left as it is. Admin account checked? touch ~/.podway-setup-done"
+        exec 9>&-
+        pb_wait_secrets
+        start_dev_server
+        run_startup_commands
+        exit 0
+      fi
+      rm -f "$SETUP_FAILED"   # only now: a restart during the check above must not forget the failure
+    fi
+    echo "podway: setup starting $(date -Is)${SETUP_RETRY:+ (the last one failed)}"
+    SETUP_RC=0
+    # A retry never writes over what the owner or the agent put in ~/work since.
+    KEEP="${SETUP_RETRY:+--skip-old-files}"
+    # After a restart the secrets come back seconds later; steps that write a missing .env need them.
+    pb_wait_secrets
     # BYO-repo FIRST: the user's repo replaces the env template as ~/work.
     if [ -n "$GH_REPO" ] && [ ! -d "$WORK/.git" ]; then
       GH_TOKEN=$( set -a; . /etc/podway/secrets.env 2>/dev/null; printf '%s' "${PODWAY_GH_CLONE_TOKEN:-}" )
@@ -988,9 +1091,10 @@ if [ -f "$SPEC" ] && [ ! -f "$SETUP_MARKER" ]; then
         printf '%s' "$GH_TOKEN" | su - dev -c "gh auth login --with-token" 2>/dev/null \
           && su - dev -c "gh auth setup-git --hostname github.com" 2>/dev/null \
           || echo "podway: gh auth login (BYO) failed — git credentials still active"
+        rm -rf "$WORK/.podway-clone"   # a cut-off earlier clone would block this one
         su - dev -c "git clone --depth 1 'https://github.com/${GH_REPO}.git' '$WORK/.podway-clone'" \
-          && su - dev -c "cp -a '$WORK/.podway-clone/.' '$WORK/' && rm -rf '$WORK/.podway-clone'" \
-          || echo "podway: BYO repo clone FAILED"
+          && su - dev -c "tar cf - -C '$WORK/.podway-clone' . | tar xf - $KEEP -C '$WORK' && rm -rf '$WORK/.podway-clone'" \
+          || { SETUP_RC=1; echo "podway: BYO repo clone FAILED"; }
       else
         echo "podway: githubRepo set but no clone token — skipping BYO clone"
       fi
@@ -1002,18 +1106,23 @@ if [ -f "$SPEC" ] && [ ! -f "$SETUP_MARKER" ]; then
       # the small file set in well under a second. chown skips node_modules so it
       # doesn't recurse into the 20k-file mount (already dev-owned from the image).
       echo "podway: copying prebuilt template $ENV_NAME (source; node_modules bind-mounted)"
+      # Over a copy that finished once (a setup that failed later): only add what is missing.
+      KEEP=""; [ ! -f "$TEMPLATE_COPIED" ] || KEEP="--skip-old-files"
+      # shellcheck disable=SC2086
       ( cd "/opt/env-templates/$ENV_NAME" && tar cf - --exclude=node_modules --exclude=.next . ) \
-        | ( cd "$WORK" && tar xf - ) \
+        | ( cd "$WORK" && tar xf - $KEEP ) \
+        && touch "$TEMPLATE_COPIED" \
         && find "$WORK" -mindepth 1 -maxdepth 1 ! -name node_modules -exec chown -R dev:dev {} + \
-        || echo "podway: template copy FAILED"
+        || { SETUP_RC=1; echo "podway: template copy FAILED"; }
     # Otherwise clone via a temp dir so it works regardless of what's already
     # in ~/work (the .claude layer, or files the user created before setup landed).
     elif [ -n "$REPO_URL" ] && [ ! -d "$WORK/.git" ]; then
       CLONE_ARGS=(--depth 1)
       [ -n "$REPO_REF" ] && CLONE_ARGS+=(--branch "$REPO_REF")
+      rm -rf "$WORK/.podway-clone"
       su - dev -c "git clone ${CLONE_ARGS[*]} '$REPO_URL' '$WORK/.podway-clone'" \
-        && su - dev -c "cp -a '$WORK/.podway-clone/.' '$WORK/' && rm -rf '$WORK/.podway-clone'" \
-        || echo "podway: repo clone FAILED"
+        && su - dev -c "tar cf - -C '$WORK/.podway-clone' . | tar xf - $KEEP -C '$WORK' && rm -rf '$WORK/.podway-clone'" \
+        || { SETUP_RC=1; echo "podway: repo clone FAILED"; }
     fi
     # Chown ~/work ITSELF to dev. The template `tar cf - . | tar xf -` above extracts
     # the archive's "." entry, which carries the root-owned template dir's ownership
@@ -1046,11 +1155,17 @@ if [ -f "$SPEC" ] && [ ! -f "$SETUP_MARKER" ]; then
       su - dev -c "cd '$WORK' && $install_cmd" || echo "podway: $install_cmd FAILED"
     fi
     if [ -n "$SETUP" ]; then
-      su - dev -c "cd '$WORK' && $SETUP" || echo "podway: setup step FAILED"
+      pb_run_setup "$SETUP" || SETUP_RC=1
     fi
-    touch "$SETUP_MARKER"
-    chown dev:dev "$SETUP_MARKER" 2>/dev/null || true
-    echo "podway: setup complete $(date -Is)"
+    if [ "$SETUP_RC" = 0 ]; then
+      touch "$SETUP_MARKER"
+      chown dev:dev "$SETUP_MARKER" 2>/dev/null || true
+      echo "podway: setup complete $(date -Is)"
+    else
+      touch "$SETUP_FAILED"
+      chown dev:dev "$SETUP_FAILED" 2>/dev/null || true
+      echo "podway: setup FAILED $(date -Is) — it runs again at the next pod restart, unless the app answers by then"
+    fi
     exec 9>&-  # release the setup lock; the dev server and startup commands below must not hold it
     # Source is now in place — bring the preview up (first boot; wake uses the
     # call after the postgres block above).

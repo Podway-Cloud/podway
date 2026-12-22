@@ -58,6 +58,8 @@ export interface HealthInput {
   cockpitUrl?: string | null;
   /** First-boot setup is over. A never-signed-in agent before that is onboarding, not a problem. */
   onboarded?: boolean;
+  /** First-boot setup ended with a failed step (signals.ts setupFailedOnDisk). */
+  setupFailed?: "failed" | "app-answers" | null;
   /** Last exit code + log lines of each backed-off `startup:<slug>` target (scrubbed). */
   startupEvidence?: Record<string, { exitCode: number | null; tail: string[] }>;
   /** Root filesystem `/`. totalMb 0 = unknown. */
@@ -115,6 +117,19 @@ const label = (agent: string): string =>
 
 export function computeIssues(input: HealthInput): PodIssue[] {
   const issues: PodIssue[] = [];
+
+  if (input.setupFailed) {
+    issues.push({
+      id: "setup-failed",
+      severity: "warn",
+      title: "Setup did not finish",
+      detail:
+        input.setupFailed === "app-answers"
+          ? "A setup step failed, but the app answers, so Podway left it running. Its admin account may not be yours: ask your agent to check it, and then to run `touch ~/.podway-setup-done`, which clears this warning."
+          : "A setup step failed, also after Podway tried it again. Restart the pod to run setup again.",
+      fixable: false,
+    });
+  }
 
   // Disk first — it breaks the other repairs, so it must be fixed first and is
   // worth saying first.

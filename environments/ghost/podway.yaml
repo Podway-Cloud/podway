@@ -55,9 +55,11 @@ setup:
   - APP_ADMIN_DIR="$PWD" bin/app-admin.sh deploy
   - >-
     PW="$(sed -n 's/^ADMIN_PASSWORD=//p' .env)";
-    [ -n "$PW" ] && curl -sf -m 120 -o /dev/null -H 'Content-Type: application/json' -H 'Origin: http://localhost:3000'
+    [ -n "$PW" ] && { curl -sf -m 120 -o /dev/null -H 'Content-Type: application/json' -H 'Origin: http://localhost:3000'
     -d "$(jq -nc --arg p "$PW" '{setup:[{name:"Admin",email:"admin@example.com",password:$p,blogTitle:"My Ghost site"}]}')"
     http://localhost:3000/ghost/api/admin/authentication/setup/
+    || curl -sf -m 60 -o /dev/null -H 'Content-Type: application/json' -H 'Origin: http://localhost:3000'
+    -d "$(jq -nc --arg p "$PW" '{username:"admin@example.com",password:$p}')" http://localhost:3000/ghost/api/admin/session/; }
     || { docker compose -p ghost stop ghost; echo "ghost: could not create the owner account, app stopped (the first visitor must never become owner)"; false; }
 
 kickoff: |

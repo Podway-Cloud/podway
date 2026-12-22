@@ -55,9 +55,11 @@ setup:
   - >-
     PW="$(sed -n 's/^ADMIN_PASSWORD=//p' .env)";
     TOK="$(curl -sf -m 30 http://localhost:3000/api/session/properties | jq -r '."setup-token" // empty')";
-    [ -n "$PW" ] && [ -n "$TOK" ] && curl -sf -m 120 -o /dev/null -H 'Content-Type: application/json'
+    [ -n "$PW" ] && { { [ -n "$TOK" ] && curl -sf -m 120 -o /dev/null -H 'Content-Type: application/json'
     -d "$(jq -nc --arg t "$TOK" --arg p "$PW" '{token:$t,user:{first_name:"Admin",last_name:"Owner",email:"admin@example.com",password:$p,site_name:"Metabase"},prefs:{site_name:"Metabase",site_locale:"en",allow_tracking:false}}')"
-    http://localhost:3000/api/setup
+    http://localhost:3000/api/setup; }
+    || curl -sf -m 60 -o /dev/null -H 'Content-Type: application/json'
+    -d "$(jq -nc --arg p "$PW" '{username:"admin@example.com",password:$p}')" http://localhost:3000/api/session; }
     || { docker compose -p metabase stop metabase; echo "metabase: could not create the admin, app stopped (the first visitor must never become admin)"; false; }
 
 kickoff: |

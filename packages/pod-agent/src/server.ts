@@ -30,6 +30,7 @@ import {
   codexActivityFromDisk,
   lastAgentActivityMs,
   firstOwnerTurnReader,
+  setupFailedOnDisk,
   setupProgressFromDisk,
   listWindows,
   selectWindow,
@@ -3036,7 +3037,8 @@ export class AgentServer {
       sessionAlive: this.session.isAlive,
       agents: this.agentStates().map((a) => ({ id: a.id, window: a.window, authed: a.authed, loginExpired: a.loginExpired, needsReauth: a.needsReauth, expiresAt: a.expiresAt, stuckGate: this.menuStuck.get(a.id), stuckAlert: this.unstick.get(a.id)?.alert ?? undefined, contextReset: this.contextReset.has(a.id), authState: a.authState, exited: this.exitedAgents.has(a.id) })),
       cockpitUrl: this.cockpitUrl(),
-      onboarded: existsSync("/home/dev/.podway-setup-done"),
+      onboarded: existsSync("/home/dev/.podway-setup-done") || setupFailedOnDisk() !== null,
+      setupFailed: setupFailedOnDisk(),
       startupEvidence: this.startupEvidence(),
       rootDisk: (() => {
         const u = this.metrics.latestUsage();

@@ -56,8 +56,10 @@ setup:
   - >-
     PW="$(sed -n 's/^ADMIN_PASSWORD=//p' .env)";
     T="$(curl -sf -m 30 -H 'Content-Type: application/json' -d '{"username":"admin","password":"umami"}' http://localhost:3000/api/auth/login | jq -r '.token // empty')";
-    [ -n "$PW" ] && [ -n "$T" ] && curl -sf -m 30 -o /dev/null -H "Authorization: Bearer $T" -H 'Content-Type: application/json'
-    -d "$(jq -nc --arg p "$PW" '{currentPassword:"umami",newPassword:$p}')" http://localhost:3000/api/me/password
+    [ -n "$PW" ] && { { [ -n "$T" ] && curl -sf -m 30 -o /dev/null -H "Authorization: Bearer $T" -H 'Content-Type: application/json'
+    -d "$(jq -nc --arg p "$PW" '{currentPassword:"umami",newPassword:$p}')" http://localhost:3000/api/me/password; }
+    || curl -sf -m 30 -o /dev/null -H 'Content-Type: application/json'
+    -d "$(jq -nc --arg p "$PW" '{username:"admin",password:$p}')" http://localhost:3000/api/auth/login; }
     || { docker compose -p umami stop umami; echo "umami: could not replace the default admin password, app stopped (the default must never serve)"; false; }
 
 kickoff: |

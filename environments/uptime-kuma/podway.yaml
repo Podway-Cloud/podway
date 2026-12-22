@@ -67,7 +67,7 @@ setup:
   - >-
     PW="$(sed -n 's/^ADMIN_PASSWORD=//p' .env)";
     [ -n "$PW" ] && docker compose -p uptime-kuma exec -T -e PW="$PW" uptime-kuma node -e
-    'const s=require("socket.io-client")("http://localhost:3001");setTimeout(()=>process.exit(2),60000);s.on("connect",()=>s.emit("setup","admin",process.env.PW,r=>{console.log("uptime-kuma setup:",r.msg);process.exit(r.ok?0:1)}))'
+    'const s=require("socket.io-client")("http://localhost:3001");setTimeout(()=>process.exit(2),60000);s.on("connect",()=>s.emit("setup","admin",process.env.PW,r=>{console.log("uptime-kuma setup:",r.msg);if(r.ok)process.exit(0);s.emit("login",{username:"admin",password:process.env.PW,token:""},l=>process.exit(l.ok?0:1))}))'
     || { docker compose -p uptime-kuma stop uptime-kuma; echo "uptime-kuma: could not create the admin, app stopped (the first visitor must never become admin)"; false; }
 
 kickoff: |

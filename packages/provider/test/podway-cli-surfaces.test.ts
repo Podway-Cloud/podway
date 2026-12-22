@@ -723,6 +723,12 @@ describe("podway job start | done (owner, 2026-11-12: the chat shows only '⏰ <
     expect(runH(["job", "start"])).toContain("Job: A");
   });
 
+  it("start works with more open jobs than a pipe holds (`printf | head -1` under pipefail died with 141)", async () => {
+    const many = Array.from({ length: 3000 }, (_, i) => started(`a-${i}`, "a", `A${i}`, new Date(Date.now() - 3_600_000 + i).toISOString()));
+    await fs.writeFile(env.PODWAY_OPS_RUNS as string, many.join(""));
+    expect(runH(["job", "start"])).toContain("Job: A0\n");
+  });
+
   it("start says so when nothing waits, skipping old and dead-man-handled runs", async () => {
     await fs.writeFile(env.PODWAY_OPS_RUNS as string, started("old-1", "o", "Old", now(60 * 30)) + started("st-1", "s", "Stalled", now(10)));
     await fs.writeFile(path.join(dir, "ops-state.json"), JSON.stringify({ jobs: {}, stallAlerted: ["st-1"] }));

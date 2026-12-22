@@ -28,6 +28,8 @@ export interface WatchedPod {
 export interface Health {
   down: string | null;
   warn: string | null;
+  /** The app's first setup has not finished: nothing to report, and nothing may restart or upgrade it. */
+  settingUp?: boolean;
 }
 
 export interface WatchEmail {
@@ -45,8 +47,9 @@ export interface AppWatchDeps {
   /** Persist "disk warned at <at>" BEFORE the email; false = already warned within a day → skip. */
   claimDiskWarn?: (podId: string, at: Date) => Promise<boolean>;
   check: (podId: string) => Promise<Health>;
-  /** The safe fix: restart the app's containers (data volumes are kept). */
-  restart: (podId: string) => Promise<void>;
+  /** The safe fix: restart the app's containers (data volumes are kept). false = not done, the app's first
+   * setup never finished (starting it could serve an app without its admin). */
+  restart: (podId: string) => Promise<boolean | void>;
   sendPodMessage: (podId: string, ownerId: string, body: string) => Promise<void>;
   owner: (ownerId: string) => Promise<{ name: string | null; email: string | null } | null>;
   sendEmail: (to: string, subject: string, content: WatchEmail) => Promise<void>;
@@ -118,7 +121,18 @@ export class AppWatchService {
     s.fails++;
     if (s.fails !== FAILS_TO_ACT || s.open) return false;
 
-    await this.deps.restart(pod.id);
+    if ((await this.deps.restart(pod.id)) === false) {
+      s.open = true;
+      await this.deps.markDown?.(pod.id, new Date(now)).catch(() => undefined);
+      await this.notify(
+        pod,
+        `${pod.app} is down`,
+        [`${pod.app} is not running: ${h.down}.`, "Restart the pod to run the setup again. We will email you when the app is up."],
+        `Podway health check: ${pod.app} is down (${h.down}). Podway did NOT start it: setup stops an app whose admin account it could not create, so that no stranger becomes the admin. ` +
+          "Do not start it by hand before its admin account is safe. Read ~/.podway-setup.log and tell the owner; a pod restart runs the setup again.",
+      );
+      return false;
+    }
     await (this.deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))))(RESTART_SETTLE_MS);
     const after = await this.deps.check(pod.id);
     const back = !after.down;
@@ -154,8 +168,12 @@ export class AppWatchService {
   }
 }
 
-/** Read the in-pod probe's output (`http=<code>`, `bad=<svc>(<state>)` lines, `disk=<pct>`). */
+/** Read the in-pod probe's output (`http=<code>`, `bad=<svc>(<state>)` lines, `disk=<pct>`; `setup=failed`
+ * when the app's first setup failed). No probe line at all = no app here, or its setup still runs: healthy. */
 export function parseAppHealth(out: string): Health {
+  if (/^setup=failed/m.test(out)) return { down: "its first setup did not finish", warn: null };
+  if (/^setup=/m.test(out)) return { down: null, warn: null, settingUp: true };
+  if (!/^http=/m.test(out)) return { down: null, warn: null };
   const http = /^http=(\d{3})/m.exec(out)?.[1] ?? "000";
   const bad = [...out.matchAll(/^bad=(\S+)/gm)].map((m) => m[1]!);
   const disk = Number(/^disk=(\d+)/m.exec(out)?.[1] ?? 0);

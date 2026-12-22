@@ -459,6 +459,51 @@ restart killed the subshell but not its `su -` children, which kept the lock; th
 - **WHEN** `podway-agent` is restarted while a first-boot setup is still running
 - **THEN** the setup keeps running in its own scope, writes the setup marker, and starts the dev server
 
+### Requirement: One init run decides from one snapshot of the pod-spec
+
+`init.sh` SHALL copy `/etc/podway/pod-spec.json` once at its start (`pb_snapshot_spec`) and read only that
+copy in the whole run, `refresh-common.sh` included (`SPEC` / `PODWAY_SPEC`): the provider pushes the live
+file from outside, at any moment. A run that starts without a spec (and without a valid backup on the home
+volume) SHALL seed nothing and start no setup; the post-push restart does both. A file that is not valid
+JSON yet is still being written: init SHALL wait up to 10 s for it, then go on without it, and SHALL never
+put it in the backup. (4 pods, 2026-12-18..21: envName was read as empty, then the setup steps from the
+spec that had just landed; setup ran in an empty `~/work` and was marked done.)
+
+#### Scenario: The spec lands in the middle of a run
+- **WHEN** init started without a spec and the provider pushes it one second later
+- **THEN** that run starts no setup and writes no setup marker, and the next run copies the template and runs setup
+
+### Requirement: A failed first-boot setup is retried and never counts as done
+
+Every setup step SHALL run (a later step may be the one that closes an open app), and setup SHALL count as
+failed when ANY step, the template copy, or the repo clone failed. The step list SHALL run up to 3 times in
+one setup, with pauses of 60 and 120 s, so an app that is up but not ready yet does not end setup for good.
+After that, setup SHALL write `~/.podway-setup-failed` (never `.podway-setup-done`), log "setup FAILED", and
+run again at the next `init.sh` run — unless the app answers by then (any HTTP status below 500 on its
+health URL; init waits for a container that is still starting). Someone fixed that app by hand, and an admin
+step could stop it, so init SHALL leave it running and keep the failed marker with the text `app-answers`:
+an answer does not prove that the admin is the owner's, so the `setup-failed` issue stays and says so until
+the agent or owner writes `.podway-setup-done`. App watch SHALL NOT report such an app as down, and SHALL
+still not restart or upgrade it. A retry SHALL wait for the app secrets, SHALL NOT write over a file that
+is already in `~/work`, and SHALL NOT run on a pod with `.podway-setup-done`. Environments' setup steps SHALL
+therefore be safe to run twice: `.env` is written only when missing, and an admin step passes when the admin
+already exists with the pod's own password. The agent's start waits for either marker (at most 10 min).
+`/healthz` SHALL report the issue `setup-failed` until a later setup succeeds, and `podway doctor --fix` SHALL
+mark a dead setup failed, not done, and leave alone one that still holds the setup lock.
+
+#### Scenario: The app is not ready when its admin step runs
+- **WHEN** the admin step fails and stops the app, and the app would be ready a minute later
+- **THEN** setup deploys it again, the admin step passes, and the pod is marked done
+
+#### Scenario: The app was fixed by hand after a failed setup
+- **WHEN** the pod restarts and the app answers on its health URL
+- **THEN** no setup step runs, the app keeps running, and the warning stays visible
+
+#### Scenario: Every try fails
+- **WHEN** the third run fails too
+- **THEN** the pod has the failed marker and no done marker, the agent opens without waiting, and the next
+  pod restart runs setup again with the same `.env` and data volumes
+
 ### Requirement: Boot health is checked and recorded
 
 After boot, the pod SHALL verify (in the background, never delaying or failing the boot) that a

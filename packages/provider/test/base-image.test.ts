@@ -425,8 +425,7 @@ describe("pod-base runtime-literacy layer", () => {
         const derive = async (agents: string[] | null): Promise<string> => {
           const specPath = path.join(dir, "pod-spec.json");
           await fs.writeFile(specPath, JSON.stringify(agents === null ? {} : { agents }));
-          const code = m![1].replace('"/etc/podway/pod-spec.json"', JSON.stringify(specPath));
-          return execFileSync("python3", ["-c", code]).toString().trim();
+          return execFileSync("python3", ["-c", m![1]], { env: { ...process.env, PODWAY_SPEC: specPath } }).toString().trim();
         };
         expect(await derive(["claude-code", "codex"])).toBe("codex"); // the live failure
         expect(await derive(["codex", "claude-code"])).toBe("codex");

@@ -19,7 +19,9 @@ parsing in the platform.
 - The surfaced value SHALL be sanitized at the health trust boundary (control characters stripped,
   length-capped like other `/healthz` strings) so no raw log content or secret can be dumped through it.
 - `setupProgress` SHALL be present only while setup is in progress (setup started, not yet done); once
-  setup completes it SHALL be null and the onboarding proceeds as before.
+  setup completes it SHALL be null and the onboarding proceeds as before. After a failed setup
+  (`~/.podway-setup-failed`, no done marker) it SHALL say that setup did not finish and that a pod restart
+  tries again, not the last milestone.
 - The platform SHALL contain no per-environment or per-app parsing: it relays whatever message the
   environment declared, verbatim (after sanitization).
 

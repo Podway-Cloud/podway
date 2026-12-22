@@ -139,7 +139,7 @@ describe("lastAgentActivityMs — honest 'last active' from transcript entries",
   });
 });
 
-import { setupProgressFromDisk } from "../src/signals.js";
+import { SETUP_FAILED_PROGRESS, setupFailedOnDisk, setupProgressFromDisk } from "../src/signals.js";
 
 describe("setupProgressFromDisk (add-deploy-progress reader)", () => {
   function seedHome(opts: {
@@ -190,6 +190,19 @@ describe("setupProgressFromDisk (add-deploy-progress reader)", () => {
   it("setup done → null even if a marker is still present", () => {
     const home = seedHome({ running: true, done: true, progressFile: "Pulling n8n…" });
     expect(setupProgressFromDisk(home)).toBeNull();
+  });
+
+  it("setup failed → says so instead of the stale last milestone; a later success clears it", () => {
+    const home = seedHome({ running: true, progressFile: "ghost is live" });
+    writeFileSync(join(home, ".podway-setup-failed"), "");
+    expect(setupProgressFromDisk(home)).toBe(SETUP_FAILED_PROGRESS);
+    expect(setupFailedOnDisk(home)).toBe("failed");
+    writeFileSync(join(home, ".podway-setup-failed"), "app-answers\n");
+    expect(setupFailedOnDisk(home)).toBe("app-answers");
+    expect(setupProgressFromDisk(home)).toBeNull(); // the app runs; the health issue keeps the warning
+    writeFileSync(join(home, ".podway-setup-done"), "");
+    expect(setupProgressFromDisk(home)).toBeNull();
+    expect(setupFailedOnDisk(home)).toBeNull();
   });
 
   it("setup running but no marker emitted at all → null (env opted out)", () => {

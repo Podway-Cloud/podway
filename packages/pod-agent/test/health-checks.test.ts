@@ -10,6 +10,15 @@ const healthy: HealthInput = {
 };
 
 describe("health checks", () => {
+  it("a failed first-boot setup is a warning that says how to try again", () => {
+    const out = computeIssues({ ...healthy, setupFailed: "failed" });
+    expect(out.map((i) => i.id)).toEqual(["setup-failed"]);
+    expect(out[0].detail).toMatch(/Restart the pod/);
+    const answers = computeIssues({ ...healthy, setupFailed: "app-answers" });
+    expect(answers.map((i) => i.id)).toEqual(["setup-failed"]);
+    expect(answers[0].detail).toMatch(/admin account may not be yours/);
+  });
+
   it("a failed job's alert held past 30 min is an issue (the agent hasn't seen it); none before or once delivered", () => {
     expect(computeIssues({ ...healthy, jobAlertHeldMs: JOB_ALERT_HELD_MS - 1 })).toEqual([]);
     expect(computeIssues({ ...healthy, jobAlertHeldMs: null })).toEqual([]);

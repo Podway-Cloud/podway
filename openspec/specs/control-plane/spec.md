@@ -848,6 +848,17 @@ A full disk SHALL warn (email + agent message) at most once a day and never rest
 (`pods.app_down_since`, cleared on recovery) and the last disk warning (`pods.app_disk_warned_at`, claimed
 with a conditional update before the email) are durable, so a gateway deploy during an outage SHALL NOT
 restart the app again or repeat the "down" or disk email; only the failed-check count is in memory.
+App watch SHALL NOT run compose on a pod without `~/.podway-setup-done`. While the first setup runs the app
+is not down (no email), and the automatic app update waits. A setup that failed, with an app that does not
+answer, SHALL be reported as down
+once, saying that a pod restart runs setup again, and the app SHALL NOT be started: setup stopped it so that
+no stranger becomes its admin. The owner's "Restart app" refuses for the same reason.
+
+#### Scenario: A first deploy pulls its image for 30 minutes
+
+- **WHEN** the app page does not answer because the first setup is still pulling the image
+- **THEN** app watch does nothing (its `compose up` beside the deploy's own ended the deploy with a container
+  name conflict on 3 Open WebUI pods, 2026-12-20)
 
 #### Scenario: A hung app is restarted and the owner is emailed
 

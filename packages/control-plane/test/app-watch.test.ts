@@ -49,6 +49,28 @@ describe("app watch: Podway checks app pods, restarts, emails, wakes the agent",
     expect(log.emails).toEqual(["Uptime Kuma is down", "Uptime Kuma is back up"]);
   });
 
+  it("an app whose first setup failed is reported but never started (it was stopped so no stranger becomes admin)", async () => {
+    const emails: { subject: string; text: string }[] = [];
+    const messages: string[] = [];
+    const svc = new AppWatchService({
+      listPods: async () => [{ id: "p1", name: null, ownerId: "u1", app: "Ghost" }],
+      check: async () => ({ down: "its first setup did not finish", warn: null }),
+      restart: async () => false,
+      sendPodMessage: async (_p, _o, body) => void messages.push(body),
+      owner: async () => ({ name: null, email: "a@x.com" }),
+      sendEmail: async (_to, subject, c) => void emails.push({ subject, text: c.paragraphs.join(" ") }),
+      appUrl: "https://podway.io",
+      sleep: async () => undefined,
+    });
+    expect((await svc.sweep()).restarted).toEqual([]);
+    expect((await svc.sweep()).restarted).toEqual([]);
+    await svc.sweep();
+    expect(emails.map((e) => e.subject)).toEqual(["Ghost is down"]);
+    expect(emails[0]!.text).toContain("Restart the pod");
+    expect(emails[0]!.text).not.toContain("Podway restarted it");
+    expect(messages[0]).toContain("did NOT start it");
+  });
+
   it("a disk warning emails at most once a day and never restarts", async () => {
     const warn: Health = { down: null, warn: "the disk is 93% full" };
     let t = 0;
@@ -140,6 +162,12 @@ describe("parseAppHealth: the in-pod probe in plain words", () => {
     const { parseAppHealth } = await import("../src/app-watch.js");
     expect(parseAppHealth("http=200\ndisk=40\n")).toEqual({ down: null, warn: null });
     expect(parseAppHealth("http=302\ndisk=40\n")).toEqual({ down: null, warn: null });
+  });
+  it("first setup: still running or no app at all is not down; failed is", async () => {
+    const { parseAppHealth } = await import("../src/app-watch.js");
+    expect(parseAppHealth("setup=not-done\n")).toEqual({ down: null, warn: null, settingUp: true });
+    expect(parseAppHealth("")).toEqual({ down: null, warn: null });
+    expect(parseAppHealth("setup=failed\nsetup=not-done\n").down).toBe("its first setup did not finish");
   });
   it("down: no answer, a 5xx, or a crashed container; warn: a full disk", async () => {
     const { parseAppHealth } = await import("../src/app-watch.js");

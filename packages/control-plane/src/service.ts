@@ -544,6 +544,16 @@ export function reloginSucceeded(exitCode: number, stdout: string): boolean {
  * (a pod with no app.manifest exits 0 with no output, which reads as healthy). */
 const APP_ENV = "cd ~/work 2>/dev/null && [ -f app.manifest ] || exit 0; . ./app.manifest; export COMPOSE_PROJECT_NAME=\"$APP_PROJECT\";";
 
+/** App watch leaves an app alone until its first setup is done. During setup the app is down on purpose (a
+ * 30-minute image pull), and a `compose up` beside the deploy's own broke it with a container name conflict
+ * (3 Open WebUI pods, 2026-12-20). A setup that failed closed STOPPED the app so no stranger becomes its
+ * admin: starting it would undo that. No marker = nothing to say; the failed marker is reported, unless the
+ * app answers (fixed by hand): then it is not down, and still not Podway's to restart or upgrade. */
+export const APP_SETUP_GATE =
+  "[ -f ~/.podway-setup-done ] || { [ ! -f ~/.podway-setup-failed ] || (cd ~/work && . ./app.manifest; " +
+  "case \"$(curl -s -o /dev/null -m 15 -w '%{http_code}' \"${APP_HEALTH_URL:-http://127.0.0.1:3000/}\")\" in [1-4]??) ;; *) echo setup=failed ;; esac) 2>/dev/null; " +
+  "echo setup=not-done; exit 0; }; ";
+
 /** "Idle for 10 min" — the dwell for an idle bulk update (the button and the night run), so a pod merely
  * paused between turns (reads `idle` instantly) isn't interrupted mid-task. See docs/plans/fleet-updates.md. */
 export const IDLE_UPDATE_DWELL_MS = 10 * 60 * 1000;
@@ -3515,13 +3525,13 @@ export class PodService {
   /** One app-watch check, run in the pod as `dev`: does the app answer, are its containers running, is
    * the home disk full? Plain words for the owner's email. An unreachable pod reads as healthy here —
    * the pod itself being down is the reconciler's job, not an app incident. */
-  async appHealth(id: string): Promise<{ down: string | null; warn: string | null }> {
+  async appHealth(id: string): Promise<{ down: string | null; warn: string | null; settingUp?: boolean }> {
     const rec = await this.store.get(id);
     if (!rec) return { down: null, warn: null };
     // The app's own compose project + health URL come from its app.manifest, exactly as app-admin.sh
     // reads them — a bare `docker compose` in ~/work would address a DIFFERENT (empty) project "work".
     const script =
-      `${APP_ENV} ` +
+      `${APP_SETUP_GATE}${APP_ENV} ` +
       "printf 'http=%s\\n' \"$(curl -s -o /dev/null -m 15 -H 'Accept: text/html' -w '%{http_code}' \"${APP_HEALTH_URL:-http://127.0.0.1:3000/}\")\"; " +
       "docker compose ps -a --format '{{.Service}} {{.State}} {{.ExitCode}}' 2>/dev/null | awk -v main=\"$APP_SERVICE\" " +
       "'$2==\"restarting\"||$2==\"dead\"||$2==\"paused\"||($2==\"exited\"&&($3!=0||$1==main)){print \"bad=\"$1\"(\"$2\")\"}'; " +
@@ -3531,13 +3541,15 @@ export class PodService {
     return parseAppHealth(r.stdout ?? "");
   }
 
-  /** The safe fix for a down app: start what is missing, then restart the stack. Volumes (data) are kept. */
-  async restartApp(id: string): Promise<void> {
+  /** The safe fix for a down app: start what is missing, then restart the stack. Volumes (data) are kept.
+   * false = not touched, because the app's first setup is not done (APP_SETUP_GATE). */
+  async restartApp(id: string): Promise<boolean> {
     const rec = await this.store.get(id);
-    if (!rec) return;
-    await this.providerFor(rec.provider)
-      .exec(id, ["su", "-", "dev", "-c", `${APP_ENV} docker compose unpause >/dev/null 2>&1; docker compose up -d >/dev/null 2>&1; docker compose restart >/dev/null 2>&1`])
+    if (!rec) return false;
+    const r = await this.providerFor(rec.provider)
+      .exec(id, ["su", "-", "dev", "-c", `${APP_SETUP_GATE}${APP_ENV} docker compose unpause >/dev/null 2>&1; docker compose up -d >/dev/null 2>&1; docker compose restart >/dev/null 2>&1`])
       .catch(() => undefined);
+    return !/^setup=/m.test(r?.stdout ?? "");
   }
 
   /** OWNER-SCOPED "Restart app" (cockpit Admin tab): restart a hung app without touching the pod. Uses the
@@ -3549,6 +3561,8 @@ export class PodService {
     if (rec.status !== "running") throw new ControlError("the pod must be running to restart its app", "invalid");
     const script =
       "cd ~/work 2>/dev/null && [ -f app.manifest ] || { echo 'this pod has no app to restart'; exit 3; }; " +
+      // A failed setup stopped the app so that no stranger becomes its admin (see APP_SETUP_GATE).
+      "[ -f ~/.podway-setup-done ] || { echo 'the app is not set up yet. If its setup failed, restart the pod to try again'; exit 4; }; " +
       "if [ -x bin/app-admin.sh ] && grep -q '^  restart)' bin/app-admin.sh; then APP_ADMIN_DIR=$HOME/work bin/app-admin.sh restart; " +
       "else . ./app.manifest; export COMPOSE_PROJECT_NAME=\"$APP_PROJECT\"; docker compose restart \"$APP_SERVICE\"; fi 2>&1";
     const r = await this.providerFor(rec.provider).exec(id, ["su", "-", "dev", "-c", script], { timeoutSecs: 180 });

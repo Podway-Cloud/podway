@@ -20,6 +20,10 @@ database first, then runs `mongorestore`), or `none`.
 - **THEN** the app's containers start and the engine reports the stack healthy (HTTP 200 on the
   pod's preview port) before the pod is treated as ready
 
+#### Scenario: Another compose up runs beside the deploy
+- **WHEN** `docker compose up` in the engine fails, for example on a container name conflict
+- **THEN** the engine waits 15 s and runs it once more before the deploy fails
+
 #### Scenario: A retried deploy recreates a half-created container
 - **WHEN** an earlier `up` left a container in Docker's `created` state (it failed to start, e.g. a
   taken port) and `deploy`, `restore` or `safe-upgrade` runs `up` again

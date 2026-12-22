@@ -543,7 +543,11 @@ async function main(): Promise<void> {
         );
         return ps.map((p) => ({ ...p, tz: tz.get(p.ownerId) ?? "UTC" }));
       },
-      appDown: async (id) => appWatch?.isDown(id) || (await control.appHealth(id)).down !== null,
+      appDown: async (id) => {
+        if (appWatch?.isDown(id)) return true;
+        const h = await control.appHealth(id);
+        return h.down !== null || !!h.settingUp;
+      },
       markChecked: (id, at) => control.markAppUpdateChecked(id, at),
       checkUpgrade: async (id) => (await control.appAdmin(id, ["check-upgrade"])).stdout,
       // Pull + health wait + a possible rollback: give it 30 minutes before we stop waiting.

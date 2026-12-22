@@ -63,14 +63,14 @@ export function credentialsPathForAgent(agent: string): string {
 
 /** Block until first-boot env setup finishes, so the agent never opens a
  * half-copied ~/work. init.sh writes ~/.podway-setup-running synchronously when a
- * background copy/clone/install starts, and ~/.podway-setup-done when it ends
- * (even on failure). We wait ONLY while running-but-not-done — no sentinel (bare
+ * background copy/clone/install starts, and ~/.podway-setup-done when it ends well or
+ * ~/.podway-setup-failed when a step failed. We wait ONLY while neither end marker is there — no sentinel (bare
  * pod) or both-present (wake) means no wait. Bounded so a hung setup can't trap
  * the user. No apostrophes: the whole boot command is wrapped in bash -lc '...'. */
 const WAIT_FOR_SETUP =
-  `if [ -f ~/.podway-setup-running ] && [ ! -f ~/.podway-setup-done ]; then ` +
+  `if [ -f ~/.podway-setup-running ] && [ ! -f ~/.podway-setup-done ] && [ ! -f ~/.podway-setup-failed ]; then ` +
   `echo "Setting up your workspace..."; ` +
-  `n=0; while [ ! -f ~/.podway-setup-done ] && [ $n -lt 600 ]; do n=$((n+1)); sleep 1; done; ` +
+  `n=0; while [ ! -f ~/.podway-setup-done ] && [ ! -f ~/.podway-setup-failed ] && [ $n -lt 600 ]; do n=$((n+1)); sleep 1; done; ` +
   `fi`;
 
 /**

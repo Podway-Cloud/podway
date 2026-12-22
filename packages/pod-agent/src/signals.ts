@@ -911,6 +911,20 @@ function cleanStr(s: string): string {
   return out;
 }
 
+/** First-boot setup ended with a failed step and has not succeeded since: "failed" = init.sh runs it again at the
+ * next start; "app-answers" = the app worked at the last start, so init.sh left it alone. null = no failure. */
+export function setupFailedOnDisk(homeDir = "/home/dev"): "failed" | "app-answers" | null {
+  if (existsSync(`${homeDir}/.podway-setup-done`)) return null;
+  try {
+    return readFileSync(`${homeDir}/.podway-setup-failed`, "utf8").trim() === "app-answers" ? "app-answers" : "failed";
+  } catch {
+    return null;
+  }
+}
+
+/** Shown in place of the last milestone ("ghost is live"), which is not true any more. */
+export const SETUP_FAILED_PROGRESS = "Setup did not finish. Restart the pod to try again.";
+
 /**
  * The CURRENT env-declared first-boot setup milestone (see
  * openspec/changes/add-deploy-progress/design.md) — a generic marker convention so ANY
@@ -930,6 +944,8 @@ export function setupProgressFromDisk(homeDir = "/home/dev"): string | null {
   const running = existsSync(`${homeDir}/.podway-setup-running`);
   const done = existsSync(`${homeDir}/.podway-setup-done`);
   if (!running || done) return null;
+  const failed = setupFailedOnDisk(homeDir);
+  if (failed) return failed === "failed" ? SETUP_FAILED_PROGRESS : null; // the app runs: only the health issue stays
 
   try {
     const bare = readFileSync(`${homeDir}/.podway-progress`, "utf8").trim();

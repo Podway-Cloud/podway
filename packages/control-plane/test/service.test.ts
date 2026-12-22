@@ -1,6 +1,7 @@
 import { POD_TIERS } from "@podway/shared";
 import { describe, it, expect, beforeEach, vi } from "vitest";
-import { promises as fs } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, promises as fs, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1080,6 +1081,60 @@ describe("doctor", () => {
     });
     await svc.sleep("u", rec.id);
     await expect(svc.runDoctor("u", rec.id, "check")).rejects.toMatchObject({ code: "invalid" });
+  });
+});
+
+describe("app watch never runs compose beside a first setup (3 Open WebUI pods, 2026-12-20)", () => {
+  /** Runs the scripts the service sends to the pod, in a temp home with a docker that only records calls. */
+  async function pod() {
+    const home = mkdtempSync(path.join(os.tmpdir(), "appwatch-"));
+    mkdirSync(path.join(home, "work"));
+    mkdirSync(path.join(home, "bin"));
+    writeFileSync(path.join(home, "work/app.manifest"), "APP_PROJECT=t\nAPP_SERVICE=app\n");
+    writeFileSync(path.join(home, "bin/docker"), `#!/bin/sh\necho "$*" >> ${home}/docker.log\n`, { mode: 0o755 });
+    writeFileSync(path.join(home, "bin/curl"), `#!/bin/sh\ncat ${home}/http 2>/dev/null || printf 000\n`, { mode: 0o755 });
+    const rec = await svc.launchPod("u", "nextjs-starter");
+    await svc.provisionPending();
+    vi.spyOn(provider, "exec").mockImplementation(async (_id: string, cmd: string[]) => {
+      const r = spawnSync("bash", ["-c", cmd.at(-1)!], { env: { ...process.env, HOME: home, PATH: `${home}/bin:${process.env.PATH}` }, encoding: "utf8" });
+      return { exitCode: r.status ?? 1, stdout: r.stdout, stderr: r.stderr };
+    });
+    const docker = () => (existsSync(path.join(home, "docker.log")) ? readFileSync(path.join(home, "docker.log"), "utf8") : "");
+    return { id: rec.id, docker, mark: (f: string, text = "") => writeFileSync(path.join(home, f), text) };
+  }
+
+  it("setup still running: not down, and a restart touches nothing", async () => {
+    const t = await pod();
+    t.mark(".podway-setup-running");
+    expect(await svc.appHealth(t.id)).toMatchObject({ down: null, settingUp: true });
+    expect(await svc.restartApp(t.id)).toBe(false);
+    await expect(svc.restartAppForOwner("u", t.id)).rejects.toThrow("not set up yet");
+    expect(t.docker()).toBe("");
+  });
+
+  it("setup failed: down, still not started", async () => {
+    const t = await pod();
+    t.mark(".podway-setup-failed");
+    expect((await svc.appHealth(t.id)).down).toBe("its first setup did not finish");
+    expect(await svc.restartApp(t.id)).toBe(false);
+    expect(t.docker()).toBe("");
+  });
+
+  it("setup failed but the app answers (fixed by hand): not down, and still not touched", async () => {
+    const t = await pod();
+    t.mark(".podway-setup-failed");
+    t.mark("http", "200");
+    expect(await svc.appHealth(t.id)).toMatchObject({ down: null, settingUp: true });
+    expect(await svc.restartApp(t.id)).toBe(false);
+    expect(t.docker()).toBe("");
+  });
+
+  it("setup done: a down app is restarted as before", async () => {
+    const t = await pod();
+    t.mark(".podway-setup-done");
+    expect((await svc.appHealth(t.id)).down).toBe("the app page does not answer");
+    expect(await svc.restartApp(t.id)).toBe(true);
+    expect(t.docker()).toContain("compose up -d");
   });
 });
 

@@ -470,7 +470,7 @@ $SECRET_PUSH_USAGE" ;;
     { echo "\"$to\" is ambiguous — it matches:"; printf '  %s\n' $ids; echo "Re-run with the exact slug."; } >&2; exit 1
   fi
   local target name id
-  target=$(printf '%s\n' "$ids" | head -1)
+  target=${ids%%$'\n'*}
   name=$(jq -r --arg id "$target" '.[] | select(.id==$id) | .name // empty' "$MSG_FLEET" 2>/dev/null)
   id=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || echo "p$(date +%s%N)")
   mkdir -p "$(dirname "$SECRET_PUSH_OUTBOX")"
@@ -776,7 +776,7 @@ job_mark_current() {
 cmd_job_start() {
   local runs; runs=$(job_open_runs)
   [ -n "$runs" ] || { echo "no scheduled job is waiting for you."; return 0; }
-  local first; first=$(printf '%s\n' "$runs" | head -1)
+  local first; first=${runs%%$'\n'*}   # not `printf | head -1`: head closes the pipe early, and pipefail made that a random exit 141
   local runId jobId title at; IFS=$'\t' read -r runId jobId title at <<<"$first"
   local f="$HOME/.podway/jobs/runs/$jobId/$runId.md"
   job_mark_current "$runId"
@@ -1231,7 +1231,7 @@ cmd_msg_send() {
     { echo "\"$to\" is ambiguous — it matches:"; printf '  %s\n' $ids
       echo "Resend with a more specific name or the exact slug."; } >&2; exit 1
   fi
-  local target; target=$(printf '%s\n' "$ids" | head -1)
+  local target; target=${ids%%$'\n'*}
   local id; id=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || echo "m$(date +%s%N)")
   mkdir -p "$(dirname "$MSG_OUTBOX")"
   # jq builds the JSON so a body with quotes/newlines/metacharacters is encoded, not escaped by hand.

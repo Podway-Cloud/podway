@@ -317,6 +317,18 @@ describe("boot commands", () => {
     });
   });
 
+  it("agent launch does not wait for a setup that failed, and still waits for a running one", () => {
+    const cmd = kickoffCommandForAgent("claude-code");
+    const wait = cmd.slice(cmd.indexOf("if [ -f ~/.podway-setup-running ]"), cmd.indexOf("done; fi") + "done; fi".length);
+    const home = mkdtempSync(path.join(os.tmpdir(), "pa-wait-"));
+    // `sleep` ends the loop at once with a trace, so "waits" is observable without waiting.
+    const run = () => execFileSync("bash", ["-c", `sleep() { echo WAITED; exit 0; }; ${wait}`], { env: { ...process.env, HOME: home }, encoding: "utf8" });
+    writeFileSync(path.join(home, ".podway-setup-running"), "");
+    expect(run()).toContain("WAITED");
+    writeFileSync(path.join(home, ".podway-setup-failed"), "");
+    expect(run()).toBe("");
+  });
+
   it("agent launch waits for env setup to finish (never opens a half-copied ~/work)", () => {
     // Both the pre-authed boot and the post-login respawn gate on the marker so
     // the agent can't start while init.sh is still copying the prebuilt template.

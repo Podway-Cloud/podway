@@ -68,11 +68,20 @@ health() { # wait up to 120s for the app to answer (any 2xx/3xx — a root that 
 # `compose up -d` on a container a failed start left in `created` (e.g. :3000 was taken) only STARTS it,
 # and Docker had already detached its network: it runs with no network/DNS and never gets healthy
 # (test:2, 2026-11-16). Remove half-created containers first so `up` recreates them; running ones stay.
-dc_up() {
+dc_up_once() {
   local ids; ids="$($DC ps -aq --status created 2>/dev/null || true)"
   # shellcheck disable=SC2086
   [ -z "$ids" ] || docker rm -f $ids >/dev/null
   $DC up -d "$@"
+}
+# Two `up`s at once (the app watch's restart, or the agent, beside a first deploy that pulled for 30 min)
+# both create the container; the loser dies on "Conflict. The container name … is already in use" and the
+# deploy ended there (3 Open WebUI pods, 2026-12-20). Once the other one is done, `up` finds its container.
+dc_up() {
+  dc_up_once "$@" && return 0
+  echo "app-admin: compose up failed, trying once more in 15s" >&2
+  sleep 15
+  dc_up_once "$@"
 }
 
 health_once() { case "$(curl -s -o /dev/null -m 15 -w '%{http_code}' "$APP_HEALTH_URL" 2>/dev/null)" in 2??|3??) return 0 ;; esac; return 1; }

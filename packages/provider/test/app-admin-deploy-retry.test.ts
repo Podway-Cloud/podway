@@ -18,6 +18,9 @@ echo "docker $*" >> "$FAKE_LOG"
 if [ "$1" = compose ] && [ "$2" = ps ]; then
   case "$*" in *"--status created"*) [ -n "$FAKE_CREATED" ] && echo deadbeef ;; *"--format"*) echo "app created Created" ;; esac
 fi
+if [ "$1" = compose ] && [ "$2" = up ] && [ -n "$FAKE_CONFLICT" ] && [ ! -f "$FAKE_LOG.conflict" ]; then
+  touch "$FAKE_LOG.conflict"; echo 'Error response from daemon: Conflict. The container name "/t-app-1" is already in use' >&2; exit 1
+fi
 if [ "$1" = compose ] && [ "$2" = logs ]; then echo "listen EADDRINUSE"; fi
 exit 0
 `;
@@ -52,6 +55,16 @@ describe("app-admin deploy retry", () => {
       const up = lines.findIndex((l) => l === "docker compose up -d");
       expect(rm).toBeGreaterThan(-1);
       expect(up).toBeGreaterThan(rm);
+    } finally {
+      t.done();
+    }
+  });
+
+  it("a container name conflict with another compose up does not end the deploy", () => {
+    const t = setup("200");
+    try {
+      expect(t.run({ FAKE_CONFLICT: "1" })).toMatch(/DEPLOYED healthy/);
+      expect(t.dockerLog().filter((l) => l === "docker compose up -d")).toHaveLength(2);
     } finally {
       t.done();
     }
