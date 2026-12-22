@@ -848,6 +848,8 @@ A full disk SHALL warn (email + agent message) at most once a day and never rest
 (`pods.app_down_since`, cleared on recovery) and the last disk warning (`pods.app_disk_warned_at`, claimed
 with a conditional update before the email) are durable, so a gateway deploy during an outage SHALL NOT
 restart the app again or repeat the "down" or disk email; only the failed-check count is in memory.
+Its emails SHALL mention the AI admin only when an agent is signed in on the pod (pod row `authed_at`).
+
 App watch SHALL NOT run compose on a pod without `~/.podway-setup-done`. While the first setup runs the app
 is not down (no email), and the automatic app update waits. A setup that failed, with an app that does not
 answer, SHALL be reported as down

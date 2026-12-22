@@ -1,4 +1,4 @@
-import { paneAcceptsInput } from "@podway/shared/pane";
+import { capturePaneShell, paneAcceptsInput } from "@podway/shared/pane";
 import type { Logger } from "@podway/shared/log";
 import type { SandboxProvider } from "@podway/provider";
 
@@ -120,7 +120,7 @@ export async function requestHandoff(opts: RequestHandoffOptions): Promise<Hando
     const asked: string[] = [];
 
     for (const w of windows) {
-      const pane = await exec(provider, podId, `tmux capture-pane -p -t main:${w} 2>/dev/null`);
+      const pane = await exec(provider, podId, capturePaneShell(w));
       if (!pane) continue; // window vanished mid-loop
       if (!paneAcceptsInput(pane)) {
         log.info("handoff_skipped_window", { podId, window: w, reason: "pane_not_accepting" });

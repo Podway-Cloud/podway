@@ -44,6 +44,7 @@ import PodStats from "@/components/pod-stats";
 import PodUpdating from "@/components/pod-updating";
 import CodexPairingWizard from "@/components/codex-pairing-wizard";
 import ClaudePasskeyTip from "@/components/claude-passkey-tip";
+import { connectAgent } from "@/lib/connect-agent-client";
 import ProviderAuthWizard from "@/components/provider-auth-wizard";
 import type { AuthStepKind, ProviderId } from "@/lib/provider-auth-steps";
 import PodSuspended from "@/components/pod-suspended";
@@ -430,15 +431,15 @@ export default function PodCockpit(props: PodCockpitProps) {
   };
   const submittedFor = useRef<string | null>(null);
   // Why the last code failed: a NEW link arrived, the pod reported it ("pod"), or the timeout fired.
-  const [codeRejected, setCodeRejected] = useState<false | "new-link" | "pod" | "timeout">(false);
+  const [codeRejected, setCodeRejected] = useState<false | "new-link" | "pod" | "timeout" | "expired">(false);
   // The code never reached the pod (the send itself failed) — shown with the reason, never silent.
   const [sendError, setSendError] = useState<string | null>(null);
   // The pod-agent's count of rejected codes (status frame). null = an older pod that doesn't report it.
   const rejectionsSeen = useRef<number | null>(null);
-  const markRejected = (reason: "new-link" | "pod" | "timeout") => {
+  const markRejected = (reason: "new-link" | "pod" | "timeout" | "expired") => {
     const a = agentRef.current === "codex" ? "codex" : "claude";
     trackSigninResult("fail", { agent: a, reason });
-    trackPaste(reason === "timeout" ? "timeout" : "rejected", a, reason);
+    trackPaste(reason === "timeout" || reason === "expired" ? reason : "rejected", a, reason);
     submittedFor.current = null;
     setCodeRejected(reason);
     setAuthCode("");
@@ -466,7 +467,14 @@ export default function PodCockpit(props: PodCockpitProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [authSubmitting, phase]);
   /** "Get a new link" after a failed paste: the pod starts a fresh login; its link arrives on the links frame. */
+  const deadLink = useRef<string | null>(null);
+  const takeLink = (u: string) => {
+    if (u !== deadLink.current) setAuthUrl(u);
+  };
   const retryLink = () => {
+    deadLink.current = authUrl; // show the spinner, and never this link again (the polls still hold it for a moment)
+    setAuthUrl(null);
+    setStepStartedAt(Date.now());
     setCodeRejected(false);
     setSendError(null);
     setLinkOpened(false);
@@ -475,7 +483,9 @@ export default function PodCockpit(props: PodCockpitProps) {
     } catch {
       /* best-effort */
     }
-    void reconnectAgent(slug, agentRef.current === "codex" ? "codex" : "claude-code");
+    void reconnectAgent(slug, agentRef.current === "codex" ? "codex" : "claude-code").then((r) => {
+      if (r?.error) deadLink.current = null; // no new login: the old link is all there is
+    });
   };
   const [sessionUrl, setSessionUrl] = useState<string | null>(props.sessionUrl);
   const [stepStartedAt, setStepStartedAt] = useState<number>(Date.now());
@@ -868,7 +878,7 @@ export default function PodCockpit(props: PodCockpitProps) {
       for (const u of urls) {
         if (isSessionUrl(u)) setSessionUrl(u);
         // A Claude link is never a Codex pod's code (a set-up switch leaves the unsigned Claude running).
-        else if (isAuthUrl(u) && agentRef.current !== "codex") setAuthUrl(u);
+        else if (isAuthUrl(u) && agentRef.current !== "codex") takeLink(u);
       }
     });
     client.connect();
@@ -993,7 +1003,7 @@ export default function PodCockpit(props: PodCockpitProps) {
     let stop = false;
     const poll = async () => {
       const v = await getPodAuthUrl(slug).catch(() => null);
-      if (v && !stop) setAuthUrl((cur) => (cur === v ? cur : v));
+      if (v && !stop) takeLink(v);
     };
     void poll(); // immediately — the code is often already captured server-side
     const t = setInterval(() => {
@@ -1005,6 +1015,41 @@ export default function PodCockpit(props: PodCockpitProps) {
       clearInterval(t);
     };
   }, [shownAuthUrl, authSubmitting, phase, status, slug]);
+
+  // The Connect step is open: ask the pod to start the login. It runs none until someone connects the agent, and
+  // the answer carries the link. Repeated until there is one (the pod may still be booting); it does nothing
+  // while a login already runs.
+  const needsLink = phase === "login" && status === "running" && !shownAuthUrl;
+  useEffect(() => {
+    if (!needsLink) return;
+    let stop = false;
+    let t: number | undefined;
+    const ask = async () => {
+      const r = await connectAgent(slug, isCodex ? "codex" : "claude-code");
+      if (stop) return;
+      if (r.authUrl && r.authUrl !== deadLink.current) setAuthUrl(r.authUrl);
+      else t = window.setTimeout(ask, 5_000);
+    };
+    void ask();
+    return () => {
+      stop = true;
+      window.clearTimeout(t);
+    };
+  }, [needsLink, slug, isCodex]);
+  // The owner left this step open and the pod ended the login: say the link expired instead of offering a dead
+  // one. A minute of slack, because the live poll can still show the state from before the login started.
+  const linkSince = useRef(0);
+  useEffect(() => {
+    linkSince.current = Date.now();
+  }, [shownAuthUrl]);
+  // Read on every render (one a second while onboarding): an unchanged poll hands back the same `live` object.
+  const connecting = live?.agents?.find((x) => x.id === (isCodex ? "codex" : "claude-code"));
+  const linkDead =
+    phase === "login" && !!shownAuthUrl && Date.now() - linkSince.current > 60_000 &&
+    connecting?.connected === false && connecting.authState?.state === "needs-login";
+  useEffect(() => {
+    if (linkDead) setCodeRejected("expired");
+  }, [linkDead]);
 
   useEffect(() => {
     if (phase !== "agent") return;
@@ -1035,9 +1080,11 @@ export default function PodCockpit(props: PodCockpitProps) {
     // action also types into the window that is asking (the signin window) and returns its error.
     void sendAgentSigninCode(slug, agent, code).then((r) => {
       if (!r?.error) return;
+      setCodeSent(false);
+      // The login had already ended (its link is older than 15 minutes): a new link, not "paste it again".
+      if (!isCodex && /expired/.test(r.error)) return markRejected("expired");
       submittedFor.current = null;
       setAuthSubmitting(false);
-      setCodeSent(false);
       setSendError(r.error);
       trackSigninResult("fail", { agent: isCodex ? "codex" : "claude", reason: "send", error: r.error });
       trackPaste(/expired/.test(r.error) ? "expired" : "rejected", isCodex ? "codex" : "claude", "send");

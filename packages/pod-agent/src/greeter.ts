@@ -133,6 +133,9 @@ export { agentGone, atBlockingGate, atBypassGate, paneAcceptsInput };
 
 
 export interface LoginMenuOptions {
+  /** true = this login was replaced or ended: type nothing more. A driver still confirming the OLD menu pressed
+   * Enter on the new one beside its own driver, which sent an empty code. */
+  stop?: () => boolean;
   /** tmux session running the pod's shell. */
   sessionName: string;
   uid?: number;
@@ -202,6 +205,7 @@ export async function driveLoginMenu(opts: LoginMenuOptions): Promise<boolean> {
   let dismissedTheme = false;
   while (Date.now() < deadline) {
     const p = await pane();
+    if (opts.stop?.()) return false;
     if (LOGIN_MENU_RE.test(p)) {
       onMenu = true;
       break;
@@ -243,6 +247,7 @@ export async function driveLoginMenu(opts: LoginMenuOptions): Promise<boolean> {
     // paste-code prompt — submitting an empty code and starting the destructive chain described
     // on PASTE_PROMPT_RE. Reading first costs one poll and removes the failure mode entirely.
     const before = await pane();
+    if (opts.stop?.()) return false;
     if (PASTE_PROMPT_RE.test(before)) {
       log.info("login_reached_paste_prompt", { phase: "confirm", attempt });
       return true;

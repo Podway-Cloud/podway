@@ -25,8 +25,12 @@ export function signinValue(
   state: AgentAuthState | undefined,
   polled: string | null,
   sticky: string | null,
+  /** This wizard showed a link and the pod now reports `connected: false`. */
+  stopped = false,
 ): { value: string | null; ended: boolean } {
   if (state?.state === "needs-login" && state.reason === "login-exited") return { value: null, ended: true };
+  // The pod ended a login nobody finished (needs-login/never again, not login-exited): that link is dead too.
+  if (stopped && state?.state === "needs-login") return { value: null, ended: true };
   if (state?.state === "login-pending" && state.value) return { value: state.value, ended: false };
   return { value: polled ?? sticky, ended: false };
 }

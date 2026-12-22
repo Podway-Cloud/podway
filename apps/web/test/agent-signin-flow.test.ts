@@ -30,6 +30,10 @@ describe("signinValue — never show a value from an ended login", () => {
       ended: false,
     });
   });
+  it("the pod ended a login nobody finished → its link is dead, offer a new one", () => {
+    expect(signinValue({ state: "needs-login", reason: "never" }, null, "https://claude.ai/oauth/x", true)).toEqual({ value: null, ended: true });
+    expect(signinValue(pending("NEW"), null, "OLD", true)).toEqual({ value: "NEW", ended: false }); // a fresh login runs
+  });
   it("a relogin that has not printed yet → nothing to show", () => {
     expect(signinValue(pending(null), null, null)).toEqual({ value: null, ended: false });
   });

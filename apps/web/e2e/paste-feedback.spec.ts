@@ -68,7 +68,7 @@ test.describe("paste feedback: a result within 30 s", () => {
     });
     expect(clean.ok).toBeTruthy();
     await page.waitForTimeout(4_000); // no-expect-ok: one pod-agent tick so its gate state clears
-    await pasteOnSetup(page, "NO-SESSION paste timeout");
+    const slug = await pasteOnSetup(page, "NO-SESSION paste timeout");
     await shoot(page, "paste-0-connecting");
     const t0 = Date.now();
     const result = page.locator('[data-testid="paste-result"][data-outcome="timeout"]');
@@ -77,8 +77,9 @@ test.describe("paste feedback: a result within 30 s", () => {
     await expect.poll(() => pastes(page)).toEqual(["paste_timeout"]);
     await shoot(page, "paste-2-timeout");
     // The one next step: a new link → back to step 1 (open the new link), the failure gone.
+    await scriptPodHealth(slug, { claudeAuthUrlOnRelogin: "https://claude.ai/oauth/authorize?paste=2" }); // what a real pod prints
     await page.getByRole("button", { name: "Get a new link" }).click();
-    await expect(page.getByRole("link", { name: /Sign in with Claude/i })).toBeVisible({ timeout: 20_000 });
+    await expect(page.getByRole("link", { name: /Sign in with Claude/i })).toHaveAttribute("href", /paste=2/, { timeout: 20_000 });
     await expect(result).toHaveCount(0);
   });
 

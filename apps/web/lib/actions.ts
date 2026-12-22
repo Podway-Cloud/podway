@@ -120,6 +120,7 @@ export async function getAgentStates(
     authUrl?: string | null;
     sessionUrl?: string | null;
     authState?: AgentAuthState;
+    connected?: boolean;
   }[]
 > {
   const user = await requireUser();

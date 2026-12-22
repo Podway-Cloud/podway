@@ -570,6 +570,33 @@ describe("runSchedulerTick", () => {
     expect(jobsOverdueMs(p.statePath, now.getTime())).toBeNull();
   });
 
+  it("no agent connected: agent jobs park, notices and stall alerts are held, nothing is typed", async () => {
+    const p = tmp();
+    const script: OpsJob = { ...brief, id: "script", kind: "exec", exec: "false" };
+    writeJobs(p, [script, { ...brief, id: "report", kind: "agent", promptFile: "~/ops/report.md" }]);
+    appendFileSync(p.runsLogPath, JSON.stringify({ runId: "stuck", jobId: "brief", event: "started", at: "2026-07-22T07:00:00Z" }) + "\n");
+    const ran: string[] = [];
+    let connected = false;
+    const { o, injected } = opts(p, new Date("2026-07-22T08:00:30Z"), {
+      status: () => ({}), // no Claude, so no session file
+      agentConnected: () => connected,
+      runBackground: async (job) => {
+        ran.push(job.id);
+        return { ok: false, summary: "exit 1" };
+      },
+    });
+    for (let i = 0; i < 3; i++) {
+      await runSchedulerTick(o);
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    expect(ran).toEqual(["script"]); // a script needs no agent
+    expect(injected).toEqual([]);
+    connected = true;
+    await runSchedulerTick(o);
+    expect(ran).toEqual(["script", "report"]);
+    expect(injected[0]).toContain("Morning brief"); // the held failure notice
+  });
+
   it("dead-man: alerts once for a run that started but never reported back", async () => {
     const p = tmp();
     writeJobs(p, [{ ...brief, enabled: false }]); // no job due

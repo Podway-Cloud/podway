@@ -363,7 +363,7 @@ export interface PodLiveSignals {
    * skip a held pod; a manual Update warns. Absent on older images (= none). */
   updateHolds?: UpdateHold[];
   /** Per-agent activity for multi-agent pods: id + that agent's authed state. */
-  agents: { id: string; authed: boolean; loginExpired?: boolean; needsReauth?: boolean; expiresAt?: number | null; authState?: AgentAuthState; plan?: string | null; rcState?: string; rcCapable?: boolean }[];
+  agents: { id: string; authed: boolean; loginExpired?: boolean; needsReauth?: boolean; expiresAt?: number | null; authState?: AgentAuthState; plan?: string | null; rcState?: string; rcCapable?: boolean; connected?: boolean }[];
   /** true/false = the pod reported whether :3000 is serving; null = unknown
    * (image predates the field, or unreachable) — the card must NOT claim "no app". */
   appListening: boolean | null;

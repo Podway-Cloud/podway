@@ -342,6 +342,16 @@ print(int((time.time() * 1000 - since) / 60000) if a.get("rcCapable", True) and 
       "Claude is logged in but has no live remote-control session — the Claude app/browser can't reach this pod until it's restored." "$fixed"
 }
 
+# Nobody connected this agent, and the pod starts it only on Connect (healthz `connected: false`): a plain
+# shell, or no window, is right. Older pod-agents send no such field, so nothing changes for them.
+_not_connected() {
+  curl -fsS -m 5 "$AGENT_URL/healthz" 2>/dev/null | python3 -c '
+import json,sys
+try: d=json.load(sys.stdin)
+except Exception: sys.exit(1)
+sys.exit(0 if any(a.get("id")==sys.argv[1] and a.get("connected") is False for a in d.get("agents") or []) else 1)' "$1" 2>/dev/null
+}
+
 check_agent_windows() {
   local agents; agents=$(spec_agents)
   [ -n "$agents" ] || return 0
@@ -354,6 +364,7 @@ check_agent_windows() {
   local primary=1
   for a in $agents; do
     local target
+    if _not_connected "$a"; then primary=0; continue; fi
     if [ "$primary" = 1 ]; then
       primary=0
       target="$SESSION:0"   # primary owns window 0, named by its shell

@@ -1,4 +1,5 @@
 import type { SandboxProvider } from "@podway/provider";
+import { capturePaneShell } from "@podway/shared/pane";
 import { exec, safeSlug, wakeShell, wakeTarget, hookWillDeliver, HOOK_PROBE, WAKE_MAX } from "./agent-messaging.js";
 
 /**
@@ -149,7 +150,7 @@ export async function deliverChatWake(
     const isMain = agent === (primary ?? "claude-code");
     const target = isMain ? windows[0] : windows.find((w) => w.name === agent);
     if (!target) return false;
-    const pane = await exec(provider, podId, `tmux capture-pane -p -t main:${target.index} 2>/dev/null; ${HOOK_PROBE}`);
+    const pane = await exec(provider, podId, `${capturePaneShell(String(target.index))}; ${HOOK_PROBE}`);
     // A busy Claude with the inbox Stop hook gets the wake from the hook at the end of its turn.
     if (!pane || !wakeTarget(pane)) return false;
     if (hookWillDeliver(pane, pane.includes("HOOK:1"))) {

@@ -44,6 +44,24 @@ async function doctor(agentUrl: string, env: Record<string, string> = {}): Promi
 }
 
 describe("podway doctor: gaps", () => {
+  it("an agent nobody connected (healthz connected:false) is no finding; the same missing window otherwise is", async () => {
+    const session = `gaps-win-${Date.now()}`;
+    await run("tmux", ["new-session", "-d", "-s", session, "echo PODWAY-AGENT-EXITED; sleep 60"]);
+    try {
+      const spec = path.join(await fs.mkdtemp(path.join(os.tmpdir(), "podway-spec-")), "spec.json");
+      await fs.writeFile(spec, JSON.stringify({ agents: ["claude-code", "codex"] }));
+      const ids = async (connected?: boolean) =>
+        (await doctor(await healthz({ agents: ["claude-code", "codex"].map((id) => ({ id, connected })) }), { PODWAY_SPEC: spec, PODWAY_SESSION: session })).issues
+          .map((i) => i.id)
+          .filter((i) => /^agent-/.test(i));
+      expect(await ids(false)).toEqual([]);
+      expect(await ids(true)).toEqual(["agent-dead:claude-code", "agent-not-running:codex"]);
+      expect(await ids(undefined)).toEqual(["agent-dead:claude-code", "agent-not-running:codex"]); // an older pod-agent
+    } finally {
+      await run("tmux", ["kill-session", "-t", session]).catch(() => undefined);
+    }
+  });
+
   it("a pod-agent that does not answer is a CRITICAL finding, not 'no problems found'", async () => {
     const r = await doctor("http://127.0.0.1:9"); // nothing listens on the discard port
     const i = r.issues.find((x) => x.id === "pod-agent-unreachable");

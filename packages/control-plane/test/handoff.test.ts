@@ -70,6 +70,23 @@ describe("requestHandoff", () => {
     expect(calls.some((c) => c.includes("send-keys"))).toBe(false);
   });
 
+  it("does NOT type into the plain shell of an agent nobody connected (real tmux)", async () => {
+    const { execFileSync } = await import("node:child_process");
+    const { capturePaneShell, NO_AGENT_MARKER, paneAcceptsInput } = await import("@podway/shared/pane");
+    const s = `handoff-${Date.now()}`;
+    const read = (cmd: string) => {
+      execFileSync("tmux", ["new-session", "-d", "-s", s, cmd]);
+      try {
+        execFileSync("sleep", ["0.5"]);
+        return execFileSync("bash", ["-c", `${capturePaneShell("0")}; true`.replaceAll("main:", `${s}:`)], { encoding: "utf8" });
+      } finally {
+        execFileSync("tmux", ["kill-session", "-t", s]);
+      }
+    };
+    expect(paneAcceptsInput(read(`bash -c ': ${NO_AGENT_MARKER}; echo hi; sleep 9'`))).toBe(false);
+    expect(paneAcceptsInput(read("bash -c 'echo hi; sleep 9'"))).toBe(true);
+  });
+
   it("does NOT type into a pane whose agent has exited", async () => {
     const { provider, calls } = providerWith((s) => {
       if (s.includes("list-windows")) return "0\n";

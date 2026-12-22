@@ -22,7 +22,12 @@ export interface WatchedPod {
   downSince?: Date | null;
   /** Last full-disk warning — pods.app_disk_warned_at. */
   diskWarnedAt?: Date | null;
+  /** Claude (or Codex) is signed in: only then do the emails mention the AI admin. */
+  agentSignedIn?: boolean;
 }
+
+/** A sentence about the AI admin, only for a pod whose agent is signed in (most app pods have none). */
+const ai = (pod: WatchedPod, sentence: string) => (pod.agentSignedIn ? ` ${sentence}` : "");
 
 /** One check. `down` = the app is not serving (why, in plain words); `warn` = it serves, but act soon. */
 export interface Health {
@@ -104,7 +109,7 @@ export class AppWatchService {
     if (h.warn && now - s.lastWarnAt >= WARN_EVERY_MS) {
       s.lastWarnAt = now;
       if (!this.deps.claimDiskWarn || (await this.deps.claimDiskWarn(pod.id, new Date(now)).catch(() => true)))
-        await this.notify(pod, `${pod.app} needs attention`, [`${h.warn}.`, "Nothing is down yet. Your AI admin is looking at it."],
+        await this.notify(pod, `${pod.app} needs attention`, [`${h.warn}.`, `Nothing is down yet.${ai(pod, "Your AI admin is looking at it.")}`],
         `Podway health check: ${pod.app} — ${h.warn}. Nothing is down yet. Find what is using the space and fix it if it is safe; tell the owner what you did.`);
     }
 
@@ -112,7 +117,7 @@ export class AppWatchService {
       if (s.open) {
         s.open = false;
         await this.deps.markDown?.(pod.id, null).catch(() => undefined);
-        await this.notify(pod, `${pod.app} is back up`, [`${pod.app} is serving again.`, "Your AI admin has the details in your Claude chat."], null);
+        await this.notify(pod, `${pod.app} is back up`, [`${pod.app} is serving again.`, ...(pod.agentSignedIn ? ["Your AI admin has the details in your Claude chat."] : [])], null);
       }
       s.fails = 0;
       return false;
@@ -143,8 +148,8 @@ export class AppWatchService {
       pod,
       back ? `${pod.app} was down — Podway restarted it` : `${pod.app} is down`,
       back
-        ? [`${pod.app} stopped working: ${h.down}.`, "Podway restarted it, and it is serving again. Your AI admin is now looking for the cause."]
-        : [`${pod.app} stopped working: ${h.down}.`, `Podway restarted it, but it is still down (${after.down}). Your AI admin is working on it. We will email you when it is back.`],
+        ? [`${pod.app} stopped working: ${h.down}.`, `Podway restarted it, and it is serving again.${ai(pod, "Your AI admin is now looking for the cause.")}`]
+        : [`${pod.app} stopped working: ${h.down}.`, `Podway restarted it, but it is still down (${after.down}).${ai(pod, "Your AI admin is working on it.")} We will email you when it is back.`],
       `Podway health check: ${pod.app} was down (${h.down}). Podway restarted the app; it is ${back ? "serving again" : `STILL DOWN (${after.down})`}. ` +
         "Read the app's logs, find the root cause, fix it if it is safe (snapshot first), and tell the owner what happened and what you did.",
     );

@@ -168,7 +168,7 @@ export default async function AdminPodPage({ params }: { params: Promise<{ id: s
   // pods.authed_at is set once by the first sign-in and was null on pods created before it existed.
   const loginStatus =
     health.agents.length > 0
-      ? health.agents.map((a) => `${a.id === "claude-code" ? "Claude" : a.id === "codex" ? "Codex" : a.id} ${a.authed ? "signed in" : "not signed in"}`).join(" · ")
+      ? health.agents.map((a) => `${a.id === "claude-code" ? "Claude" : a.id === "codex" ? "Codex" : a.id} ${a.authed ? "signed in" : a.loginExpired || a.needsReauth ? "signed out" : "not connected"}`).join(" · ")
       : pod.authedAt
         ? `Signed in · ${when(pod.authedAt)}`
         : pod.authUrl

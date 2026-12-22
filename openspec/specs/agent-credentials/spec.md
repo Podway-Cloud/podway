@@ -16,17 +16,17 @@ logs, out of the environment format, and inside the owning pod.
 
 A pod has an authentication mode (`agentAuth`), defaulting to `subscription`. In
 `subscription` mode the pod SHALL obtain the agent CLI's credentials by running that
-CLI's login flow inside the pod: on first boot with no credentials file present it
-SHALL start the login flow; once a credentials file exists it SHALL launch the agent
+CLI's login flow inside the pod: with no credentials file present it SHALL start the login flow when the
+owner connects the agent (pod-agent: "An agent starts only when the owner connects it"); once a credentials file exists it SHALL launch the agent
 already authenticated with no login step. In `api-key` mode the pod SHALL run the
 agent on a caller-supplied API key instead, with NO login flow (see "A pod may run its
 agent on a BYO API key" below).
 
-#### Scenario: First boot runs the CLI login (subscription)
+#### Scenario: Connect runs the CLI login (subscription)
 
-- **WHEN** a subscription-mode pod boots and no credentials file exists for its agent
+- **WHEN** the owner opens Connect on a subscription-mode pod and no credentials file exists for its agent
   (`~/.claude/.credentials.json` for claude, `~/.codex/auth.json` for codex)
-- **THEN** the pod's first tmux session runs the CLI login (`claude /login` /
+- **THEN** the agent's window runs the CLI login (`claude /login` /
   `codex login`) so the user can sign in
 
 #### Scenario: The login menu-walk stops at the sign-in URL
@@ -764,7 +764,7 @@ SHALL never be reported.
 
 ### Requirement: Every agent can start a fresh login on demand
 `/agent/relogin` SHALL support both Claude and Codex, running the login in a dedicated per-agent signin
-window with the same app-key-stripped command boot uses, and SHALL clear any previously captured value
+window (in the agent's own window when nobody is signed in: there is no session to protect) with the same app-key-stripped command boot uses, and SHALL clear any previously captured value
 before starting.
 
 #### Scenario: Sign in from needs-login

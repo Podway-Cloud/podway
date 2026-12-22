@@ -73,6 +73,10 @@ export interface PodAgentState {
    * Optional so an OLDER pod image that never sends it doesn't break a newer consumer — absent
    * is treated as capable (the common case), same back-compat posture as `rcState`. */
   rcCapable?: boolean;
+  /** false = nobody is signed in and this pod starts the agent only when asked: no agent process runs, and
+   * `/agent/relogin` starts the login. true = an agent belongs here (signed in, or its login expired).
+   * Absent = a pod that starts the login by itself at boot (an older image, or the switch is off). */
+  connected?: boolean;
   /** Its window is a bare shell — the agent exited (PODWAY-AGENT-EXITED). Signed in but not running.
    * Optional: older images do not send it. */
   exited?: boolean;
@@ -135,7 +139,10 @@ export type ClientMessage =
   /** Scroll the pane's tmux history (copy mode): `lines` > 0 = older, < 0 = newer, 0 = back to
    *  live. tmux draws in the alternate screen, so the browser terminal has no scrollback of its own. */
   | { type: "scroll"; lines: number }
-  | { type: "ping" };
+  | { type: "ping" }
+  /** Sent first by a web client that ASKS for a sign-in (connectAgent). A client that does not say so is an
+   *  older web app that waits for the link to appear, so the pod starts the login for it. */
+  | { type: "hello" };
 
 export type AgentMessage =
   | { type: "output"; data: string }
@@ -183,6 +190,7 @@ export function isClientMessage(x: unknown): x is ClientMessage {
     case "scroll":
       return typeof x.lines === "number" && Number.isInteger(x.lines) && Math.abs(x.lines) <= 500;
     case "ping":
+    case "hello":
       return true;
     default:
       return false;

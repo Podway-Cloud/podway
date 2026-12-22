@@ -1,5 +1,5 @@
 import { test, expect, type Page } from "@playwright/test";
-import { login, launchPod, scriptPodHealth, waitForHydrated } from "./helpers";
+import { agePod, login, launchPod, scriptPodHealth, waitForHydrated } from "./helpers";
 
 // PostHog, 2026-12: "Failed to execute 'removeChild' / 'insertBefore' on 'Node'" crashed the pod page and
 // Settings for people who read Podway through the browser's translation (lib/translate-guard.ts).
@@ -73,6 +73,69 @@ for (const mode of ["detach", "move"] as const) {
     expect(crashes, crashes.join("\n")).toEqual([]);
     await expect(page.getByText("Something went wrong")).toHaveCount(0);
     await scriptPodHealth(slug, null);
+  });
+}
+
+// PostHog, 2026-12: 3 people crashed 1-3 s after "Code sent. Connecting Claude…" on a translated page.
+for (const mode of ["detach", "move"] as const) {
+  test(`connecting Claude survives a translated page: set-up page and sign-in wizard (${mode})`, async ({ page }) => {
+    test.setTimeout(300_000);
+    const crashes: string[] = [];
+    const note = (text: string) => {
+      if (/'(removeChild|insertBefore)' on 'Node'/.test(text)) crashes.push(text.slice(0, 200));
+    };
+    page.on("pageerror", (e) => note(e.message));
+    page.on("console", (m) => note(m.text()));
+    const url = (n: number) => `https://claude.ai/oauth/authorize?translated=${n}`;
+    const link = page.getByRole("link", { name: /Sign in with Claude/i });
+    const seconds = async () => Number(/(\d+)s/.exec((await page.getByText(/Getting your sign-in link/).first().locator("xpath=ancestor-or-self::p").textContent()) ?? "")?.[1] ?? -1);
+    const openAndPaste = async () => {
+      const popup = page.waitForEvent("popup");
+      await link.click();
+      await (await popup).close();
+      await page.getByPlaceholder(/Paste the code/i).fill("a-code-that-is-long-enough");
+      await page.getByRole("button", { name: /^Connect$/ }).click();
+      await expect(page.getByText(/Code sent\. Connecting Claude/)).toBeVisible({ timeout: 10_000 });
+    };
+    await login(page, "approved");
+    const slug = await launchPod(page, "nextjs-starter", { name: "NO-SESSION translated" });
+
+    // Set-up page: waiting → link → code sent → rejected (a new link) → code sent → signed in → next step.
+    await expect(page.getByText(/Getting your sign-in link/)).toBeVisible({ timeout: 30_000 });
+    await translatePage(page, mode);
+    const at = await seconds();
+    await expect.poll(seconds, { timeout: 10_000 }).toBeGreaterThan(at); // the counter still counts
+    await scriptPodHealth(slug, { connected: false, claudeAuthUrlOnRelogin: url(1) });
+    await expect(link).toHaveAttribute("href", url(1), { timeout: 30_000 });
+    await openAndPaste();
+    await scriptPodHealth(slug, { connected: false, claudeAuthUrl: url(2) });
+    await expect(page.locator('[data-testid="paste-result"][data-outcome="rejected"]')).toBeVisible({ timeout: 30_000 });
+    await openAndPaste();
+    await scriptPodHealth(slug, { connected: true, claudeAuthState: { state: "signed-in" } }); // its link is gone
+    expect((await page.request.post("/api/e2e/record-authed", { data: { slug } })).ok()).toBeTruthy();
+    await expect(page.getByTestId("claude-connected")).toBeVisible({ timeout: 30_000 });
+    expect(crashes, crashes.join("\n")).toEqual([]);
+
+    // Cockpit wizard: waiting → link → the pod ends it → a new link → code sent → signed in → back on the pod.
+    const pod2 = await launchPod(page, "nextjs-starter", { name: "NO-SESSION translated cockpit" });
+    await agePod(pod2, 2);
+    await scriptPodHealth(pod2, { connected: false });
+    await page.goto(`/dashboard/pods/${pod2}`);
+    const signin = page.getByRole("button", { name: /Sign in to Claude/i });
+    await expect(signin).toBeVisible({ timeout: 30_000 });
+    await translatePage(page, mode);
+    await scriptPodHealth(pod2, { connected: false, claudeAuthUrlOnRelogin: url(3) });
+    await signin.click();
+    await expect(link).toHaveAttribute("href", url(3), { timeout: 30_000 });
+    await scriptPodHealth(pod2, { connected: false, claudeAuthUrlOnRelogin: url(4) });
+    await page.getByRole("button", { name: "Get a new link" }).click({ timeout: 30_000 });
+    await expect(link).toHaveAttribute("href", url(4), { timeout: 30_000 });
+    await openAndPaste();
+    await scriptPodHealth(pod2, { connected: true, claudeAuthState: { state: "signed-in" } });
+    await expect(page.getByRole("tab").first()).toBeVisible({ timeout: 30_000 });
+    expect(crashes, crashes.join("\n")).toEqual([]);
+    await expect(page.getByText("Something went wrong")).toHaveCount(0);
+    await scriptPodHealth(pod2, null);
   });
 }
 

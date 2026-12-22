@@ -47,6 +47,8 @@ describe("TerminalClient", () => {
     client.connect();
     sockets[0].open();
     expect(states).toEqual(["connecting", "connected"]);
+    // The pod starts a login by itself for a client that does not say this (an older web app).
+    expect(JSON.parse(sockets[0].sent[0])).toEqual({ type: "hello" });
   });
 
   it("appends a fresh bridge token from tokenProvider (cross-domain auth)", async () => {
@@ -116,8 +118,8 @@ describe("TerminalClient", () => {
     sockets[0].open();
     client.sendInput("ls\n");
     client.sendResize(80, 24);
-    expect(JSON.parse(sockets[0].sent[0])).toEqual({ type: "input", data: "ls\n" });
-    expect(JSON.parse(sockets[0].sent[1])).toEqual({ type: "resize", cols: 80, rows: 24 });
+    expect(JSON.parse(sockets[0].sent[1])).toEqual({ type: "input", data: "ls\n" });
+    expect(JSON.parse(sockets[0].sent[2])).toEqual({ type: "resize", cols: 80, rows: 24 });
   });
 
   it("dispatches the windows frame and sends select-window (cheap-tabs)", () => {

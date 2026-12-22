@@ -56,13 +56,13 @@ import { recoverContextOverflow, type RecoveryState } from "./context-recovery.j
 import { freshUnstick, readScreen, reportedWaitingFor, stepUnstick, STALL_MS, type UnstickState } from "./agent-unstick.js";
 import type { RcState } from "@podway/shared/protocol";
 import { classifyRcState, isOrphanedRcYield, shouldAttemptRcRestore } from "./rc-state.js";
-import { parseLoginPane, nextLoginAttempt, type LoginAttempt } from "./login-capture.js";
+import { LOGIN_TTL_MS, parseLoginPane, nextLoginAttempt, type LoginAttempt } from "./login-capture.js";
 import { forwardCodexCallback } from "./codex-callback.js";
 import { RemoteSignin, bridgeWsToTcp, systemRemoteSigninDeps } from "./remote-signin.js";
 import { healOwnership, mkdirOwned } from "./owned-fs.js";
 import { buildReport, ReportLimiter, REPORTS_OUTBOX, secretValuesFrom, type ReportInput } from "./bug-report.js";
 import { bridgeDeadSinceMs, rcBridgeDead } from "./rc-heartbeat.js";
-import { type CodexLogin, KICKOFF_PATH, KICKOFF_TRIGGER, RESUME_TRIGGER, credentialsPathForAgent, CODEX_STANDALONE, codexStandaloneSeedable, codexStandaloneSeedCommand, sanitizeSessionName, podNameFromSpec, loginCommandFor, RESERVED_ANTHROPIC_KEY, RESERVED_CLAUDE_OAUTH_TOKEN } from "./boot.js";
+import { type CodexLogin, agentConnected, KICKOFF_PATH, KICKOFF_TRIGGER, RESUME_TRIGGER, credentialsPathForAgent, CODEX_STANDALONE, codexStandaloneSeedable, codexStandaloneSeedCommand, sanitizeSessionName, podNameFromSpec, loginCommandFor, RESERVED_ANTHROPIC_KEY, RESERVED_CLAUDE_OAUTH_TOKEN } from "./boot.js";
 import { shouldRepair, pruneHistory, isCapped, recoveryDue, oauthRetryAllowed, type RepairAttempt } from "./repair-policy.js";
 import {
   collectDescendants,
@@ -174,6 +174,17 @@ const TERMINAL_LOG_CAP = 1_000_000; // ~1MB; truncated to the last half when exc
 const CONTEXT_RESET_NOTICE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
 
 
+/** Agents start on Connect: a login the owner opened and left ends this long after its newest link appeared.
+ * Exactly the link's own life (LOGIN_TTL_MS; the pod stops serving it then), so stopping never takes away a
+ * link that still works, and waiting longer would only keep a dead one in memory. */
+export const SIGNIN_IDLE_MS = LOGIN_TTL_MS;
+/** Never stop a login this soon after a code or a key reached it. */
+export const SIGNIN_INPUT_GRACE_MS = 2 * 60_000;
+/** A second "start the login" this soon, before the first showed its link, joins it instead of restarting it. */
+const SIGNIN_JOIN_MS = 20_000;
+/** An older web app never says hello and waits for a link: start the login for it after this. */
+const HELLO_WAIT_MS = 3_000;
+
 export interface AgentServerOptions extends PtySessionOptions {
   /** The current release's VERSION file (podway-bundle-apply). Read ONCE at start: tests override it. */
   bundleVersionPath?: string;
@@ -211,7 +222,11 @@ export interface AgentServerOptions extends PtySessionOptions {
   /** Builds the boot command for an agent being ADDED to a live pod (slice 3).
    * main.ts owns the pod-spec (permission mode etc.), so it supplies this rather
    * than the server guessing. Absent → /agent/add is unavailable. */
-  agentCommandFor?: (agent: string, codexLogin?: CodexLogin) => string;
+  agentCommandFor?: (agent: string, codexLogin?: CodexLogin, login?: boolean) => string;
+  /** Does this pod start an agent only when the owner connects it (boot.ts agentsOnConnect)? Then
+   * agentCommandFor gives a plain shell for a signed-out agent, unless `login` asks for its login.
+   * Absent = no: the login starts at boot. */
+  onConnect?: () => boolean;
   /** Greeter (claude only): once an AUTHED session is up, enable remote control
    * + seed the kickoff trigger, with verification (see greeter.ts). Runs at
    * boot when already authed, or right after the login→kickoff respawn. */
@@ -513,7 +528,12 @@ export class AgentServer {
   private readonly tmuxGid?: number;
   private readonly authedRespawn?: { credsPath: string; command: string };
   private readonly credential?: { agent: string; path: string };
-  private readonly agentCommandFor?: (agent: string, codexLogin?: CodexLogin) => string;
+  private readonly agentCommandFor?: AgentServerOptions["agentCommandFor"];
+  private readonly onConnect: () => boolean;
+  /** Logins started on request (startSignin), per agent, until they land or idle out. */
+  private readonly signins = new Map<string, { startedAt: number; inputAt: number; codexLogin: CodexLogin }>();
+  /** Agents last seen with a plain shell for a window (see tendSignins). */
+  private readonly notConnected = new Set<string>();
   private readonly declaredAgents: string[];
   private readonly exitForRestart: () => void;
   /** The pending watchdog exit — close() cancels it, or it outlives the server (a test run's process.exit). */
@@ -624,6 +644,7 @@ export class AgentServer {
     this.authedRespawn = options.authedRespawn;
     this.credential = options.credential;
     this.agentCommandFor = options.agentCommandFor;
+    this.onConnect = options.onConnect ?? (() => false);
     this.declaredAgents = options.declaredAgents ?? [];
     this.displayName = options.displayName;
     this.greeter = options.greeter;
@@ -1059,6 +1080,8 @@ export class AgentServer {
           try {
             const body = await readBounded(req);
             const { agent, text } = JSON.parse(body || "{}") as { agent?: string; text?: string };
+            const signin = this.signins.get(agent ?? "");
+            if (signin) signin.inputAt = Date.now(); // a code is on its way: tendSignins must not stop this login
             // Codex "Paste the link": the address of the page that did not load goes to the `codex login`
             // listener INSIDE this pod, never into a pane. Codex needs no typed input otherwise (its device
             // flow polls), so anything else is refused. The code and URL are never logged.
@@ -1082,6 +1105,12 @@ export class AgentServer {
             // whenever one is open; fall back to the agent's own window for a first-boot login, which has
             // no separate window and never needed one.
             const signinW = this.windowIndexByName(AgentServer.SIGNIN_WINDOW);
+            // The login idled out: its window is a plain shell now, and a code typed there runs as a command.
+            if (agent && signinW == null && !this.agentHere(agent)) {
+              res.writeHead(409, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ error: "that sign-in link expired. Get a new link" }));
+              return;
+            }
             const w = signinW ?? (agent ? this.windowForAgent(agent) : null);
             if (!agent || w == null || typeof text !== "string" || !text) {
               res.writeHead(400, { "Content-Type": "application/json" });
@@ -1127,11 +1156,13 @@ export class AgentServer {
               res.end(JSON.stringify({ error: "adding an agent is not supported on this pod" }));
               return;
             }
-            const cmd = this.agentCommandFor(agent);
-            const index = await spawnAgentWindow(this.session.sessionName, agent, cmd, {
-              uid: this.tmuxUid,
-              gid: this.tmuxGid,
-            });
+            // Adding an agent IS connecting it: a signed-out one goes straight to its login.
+            const index = this.agentWanted(agent)
+              ? await spawnAgentWindow(this.session.sessionName, agent, this.agentCommandFor(agent), {
+                  uid: this.tmuxUid,
+                  gid: this.tmuxGid,
+                })
+              : await this.startSignin(agent);
             if (index == null) {
               res.writeHead(500, { "Content-Type": "application/json" });
               res.end(JSON.stringify({ error: "could not create window" }));
@@ -1167,6 +1198,13 @@ export class AgentServer {
             if (w == null || !this.agentCommandFor) {
               res.writeHead(w == null ? 404 : 503, { "Content-Type": "application/json" });
               res.end(JSON.stringify({ error: w == null ? `no window for agent '${agent}'` : "restart not supported on this pod" }));
+              return;
+            }
+            // Signed out on a pod that starts agents on Connect: someone asked for this agent, so start its login.
+            if (!this.agentWanted(agent)) {
+              const window = await this.startSignin(agent, codexLogin);
+              res.writeHead(window == null ? 500 : 200, { "Content-Type": "application/json" });
+              res.end(JSON.stringify(window == null ? { error: "could not start the sign-in" } : { ok: true, agent, window }));
               return;
             }
             const target = `${this.session.sessionName}:${w}`;
@@ -1272,6 +1310,13 @@ export class AgentServer {
             const requested = String(parsedBody.agent ?? "");
             const codexLogin = parsedBody.codexLogin === "device" ? "device" : "browser";
             const agent = requested || this.declaredAgents[0] || "claude-code";
+            // THE start-on-Connect trigger: nobody is signed in, so there is no session to protect. The login
+            // runs in the agent's own window. Answer at once; the link shows up on /healthz.
+            if (this.agentCommandFor && !this.agentWanted(agent)) {
+              if (!this.agentsOnPod().includes(agent)) return reply(200, { ok: false, reason: "no-window" });
+              const window = await this.startSignin(agent, codexLogin);
+              return reply(200, window == null ? { ok: false, reason: "no-window" } : { ok: true, agent, window });
+            }
             // Codex authenticates through its own daemon, not a slash command in a pane.
             if (agent === "codex") {
               // Codex has no in-session /login: a fresh device-auth login in ITS OWN signin window mints a
@@ -1923,6 +1968,13 @@ export class AgentServer {
     for (const id of this.agentsOnPod()) {
       if (this.windowForAgent(id) != null) continue;
       if (!this.agentCommandFor) continue;
+      if (!this.agentWanted(id)) {
+        // Nobody connected it: its closed window is no fault. Put the plain shell back, without a repair record.
+        this.signins.delete(id);
+        this.loginAttempts.delete(id);
+        void spawnAgentWindow(this.session.sessionName, id, this.agentCommandFor(id), { uid: this.tmuxUid, gid: this.tmuxGid }).catch(() => undefined);
+        continue;
+      }
       // Attribute the respawn to out-of-memory if a kill was seen just before the agent
       // vanished — the reliable OOM signal, vs matching the kill's pid.
       const cause = this.oomWatcher.sawOomSince(90_000) ? "oom" : undefined;
@@ -2617,6 +2669,7 @@ export class AgentServer {
     rcCapable: boolean;
     authState: AgentAuthState;
     exited: boolean;
+    connected?: boolean;
   }[] {
     return this.agentsOnPod().map((id) => {
       // authed is now TOKEN-AWARE (false when the login has hard-expired), not mere file-presence —
@@ -2702,6 +2755,7 @@ export class AgentServer {
       // Its window is a bare shell (PODWAY-AGENT-EXITED): signed in is not "started" (the cockpit showed
       // Start ✓ over a dead Codex, dedistock.com 2026-12-01).
       exited: this.exitedAgents.has(id),
+      ...(this.onConnect() ? { connected: this.agentWanted(id) } : {}),
       };
     });
   }
@@ -2778,6 +2832,125 @@ export class AgentServer {
       : credentialsPathForAgent(id);
   }
 
+  /** Does an agent process belong here now (boot.ts agentConnected)? Always yes on a pod that starts agents at boot. */
+  private agentWanted(id: string): boolean {
+    return !this.onConnect() || agentConnected(id, this.agentAuthMode() ?? "subscription", this.credPathFor(id));
+  }
+
+  /** …or is its login running because someone asked? If not, its window is the owner's plain shell: no watchdog
+   * may read it as an agent or type into it. */
+  private agentHere(id: string): boolean {
+    return this.agentWanted(id) || this.signins.has(id);
+  }
+
+  /** The agents whose windows the watchdogs may read and type into. */
+  private agentsHere(): string[] {
+    return this.agentsOnPod().filter((id) => this.agentHere(id));
+  }
+
+  /** Was this agent ever signed in here? Its login being gone is then worth telling the owner; an agent nobody
+   * connected yet is not a problem. */
+  private everSignedIn(id: string): boolean {
+    if (id === "codex") return existsSync(`${this.credPathFor(id)}.bak`) || existsSync(`${pathDirname(this.credPathFor(id))}/sessions`);
+    if (id !== this.credential?.agent) return existsSync(`/home/dev/.podway-greeted-${id}`);
+    return existsSync(this.greeter?.greetedMarkerPath ?? "/home/dev/.podway-greeted");
+  }
+
+  /** Start (or restart) a signed-out agent's login in its own window. Returns that window, or null. */
+  private async startSignin(agent: string, codexLogin: CodexLogin = "browser"): Promise<number | null> {
+    if (!this.agentCommandFor) return null;
+    const exec = { uid: this.tmuxUid, gid: this.tmuxGid };
+    const running = this.signins.get(agent);
+    const attempt = this.loginAttempts.get(agent);
+    let w = this.windowForAgent(agent);
+    if (
+      w != null && running && running.codexLogin === codexLogin && Date.now() - running.startedAt < SIGNIN_JOIN_MS &&
+      attempt?.running && !attempt.value
+    )
+      return w;
+    const now = Date.now();
+    // Before any await, so a second request joins this one.
+    this.signins.set(agent, { startedAt: now, inputAt: 0, codexLogin });
+    this.loginAttempts.set(agent, { value: null, issuedAt: null, expiresAt: null, running: true });
+    const cmd = this.agentCommandFor(agent, codexLogin, true);
+    if (w == null) {
+      w = await spawnAgentWindow(this.session.sessionName, agent, cmd, exec);
+      if (w == null) {
+        this.signins.delete(agent);
+        this.loginAttempts.delete(agent);
+        return null;
+      }
+      await this.refreshWindows().catch(() => undefined);
+    } else {
+      await this.respawnWindow(w, cmd);
+    }
+    const target = `${this.session.sessionName}:${w}`;
+    this.log.info("signin_started", { agent, window: w, codexLogin });
+    if (agent !== "codex") {
+      // As on /agent/restart: an older session's link is dead, and its remote control is owed again after this login.
+      this.lastSessionUrl = undefined;
+      this.agentSessionUrls.delete(agent);
+      if (agent === this.credential?.agent && this.greeterStarted) {
+        this.pendingRcRestore = true;
+        this.rcRestore = { attempts: 0, lastAt: 0, surfaced: false };
+      }
+      this.loginDriven.add(agent); // driven here, not by driveAddedAgentLogins
+      void driveLoginMenu({ sessionName: target, ...exec, logger: this.log, pollMs: 250, stop: () => this.signins.get(agent)?.startedAt !== now }).catch((e) =>
+        this.log.warn("signin_menu_failed", { agent, err: String(e) }),
+      );
+    }
+    void this.watchForLink(agent, now);
+    return w;
+  }
+
+  /** The owner is looking at a spinner: read the login's screen twice a second until its link is there, instead
+   * of on the 3 s tick. */
+  private async watchForLink(agent: string, startedAt: number): Promise<void> {
+    while (Date.now() - startedAt < 60_000 && this.signins.get(agent)?.startedAt === startedAt) {
+      await new Promise((r) => setTimeout(r, 500));
+      await this.refreshAgentAuthValues().catch(() => undefined);
+      if (!this.servableLoginValue(agent)) continue;
+      this.log.info("signin_link_ready", { agent, ms: Date.now() - startedAt });
+      return;
+    }
+  }
+
+  private async respawnWindow(w: number, command: string): Promise<void> {
+    const target = `${this.session.sessionName}:${w}`;
+    const run = (args: string[]) =>
+      new Promise<void>((resolve) => execFile("tmux", args, { uid: this.tmuxUid, gid: this.tmuxGid }, () => resolve()));
+    await run(["respawn-pane", "-k", "-t", target, command]);
+    await run(["clear-history", "-t", target]); // an old login's link must never be read as the new one
+  }
+
+  /** Every tick: end a login the owner opened and left (SIGNIN_IDLE_MS), and give Codex its window once it is
+   * signed in some other way (`codex login` typed in a shell). */
+  private async tendSignins(now = Date.now()): Promise<void> {
+    for (const id of this.agentsOnPod()) {
+      const w = this.windowForAgent(id);
+      const signin = this.signins.get(id);
+      if (this.agentWanted(id)) {
+        this.signins.delete(id);
+        // Claude has its own login→respawn paths (maybeRespawnAuthed, advanceAddedAgents); so does a primary Codex.
+        if (this.notConnected.delete(id) && !signin && id === "codex" && id !== this.credential?.agent && w != null && this.agentCommandFor)
+          await this.respawnWindow(w, this.agentCommandFor(id));
+        continue;
+      }
+      this.notConnected.add(id);
+      if (!signin || w == null || !this.agentCommandFor) continue;
+      if (now - Math.max(signin.startedAt, this.loginAttempts.get(id)?.issuedAt ?? 0) < SIGNIN_IDLE_MS) continue;
+      if (now - signin.inputAt < SIGNIN_INPUT_GRACE_MS || (id !== "codex" && this.remoteSignin.running)) continue;
+      this.signins.delete(id);
+      this.loginAttempts.delete(id); // reads "not connected" again, not "sign-in failed"
+      this.menuStuck.delete(id);
+      this.menuGateState.delete(id);
+      this.unstick.delete(id);
+      if (id === this.credential?.agent) this.primaryGate = null;
+      await this.respawnWindow(w, this.agentCommandFor(id)); // a plain shell — or the agent, if the login landed just now
+      this.log.info("signin_idle_stopped", { agent: id, afterMs: now - signin.startedAt });
+    }
+  }
+
   private windowIndexByName(name: string): number | null {
     return this.lastWindows.find((w) => w.name === name)?.index ?? null;
   }
@@ -2798,7 +2971,7 @@ export class AgentServer {
 
   private async refreshAgentAuthValues(): Promise<void> {
     const exec = { uid: this.tmuxUid, gid: this.tmuxGid };
-    for (const id of this.agentsOnPod()) {
+    for (const id of this.agentsHere()) {
       const w = this.windowForAgent(id);
       if (w == null) continue;
       // A reconnect drives its login in the DEDICATED signin window, so that is where the sign-in
@@ -2960,6 +3133,7 @@ export class AgentServer {
     const exec = { uid: this.tmuxUid, gid: this.tmuxGid };
     const exited = new Set<string>();
     for (const id of this.agentsOnPod()) {
+      if (!this.agentWanted(id)) continue; // nobody connected it: a shell is right
       const w = this.windowForAgent(id);
       if (w == null) continue;
       const pane = await capturePane(`${this.session.sessionName}:${w}`, exec).catch(() => "");
@@ -3035,7 +3209,7 @@ export class AgentServer {
     const memory = mem && mem.totalMb > 0 ? { availableMb: Math.max(0, mem.totalMb - mem.usedMb), totalMb: mem.totalMb } : undefined;
     return computeIssues({
       sessionAlive: this.session.isAlive,
-      agents: this.agentStates().map((a) => ({ id: a.id, window: a.window, authed: a.authed, loginExpired: a.loginExpired, needsReauth: a.needsReauth, expiresAt: a.expiresAt, stuckGate: this.menuStuck.get(a.id), stuckAlert: this.unstick.get(a.id)?.alert ?? undefined, contextReset: this.contextReset.has(a.id), authState: a.authState, exited: this.exitedAgents.has(a.id) })),
+      agents: this.agentStates().map((a) => ({ id: a.id, window: a.window, authed: a.authed, loginExpired: a.loginExpired, needsReauth: a.needsReauth, expiresAt: a.expiresAt, stuckGate: this.menuStuck.get(a.id), stuckAlert: this.unstick.get(a.id)?.alert ?? undefined, contextReset: this.contextReset.has(a.id), authState: a.authState, exited: this.exitedAgents.has(a.id), connected: a.connected, neverConnected: a.connected === false && !this.everSignedIn(a.id) })),
       cockpitUrl: this.cockpitUrl(),
       onboarded: existsSync("/home/dev/.podway-setup-done") || setupFailedOnDisk() !== null,
       setupFailed: setupFailedOnDisk(),
@@ -3056,8 +3230,10 @@ export class AgentServer {
         existsSync(this.credPathFor("codex")) &&
         !existsSync(CODEX_STANDALONE) &&
         !this.codexSeeding,
-      jobAlertHeldMs: jobAlertHeldMs("/home/dev/.podway/ops-state.json"),
-      jobHeld: jobHeld("/home/dev/.podway/ops-state.json"),
+      // With no agent connected nothing is late: the notice waits for an agent, like a parked chat job.
+      ...(this.agentWanted(this.credential?.agent ?? "claude-code")
+        ? { jobAlertHeldMs: jobAlertHeldMs("/home/dev/.podway/ops-state.json"), jobHeld: jobHeld("/home/dev/.podway/ops-state.json") }
+        : {}),
     });
   }
 
@@ -3079,11 +3255,21 @@ export class AgentServer {
     this.sendStatus(ws);
     if (this.lastLinks.length) this.send(ws, { type: "links", urls: this.lastLinks });
     if (this.lastWindows.length) this.send(ws, { type: "windows", windows: this.lastWindows });
+    // An older web app opens its Connect step and waits for a link the pod used to print at boot. It does not
+    // say hello, so start the login for it. The current one asks (/agent/relogin).
+    const primary = this.credential?.agent;
+    const legacy =
+      primary && !this.agentHere(primary)
+        ? setTimeout(() => {
+            if (this.clients.has(ws) && !this.agentHere(primary)) void this.startSignin(primary);
+          }, HELLO_WAIT_MS)
+        : undefined;
 
     ws.on("message", (raw) => {
       const msg = parseClientMessage(raw.toString());
       if (!msg) return;
-      if (msg.type === "input") this.writeInput(msg.data);
+      if (msg.type === "hello") clearTimeout(legacy);
+      else if (msg.type === "input") this.writeInput(msg.data);
       else if (msg.type === "scroll") this.scroll(msg.lines);
       else if (msg.type === "resize") this.session.resize(msg.cols, msg.rows);
       else if (msg.type === "ping") this.send(ws, { type: "pong" });
@@ -3136,6 +3322,7 @@ export class AgentServer {
 
   /** Typing returns to live first (copy mode would swallow the keys), then reaches the agent. */
   private writeInput(data: string): void {
+    for (const s of this.signins.values()) s.inputAt = Date.now(); // maybe the code, pasted in the terminal
     if (!this.scrolled) {
       this.paneQueue = this.paneQueue.then(() => this.session.write(data));
       return;
@@ -3193,6 +3380,7 @@ export class AgentServer {
     this.maybeRespawnAuthed();
     if (this.codexOnPod()) this.refreshCodexRc(); // primary OR added codex
     await this.refreshWindows(); // caches agentWindowIndex before agentTarget() below
+    await this.tendSignins();
     this.driveAddedAgentLogins();
     this.advanceAddedAgents();
     await this.refreshAgentAuthValues();
@@ -3268,7 +3456,7 @@ export class AgentServer {
    * Bounded (cap + backoff), and surfaced if it can't recover — never silent, never infinite.
    */
   private async failStateWatchdog(): Promise<void> {
-    if (!this.credential || this.credential.agent === "codex") return;
+    if (!this.credential || this.credential.agent === "codex" || !this.agentHere(this.credential.agent)) return;
     const w = this.windowForAgent(this.credential.agent);
     if (w == null) return;
     const target = `${this.session.sessionName}:${w}`;
@@ -3401,7 +3589,7 @@ export class AgentServer {
   private async menuWatchdog(): Promise<void> {
     const STATIC_TICKS = 2; // ~6s at the default 3s tick — long enough that a live driver has moved on
     const MAX_DRIVES = 3;
-    for (const id of this.agentsOnPod()) {
+    for (const id of this.agentsHere()) {
       if (id === "codex") continue;
       const w = this.windowForAgent(id);
       if (w == null) continue;
@@ -3498,7 +3686,7 @@ export class AgentServer {
   private async unstickWatchdog(): Promise<void> {
     const now = Date.now();
     const disk = sessionStateFromDisk(now);
-    for (const id of this.agentsOnPod()) {
+    for (const id of this.agentsHere()) {
       if (id === "codex") continue;
       const w = this.windowForAgent(id);
       if (w == null) continue;
@@ -3611,7 +3799,7 @@ export class AgentServer {
    * fresh. Codex excluded (its TUI isn't reliably pane-scrapeable, per signals.ts). */
   private async contextWatchdog(): Promise<void> {
     const CONTEXT_STATIC_TICKS = 3; // ~9s at a 3s tick — long enough that a self-retrying transient clears first
-    for (const id of this.agentsOnPod()) {
+    for (const id of this.agentsHere()) {
       if (id === "codex") continue;
       const w = this.windowForAgent(id);
       if (w == null) continue;
@@ -3642,7 +3830,7 @@ export class AgentServer {
   private async restartAgentForRepoSwitch(repo: string, replaced: boolean): Promise<void> {
     const agent = this.declaredAgents[0] || "claude-code";
     const w = this.windowForAgent(agent);
-    if (w == null || !this.agentCommandFor) return;
+    if (w == null || !this.agentCommandFor || !this.agentWanted(agent)) return; // no agent to restart or tell
     const target = `${this.session.sessionName}:${w}`;
     await onRepoCloned(repo, replaced, {
       restartAgent: () =>
@@ -3775,6 +3963,15 @@ export class AgentServer {
     // not gateway-dependent, so it works for a local pod too). Without this a signed-in
     // kickoff-less pod sat forever at "Enabling remote control…".
     if (!r) {
+      const id = this.credential?.agent;
+      if (id && this.onConnect() && !this.signins.has(id) && this.agentWindowIndex != null && this.agentCommandFor) {
+        // Signed in from a shell, not through Connect: the agent's window is a plain shell, so start the agent there.
+        void this.respawnWindow(this.agentWindowIndex, this.agentCommandFor(id)).then(() => {
+          this.startGreeter();
+          this.ensureCodexDaemon("post-login");
+        });
+        return;
+      }
       this.log.info("post_login_greet", { session: this.session.sessionName, kickoff: false });
       this.startGreeter(); // no-ops for codex
       this.ensureCodexDaemon("post-login");
@@ -3817,7 +4014,7 @@ export class AgentServer {
     for (const id of this.agentsOnPod()) {
       if (id === this.credential?.agent || id === "codex") continue; // primary has its own path; codex self-prints
       if (this.loginDriven.has(id)) continue;
-      if (existsSync(this.credPathFor(id))) continue;
+      if (existsSync(this.credPathFor(id)) || !this.agentWanted(id)) continue; // startSignin drives its own
       const w = this.windowForAgent(id);
       if (w == null) continue;
       this.loginDriven.add(id);
@@ -4320,7 +4517,7 @@ export class AgentServer {
     const tokenMode =
       this.agentAuthMode() === "setup-token" || this.agentAuthMode() === "api-key";
     if (this.credential && (existsSync(this.credential.path) || tokenMode)) this.startGreeter();
-    else if (this.greeter && this.credential) this.startLoginAssistant();
+    else if (this.greeter && this.credential && this.agentWanted(this.credential.agent)) this.startLoginAssistant();
     // Codex has no greeter/tmux RC — start its app-server daemon so the pod is
     // pairable from the Codex app. No-ops unless codex + authed + standalone present;
     // when unauthed at boot it starts after login (maybeRespawnAfterLogin).

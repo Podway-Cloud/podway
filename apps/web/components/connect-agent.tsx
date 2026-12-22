@@ -247,12 +247,13 @@ export function ConnectHeader({ brand, reconnect, step }: { brand: "claude" | "c
 }
 
 function TwoStepConnect(props: ClaudeProps & { brand: "claude" | "codex"; onUseCode?: () => void }) {
-  const { authUrl, waitingSeconds, linkOpened, onOpenLink, code, onCode, submitting, submitted, onNewLink, onRemoteSignin } = props;
+  const { waitingSeconds, linkOpened, onOpenLink, code, onCode, submitting, submitted, onNewLink, onRemoteSignin } = props;
   const b = BRAND[props.brand];
   const isCodex = props.brand === "codex";
   const trackAgent = isCodex ? "codex" : "claude";
   const reconnect = props.context === "reconnect";
   const fail = pasteFail(props.rejected);
+  const authUrl = fail === "expired" ? null : props.authUrl; // never offer a link that no longer works
   const retry = props.onRetryLink ?? onNewLink;
   const step2 = linkOpened && !onRemoteSignin;
   const [notCode, setNotCode] = useState(false);
@@ -316,8 +317,8 @@ function TwoStepConnect(props: ClaudeProps & { brand: "claude" | "codex"; onUseC
         {isCodex && props.onUseCode && (
           <CodexMethodSwitch value="browser" onChange={(v) => v === "device" && props.onUseCode?.()} />
         )}
-        {/* Step 1 already holds a link (a new one after a rejected code): no extra "Get a new link" here. */}
-        {fail && <PasteFailure fail={fail} agent={trackAgent} />}
+        {/* Step 1 already holds a link (a new one after a rejected code): "Get a new link" only when that expired. */}
+        {fail && <PasteFailure fail={fail} agent={trackAgent} onRetry={fail === "expired" ? retry : undefined} />}
         {onRemoteSignin ? (
           <>
             <p className="text-[13px] text-muted-foreground">
@@ -357,7 +358,7 @@ function TwoStepConnect(props: ClaudeProps & { brand: "claude" | "codex"; onUseC
             </ol>
             {onNewLink && <NewLink what="Link" onClick={onNewLink} />}
           </>
-        ) : (
+        ) : fail === "expired" ? null : (
           <Waiting what="sign-in link" seconds={waitingSeconds} />
         )}
         {isCodex ? null : (
@@ -380,7 +381,8 @@ function TwoStepConnect(props: ClaudeProps & { brand: "claude" | "codex"; onUseC
       {submitted || submitting ? (
         <p className="inline-flex items-center gap-2 rounded-lg border border-success/40 bg-success/10 px-3 py-2.5 text-sm font-medium text-success">
           {submitted ? <Check className="size-4" /> : <Loader2 className="size-4 animate-spin" />}
-          {submitted ? b.sent : "Connecting…"}
+          {/* Changing text sits alone in its element: in a translated page React cannot update it beside a sibling. */}
+          <span>{submitted ? b.sent : "Connecting…"}</span>
         </p>
       ) : (
         <>
@@ -600,7 +602,7 @@ function PasteFailure({ fail, agent, onRetry }: { fail: PasteFail; agent: "claud
     >
       <p className="flex items-start gap-2 text-sm text-destructive">
         <TriangleAlert className="mt-0.5 size-4 shrink-0" />
-        {pasteFailMessage(fail, agent)}
+        <span>{pasteFailMessage(fail, agent)}</span>
       </p>
       {onRetry && (
         <Button size="sm" variant="outline" className="w-fit" onClick={onRetry}>
@@ -627,7 +629,7 @@ function Waiting({ what, seconds }: { what: string; seconds?: number }) {
     <p className="flex items-start gap-2 text-sm">
       <Loader2 className="mt-0.5 size-4 shrink-0 animate-spin text-muted-foreground" />
       <span>
-        Getting your {what}…{seconds != null && <span className="text-muted-foreground"> {seconds}s</span>}
+        Getting your {what}…{seconds != null && <span className="text-muted-foreground">{` ${seconds}s`}</span>}
         {seconds != null && (
           <>
             <br />

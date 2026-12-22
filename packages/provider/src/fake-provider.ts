@@ -164,6 +164,13 @@ export class FakeProvider implements SandboxProvider {
     // Simulated `/agent/relogin` for Codex: the pod starts a fresh login and prints its link only NOW — what a
     // real pod does. A test that scripted the "new" link up front raced the reconnect action, which then read
     // that link as the OLD one and waited for a different one until it timed out (codex-signin-flow, 2026-11-12).
+    if (script.includes("agent/relogin") && script.includes('"agent":"claude-code"')) {
+      const link = this.scripted(id).claudeAuthUrlOnRelogin;
+      if (link) {
+        this.setScripted(id, { claudeAuthUrl: link, claudeAuthState: undefined });
+        return { exitCode: 0, stdout: JSON.stringify({ ok: true }), stderr: "" };
+      }
+    }
     if (script.includes("agent/relogin") && script.includes('"agent":"codex"')) {
       const scripted = this.scripted(id);
       // A device-code relogin (phones lead with it) prints the code instead of the link.
@@ -362,6 +369,10 @@ export class FakeProvider implements SandboxProvider {
     codexAuthState?: AgentAuthState;
     /** Claude's classified sign-in state, verbatim (signed in after a paste, a login that ended…). */
     claudeAuthState?: AgentAuthState;
+    /** What every agent of the pod reports as `connected`: false = it starts only when asked (/agent/relogin). */
+    connected?: boolean;
+    /** The Claude sign-in link the fake pod prints once `/agent/relogin` reaches it. */
+    claudeAuthUrlOnRelogin?: string;
     /** Teardown fails (every attempt) — e2e for the Delete error path. */
     destroyFails?: boolean;
   } {
@@ -393,6 +404,8 @@ export class FakeProvider implements SandboxProvider {
           codexDeviceCodeOnRelogin?: string;
           codexAuthState?: AgentAuthState;
           claudeAuthState?: AgentAuthState;
+          connected?: boolean;
+          claudeAuthUrlOnRelogin?: string;
           destroyFails?: boolean;
         }
       >;
@@ -407,7 +420,7 @@ export class FakeProvider implements SandboxProvider {
    * outside this class. Best-effort, matching scripted()'s own read: a test double must never
    * take the run down over a sidecar-file race. No-ops when there's no shared state file (e.g. a
    * unit test running the fake provider in-memory, not through e2e). */
-  private setScripted(id: string, patch: { rcState?: RcState; codexAuthUrl?: string; codexAuthState?: undefined }): void {
+  private setScripted(id: string, patch: { rcState?: RcState; codexAuthUrl?: string; codexAuthState?: undefined; claudeAuthUrl?: string; claudeAuthState?: undefined }): void {
     const f = this.stateFile;
     if (!f) return;
     try {
@@ -459,6 +472,7 @@ export class FakeProvider implements SandboxProvider {
           ...(a === "codex" && scripted.codexAuthUrl !== undefined ? { authUrl: scripted.codexAuthUrl } : {}),
           ...(a === "codex" && scripted.codexAuthState !== undefined ? { authState: scripted.codexAuthState } : {}),
           ...(a === "claude-code" && scripted.claudeAuthState !== undefined ? { authState: scripted.claudeAuthState } : {}),
+          ...(scripted.connected !== undefined ? { connected: scripted.connected } : {}),
           // Scriptable login hard-expiry (drives the cockpit's "expiring soon · Reconnect" affordance).
           expiresAt: a === "claude-code" ? (scripted.expiresAt ?? null) : null,
         };

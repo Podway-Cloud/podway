@@ -154,6 +154,9 @@ export interface SchedulerOptions {
   /** Is the main session's agent signed in? Chat jobs PARK while it is not (no agent can take the turn, so
    * they are "waiting for an agent", not overdue). Defaults to true. */
   agentSignedIn?: () => boolean;
+  /** Is there an agent at all? false = nobody connected one and its window is a plain shell: agent and chat
+   * jobs park, notices wait, nothing is typed. An EXPIRED login still counts. Defaults to true. */
+  agentConnected?: () => boolean;
   /** Build the turn that starts a job run (override in tests). */
   runTrigger?: (job: OpsJob, runId: string) => string;
   /** Build the turn that flags a stalled run. */
@@ -557,11 +560,12 @@ export async function runSchedulerTick(opts: SchedulerOptions): Promise<TickResu
     writeJson(opts.jobsPath, { ...latest, jobs: (latest.jobs ?? []).filter((j) => j.id !== job.id) }, opts.uid, opts.gid);
   };
 
+  const hasAgent = opts.agentConnected?.() ?? true;
   // 0) Background jobs (exec/agent) start ON TIME — they never wait for the main session and never use
   //    the busy fallback below. One run per job at a time; one agent run at a time per pod.
   for (const { job, markTime } of due.filter((d) => kindOf(d.job) !== "chat")) {
     const kind = kindOf(job);
-    if (l.inFlight.has(job.id) || (kind === "agent" && l.agentBusy)) continue;
+    if (l.inFlight.has(job.id) || (kind === "agent" && (l.agentBusy || !hasAgent))) continue;
     const runId = makeRunId(job.id);
     const lateMin = lateMinutes(job, markTime, state.jobs[job.id]?.lastRunAt, now());
     markRan(state, job, markTime, now());
@@ -616,6 +620,7 @@ export async function runSchedulerTick(opts: SchedulerOptions): Promise<TickResu
   // answering the owner's questions (merges, live-data writes) for them (afisha crawler, 2026-10-06).
   const s = await status();
   const canInject =
+    hasAgent &&
     !(s.status === "busy" || s.status === "shell" || s.status === "waiting") &&
     !(typeof s.waitingFor === "string" && s.waitingFor.length > 0);
 

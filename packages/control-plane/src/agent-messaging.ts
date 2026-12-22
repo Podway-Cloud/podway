@@ -1,5 +1,5 @@
 import type { SandboxProvider } from "@podway/provider";
-import { paneAcceptsInput, looksLikeAgentTui } from "@podway/shared/pane";
+import { capturePaneShell, paneAcceptsInput, looksLikeAgentTui } from "@podway/shared/pane";
 import { isSystemSender, type InboxMessage, type PodRef } from "./agent-messages.js";
 
 /**
@@ -358,7 +358,7 @@ export async function deliverMessages(
     let pane = "";
     const main = await mainWindow(provider, podId, primary);
     if (main) {
-      pane = await exec(provider, podId, `tmux capture-pane -p -t main:${main} 2>/dev/null; ${HOOK_PROBE}`);
+      pane = await exec(provider, podId, `${capturePaneShell(main)}; ${HOOK_PROBE}`);
       if (pane && wakeTarget(pane)) {
         target = main;
         hookWait = hookWillDeliver(pane, pane.includes("HOOK:1"));
@@ -477,7 +477,7 @@ export async function remindOpenMessages(
     if (!n || !oldest || oldest * 1000 < REMIND_EVERY_MS) return "none";
     const main = await mainWindow(provider, podId, primary);
     if (!main) return "deferred";
-    const pane = await exec(provider, podId, `tmux capture-pane -p -t main:${main} 2>/dev/null; ${HOOK_PROBE}`);
+    const pane = await exec(provider, podId, `${capturePaneShell(main)}; ${HOOK_PROBE}`);
     if (!pane || !wakeTarget(pane) || hookWillDeliver(pane, pane.includes("HOOK:1"))) return "deferred";
     const b64 = Buffer.from(formatReminderTurn(n, oldest), "utf8").toString("base64");
     const out = await exec(provider, podId, `T="$(printf %s '${b64}' | base64 -d)"; FRAG="$(printf %s "$T" | cut -c1-24)"\n${wakeShell(main, pane)}`);

@@ -184,7 +184,7 @@ describe("boot commands", () => {
   it("codex agents get codex commands and codex credentials", () => {
     // Browser login by default (owner, 2026-11-10): no browser on the pod, ended after 15 min; the owner
     // pastes the failed page's address back (/agent/input → codex-callback). Device code is the fallback.
-    expect(bootCommandForAgent("codex")).toContain("BROWSER=true timeout 900 ");
+    expect(bootCommandForAgent("codex")).toContain("BROWSER=true timeout --foreground 900 ");
     expect(bootCommandForAgent("codex")).toContain('CODEX_HOME="$D" BROWSER=true'); // a scratch home, never the live one
     expect(loginCommandFor("codex", "device")).toContain(" login --device-auth");
     expect(credentialsPathForAgent("codex")).toContain(".codex/auth.json");

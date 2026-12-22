@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { login, launchPod } from "./helpers";
+import { login, launchPod, scriptPodHealth } from "./helpers";
 
 /**
  * Multi-agent slice 3: a pod launched from an env that declares BOTH CLIs can
@@ -23,10 +23,13 @@ test.describe("adding a second agent from the cockpit", () => {
     const enable = page.getByRole("button", { name: /enable codex/i });
     await expect(enable).toBeVisible({ timeout: 15_000 });
     await enable.click();
+    // Signed out, as a new agent is: with a signed-in one the sign-in page closes at once.
+    await scriptPodHealth(slug, { codexAuthed: false });
     await page.locator("[role=alertdialog]").getByRole("button", { name: /^add codex$/i }).click();
     // Adding chains into sign-in → pairing (codex-first-class 3.1). Leave that chain; what is tested
     // below is that the cockpit never opens pairing ON ITS OWN on a plain page load.
     await expect(page).toHaveURL(/wiz=/, { timeout: 20_000 });
+    await scriptPodHealth(slug, null);
     await page.goto(`/dashboard/pods/${slug}`);
 
     // Codex becoming live must not replace the cockpit just because no device label is remembered.
@@ -71,10 +74,13 @@ test.describe("adding a second agent from the cockpit", () => {
     // The confirm names the shared-workspace consequence before anything happens.
     const dialog = page.locator("[role=alertdialog]");
     await expect(dialog).toContainText(/workspace/i);
+    // Signed out, as a new agent is: with a signed-in one the sign-in page closes at once.
+    await scriptPodHealth(slug, { codexAuthed: false });
     await dialog.getByRole("button", { name: /^add codex$/i }).click(); // dialog's confirm is exact
 
     // Adding leads straight into Codex sign-in (codex-first-class 3.1) — no hunting for the next button.
     await expect(page).toHaveURL(/wiz=signin(:|%3A)codex/, { timeout: 20_000 });
+    await scriptPodHealth(slug, null);
     await page.goto(`/dashboard/pods/${slug}`); // leave the wizard; the cockpit reflects the added agent
 
     // Once the pod runs both: the offer is gone and each agent has its own card.

@@ -6,6 +6,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Loader2 } from "lucide-react";
 import { qk } from "@/lib/query-keys";
 import { getAgentStates, getPodAuthUrl, reconnectAgent, sendAgentSigninCode } from "@/lib/actions";
+import { connectAgent } from "@/lib/connect-agent-client";
 import { signinDone, signinValue } from "@/lib/agent-signin-flow";
 import { trackSigninResult } from "@/lib/track";
 import { PASTE_TIMEOUT_MS, pasteFailMessage, trackPaste, type PasteFail } from "@/lib/paste-outcome";
@@ -54,7 +55,9 @@ export default function ClaudeSigninWizard({
   });
   const polled = agent?.authUrl ?? (agentId !== "codex" ? rowAuthUrl ?? null : null);
   const [sticky, setSticky] = useState<string | null>(null);
-  const { value: authUrl, ended } = signinValue(st, polled, sticky);
+  // Set once this wizard has a link. The pod ends a login nobody finished; the link it printed is then dead.
+  const [hadLink, setHadLink] = useState(false);
+  const { value: authUrl, ended } = signinValue(st, polled, sticky, hadLink && agent?.connected === false);
   useEffect(() => {
     if (ended) setSticky(null); // a dead value must never come back
     else if (authUrl && authUrl !== sticky) setSticky(authUrl);
@@ -141,19 +144,50 @@ export default function ClaudeSigninWizard({
   // behind his back flashed "Starting sign-in…" and swapped the link he had open for a new one (dedistock.com,
   // 2026-12-01).
   const shownLink = useRef(false);
+
+  // "Sign in": a pod runs no agent and no login until the owner asks, so ask now. The answer carries the link; on
+  // a pod whose login already runs this does nothing.
+  const [connecting, setConnecting] = useState(mode === "signin");
+  const didConnect = useRef(false);
   useEffect(() => {
-    if (authUrl && !ended && !preparing) shownLink.current = true;
-  }, [authUrl, ended, preparing]);
+    if (mode !== "signin" || didConnect.current) return;
+    didConnect.current = true;
+    void connectAgent(slug, agentId, isCodex && isPhone() ? "device" : "browser")
+      .then(async (r) => {
+        if (r.error) setError(`Couldn't start the sign-in: ${r.error}`);
+        // Refetch first: the cached state is still the one from before the login started.
+        await queryClient.invalidateQueries({ queryKey: qk.agents(slug) }).catch(() => undefined);
+        if (r.authUrl) {
+          if (!r.authUrl.startsWith("https://")) codexLogin.current = "device";
+          setSticky(r.authUrl);
+        }
+      })
+      .finally(() => setConnecting(false));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  useEffect(() => {
+    if (!authUrl || ended || preparing || connecting) return;
+    shownLink.current = true;
+    setHadLink(true);
+  }, [authUrl, ended, preparing, connecting]);
+  const [waited, setWaited] = useState(0);
+  const waiting = !authUrl && !ended;
+  useEffect(() => {
+    if (!waiting) return;
+    setWaited(0);
+    const t = window.setInterval(() => setWaited((n) => n + 1), 1_000);
+    return () => window.clearInterval(t);
+  }, [waiting]);
 
   // "Sign in" that finds only a dead login from before (a killed or timed-out attempt): start a fresh one at
   // once instead of showing "That sign-in ended" for a sign-in the owner did not start (owner, 2026-11-11).
   const didRestartEnded = useRef(false);
   useEffect(() => {
-    if (mode !== "signin" || !ended || preparing || didRestartEnded.current || shownLink.current) return;
+    if (mode !== "signin" || !ended || preparing || connecting || didRestartEnded.current || shownLink.current) return;
     didRestartEnded.current = true;
     freshLogin();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mode, ended, preparing]);
+  }, [mode, ended, preparing, connecting]);
 
   // "Sign in" on a phone finds the pod's default browser login: switch it to a device code once.
   const phoneSwitch = isCodex && phone && !didPhone.current && !!authUrl?.startsWith("https://");
@@ -183,7 +217,7 @@ export default function ClaudeSigninWizard({
   // menu — the same recovery reconnect uses. Fires once; the capture then surfaces the URL next poll.
   const didRecover = useRef(false);
   useEffect(() => {
-    if (authUrl || authed || ended || signingIn || preparing || didRecover.current) return;
+    if (authUrl || authed || ended || signingIn || preparing || connecting || didRecover.current) return;
     const t = window.setTimeout(() => {
       if (didRecover.current) return;
       didRecover.current = true;
@@ -192,7 +226,7 @@ export default function ClaudeSigninWizard({
       });
     }, 8_000);
     return () => window.clearTimeout(t);
-  }, [authUrl, authed, ended, signingIn, preparing, slug, agentId, queryClient]);
+  }, [authUrl, authed, ended, signingIn, preparing, connecting, slug, agentId, queryClient]);
 
   // A paste gets a result within 30 s (activation funnel, 2026-12): signed in (the effect above), a specific
   // failure, or a timeout with one next step. Never a spinner the owner gives up on.
@@ -249,6 +283,7 @@ export default function ClaudeSigninWizard({
         return;
       }
       if (r?.error) {
+        if (/expired/.test(r.error)) return failPaste("expired");
         pastedFor.current = null;
         trackPaste("rejected", "claude", "send");
         setError(`Couldn't send the code: ${r.error}`);
@@ -329,6 +364,7 @@ export default function ClaudeSigninWizard({
               agent="claude"
               context={mode === "reconnect" ? "reconnect" : "setup"}
               authUrl={preparing ? null : authUrl}
+              waitingSeconds={waited}
               linkOpened={opened}
               onOpenLink={() => setOpened(true)}
               code={code}

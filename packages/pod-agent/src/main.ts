@@ -9,7 +9,9 @@ import { autopilotTick, sh } from "./autopilot.js";
 import { credentialState, sessionStateFromDisk, lastAgentActivityMs, newestClaudeTranscript, agentWindowTarget, readTail, claudeSessionPids, descendantsCpuMs, noteShellPane } from "./signals.js";
 import { startCacheTrim } from "./cache-trim.js";
 import {
-  bootCommandForAgent,
+  agentConnected,
+  agentsOnConnect,
+  windowCommandForAgent,
   type CodexLogin,
   headlessCommandForAgent,
   credentialsPathForAgent,
@@ -85,6 +87,12 @@ async function main(): Promise<void> {
   // only to seed (podway-init above); the shell must run as `dev` so ~/.claude,
   // ~/work, and login state land on the persistent /home/dev volume.
   const home = "/home/dev";
+  // Read fresh at every use, like the auth mode: a pod whose agent is not signed in gets a plain shell, and
+  // its login starts only when the owner connects it (boot.ts windowCommandForAgent).
+  const onConnect = () => agentsOnConnect(readSpec());
+  const windowCommand = (a: string, codexLogin?: CodexLogin, login?: boolean) =>
+    windowCommandForAgent(a, mode, readAgentAuth(), { onConnect: onConnect(), login, codexLogin });
+  const connected = () => !onConnect() || agentConnected(agent, readAgentAuth());
   const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
   const server = new AgentServer({
     sessionName: "main",
@@ -106,12 +114,13 @@ async function main(): Promise<void> {
     },
     uid: isRoot ? 1000 : undefined,
     gid: isRoot ? 1000 : undefined,
-    bootCommand: bootCommandForAgent(agent, mode, readAgentAuth()),
+    bootCommand: windowCommand(agent),
+    onConnect,
     credential: { agent, path: credentialsPathForAgent(agent) },
     // Adding an agent to a LIVE pod (slice 3): main.ts owns the pod-spec, so it
     // builds the command. The ADDED agent joins a worked-in pod, so this is the
     // boot (resume) path — never the first-run kickoff, which would re-greet.
-    agentCommandFor: (a: string, codexLogin?: CodexLogin) => bootCommandForAgent(a, mode, readAgentAuth(), codexLogin),
+    agentCommandFor: windowCommand,
     // The declared shape the watchdog repairs toward.
     declaredAgents: readAgents(),
     // Same name Claude uses for its RC session title, so the Codex app, the Claude
@@ -128,7 +137,7 @@ async function main(): Promise<void> {
       ? {
           credsPath: credentialsPathForAgent(agent),
           get command() {
-            return bootCommandForAgent(agent, mode, readAgentAuth());
+            return windowCommand(agent);
           },
         }
       : undefined,
@@ -167,7 +176,7 @@ async function main(): Promise<void> {
   if (extraAgents.length > 0) {
     const { spawnAgentWindow } = await import("./signals.js");
     for (const a of extraAgents) {
-      spawnAgentWindow("main", a, bootCommandForAgent(a, mode, readAgentAuth()), {
+      spawnAgentWindow("main", a, windowCommand(a), {
         uid: isRoot ? 1000 : undefined,
         gid: isRoot ? 1000 : undefined,
       })
@@ -232,6 +241,8 @@ async function main(): Promise<void> {
     home,
     // Chat jobs park while the main agent is not signed in (a token-mode pod carries its token in the env).
     agentSignedIn: () => readAgentAuth() !== "subscription" || credentialState(agent, credentialsPathForAgent(agent)).authed,
+    // No agent connected: nothing is typed into its plain shell and no headless agent run starts.
+    agentConnected: connected,
     // Scheduled agent jobs run headless with the pod's own agent + auth (schedule-job-kinds).
     agentCommand: () => headlessCommandForAgent(agent, mode, readAgentAuth()),
   });
@@ -242,7 +253,7 @@ async function main(): Promise<void> {
   const tmuxTarget = () => agentWindowTarget("main", asDev);
   let ticking = false;
   setInterval(() => {
-    if (ticking) return;
+    if (ticking || !connected()) return; // no agent to wake: the window is a plain shell
     ticking = true;
     void autopilotTick({
       now: Date.now,

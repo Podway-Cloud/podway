@@ -16,6 +16,19 @@
 // so no pod was ever unreadable.
 const AGENT_EXITED_RE = /PODWAY-AGENT-EXITED/;
 
+/** In the START command of a window whose agent nobody connected (boot.ts notConnectedCommand): a plain shell.
+ * Never on screen, so nothing the owner prints in that shell can fake it or scroll it away. */
+export const NO_AGENT_MARKER = "PODWAY_NO_AGENT";
+
+/** Shell (control plane → pod) that prints window `w`'s screen, for the predicates below. A plain shell
+ * without an agent reads as `agentGone`, so no caller ever types into it. */
+export function capturePaneShell(w: string): string {
+  return (
+    `tmux capture-pane -p -t main:${w} 2>/dev/null; ` +
+    `tmux display-message -p -t main:${w} '#{pane_start_command}' 2>/dev/null | grep -q ${NO_AGENT_MARKER} && echo PODWAY-AGENT-EXITED`
+  );
+}
+
 /** True when the pane is a plain shell because the agent exited — never type here. */
 export function agentGone(paneText: string): boolean {
   return AGENT_EXITED_RE.test(paneText);

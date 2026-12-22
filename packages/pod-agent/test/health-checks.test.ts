@@ -19,6 +19,11 @@ describe("health checks", () => {
     expect(answers[0].detail).toMatch(/admin account may not be yours/);
   });
 
+  it("a failed first-boot setup is still reported on a pod whose agent nobody connected", () => {
+    const agents = [{ id: "claude-code", window: 0, authed: false, connected: false, neverConnected: true, authState: { state: "needs-login", reason: "never" } }];
+    expect(computeIssues({ ...healthy, agents, onboarded: true, setupFailed: "failed" }).map((i) => i.id)).toEqual(["setup-failed"]);
+  });
+
   it("a failed job's alert held past 30 min is an issue (the agent hasn't seen it); none before or once delivered", () => {
     expect(computeIssues({ ...healthy, jobAlertHeldMs: JOB_ALERT_HELD_MS - 1 })).toEqual([]);
     expect(computeIssues({ ...healthy, jobAlertHeldMs: null })).toEqual([]);
@@ -36,6 +41,12 @@ describe("health checks", () => {
     expect(out).toHaveLength(1);
     expect(out[0]).toMatchObject({ id: "job-held", severity: "warn", title: why });
     expect(out[0]!.detail).toContain("held 3 h");
+  });
+
+  it("an agent nobody connected is not a problem; one whose sign-in is gone still is, without a 'not running'", () => {
+    const a = { id: "claude-code", window: null, authed: false, connected: false, exited: true, authState: { state: "needs-login", reason: "never" } };
+    expect(computeIssues({ ...healthy, onboarded: true, agents: [{ ...a, neverConnected: true }] })).toEqual([]);
+    expect(computeIssues({ ...healthy, onboarded: true, agents: [a] }).map((i) => i.id)).toEqual(["agent-needs-signin:claude-code"]);
   });
 
   it("a healthy pod reports NOTHING — green must be empty, not a wall of green rows", () => {

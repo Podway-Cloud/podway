@@ -302,6 +302,10 @@ export async function scriptPodHealth(
     codexAuthState?: { state: string; reason?: string };
     /** Claude's classified sign-in state, verbatim (fake-provider.ts): signed in after a paste, an ended login… */
     claudeAuthState?: { state: string; reason?: string };
+    /** What every agent reports as `connected`: false = the pod starts it only when asked. */
+    connected?: boolean;
+    /** The link the fake pod prints once a Claude relogin reaches it (fake-provider exec). */
+    claudeAuthUrlOnRelogin?: string;
     /** The fake teardown fails, so Delete's error path can be driven. */
     destroyFails?: boolean;
   } | null,

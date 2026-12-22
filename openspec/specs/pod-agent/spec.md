@@ -82,15 +82,64 @@ work, and a later connection re-attaches to the same session with its scrollback
 - **THEN** both SHALL receive the same terminal output (mirror); grouped/independent views are a
   later capability
 
+### Requirement: An agent starts only when the owner connects it
+
+A pod SHALL run no Claude and no Codex process (the Codex remote-control daemon included) for an agent that is
+not CONNECTED: on first boot, after a restart, an update or a bundle switch. An agent is connected when its
+credentials file exists — an EXPIRED login included, so the owner keeps the reconnect state — or when the pod's
+auth mode is `api-key`, or `setup-token` for Claude. Connected agents SHALL start at boot as before.
+
+The window of an agent that is not connected SHALL be a plain shell with one line that says how to connect it;
+`exit` SHALL open a new shell, so the tmux session survives. `/healthz` SHALL report `connected: false` for that
+agent, with sign-in state `needs-login`/`never` (absent when the switch below is off).
+
+`/agent/relogin` is the trigger; `/agent/restart` and `/agent/add` on such an agent do the same. Each starts the
+login in the agent's own window and answers at once. A second request within 20 s, before the link is there, SHALL
+join the running login. While the link is missing the pod-agent SHALL read the login's screen every 0.5 s.
+
+A login nobody finishes SHALL be stopped 15 minutes after its newest link appeared (the link's own life, so no
+working link is taken away), but never within 2 minutes of a code or a key reaching it, nor while the pod browser
+sign-in runs. The agent then reads as not connected again, and `/agent/input` SHALL refuse a code (409, "expired")
+instead of typing it into the shell.
+
+Nothing SHALL treat the missing agent as a fault, start it, or type into its shell: the window, menu, unstick,
+context and fail-state watchdogs, the exited-agent probe, the after-update check, the greeter, a repo switch,
+autopilot and the scheduler (`--exec` jobs run; agent and chat jobs park; notices wait). An agent that was never
+signed in SHALL raise no issue; one that was, and lost its credentials file, SHALL still raise
+`agent-needs-signin`. `podway doctor` SHALL report neither its window nor its process.
+
+A web client says `hello` on its terminal socket because it asks for sign-ins itself. For a client that has not said
+so within 3 s (an older web app, which waits for a link) the pod-agent SHALL start the primary agent's login.
+
+`PODWAY_AGENTS_ON_CONNECT=0` for the pod-agent, or `"agentsOnConnect": false` in the pod-spec, SHALL restore the
+login at boot. With that variable set on the control plane, every pod it creates or updates gets the spec field, and
+the next update after it is unset removes it. Cloud and self-host behave the same.
+
+#### Scenario: A pod nobody connected
+
+- **WHEN** a pod boots with no credentials file and nobody opens Connect
+- **THEN** no Claude or Codex process SHALL run, the terminal SHALL show a usable shell, and the pod SHALL
+  report no issue and no repair for that agent
+
+#### Scenario: The owner opens Connect and leaves
+
+- **WHEN** 15 minutes pass after the sign-in link appeared and no code was sent
+- **THEN** the login process SHALL end and the agent SHALL read as not connected
+
+#### Scenario: A code arrives at the last minute
+
+- **WHEN** a code was sent less than 2 minutes ago
+- **THEN** the login SHALL NOT be stopped
+
 ### Requirement: Onboarding and regular boot flows
 
-On first connection with no stored credentials, the agent SHALL start the official CLI's login
-so the client can complete authentication, and once credentials exist it SHALL hand off to the
+With no stored credentials, the agent SHALL start the official CLI's login when the owner connects the agent
+("An agent starts only when the owner connects it"), and once credentials exist it SHALL hand off to the
 persistent session. On subsequent connections it SHALL boot straight into the agent CLI.
 
 #### Scenario: First run drives login then hands off
 
-- **WHEN** a pod has no CLI credentials and a client connects
+- **WHEN** a pod has no CLI credentials and the owner opens Connect
 - **THEN** the agent SHALL start the CLI login flow, and once credentials are present SHALL
   transition the client into the persistent session without a manual step
 
@@ -117,7 +166,7 @@ persistent session. On subsequent connections it SHALL boot straight into the ag
 
 #### Scenario: Codex login uses the headless device-code flow
 
-- **WHEN** a Codex pod boots without credentials
+- **WHEN** a Codex login is started with the device-code method
 - **THEN** it SHALL start Codex's device-code login (`codex login --device-auth`), which prints a URL
   and a one-time code the user completes from another device — NOT the default browser/localhost flow,
   which cannot complete on a headless pod
@@ -548,12 +597,12 @@ The pod-agent's `/healthz` `issues` SHALL include, under doctor's own ids, the c
 be the only one to see, so the cockpit and ops alerts see them too: an agent whose window is a bare shell
 (`agent-dead:<agent>`), the system disk low (`root-disk-low`), and an agent — Claude or Codex — whose
 sign-in state is `needs-login` even with no credentials file (`agent-needs-signin:<agent>`, carrying the
-pod's cockpit link; a never-signed-in agent only once first-boot setup is done). Probes run about every
+pod's cockpit link; never for an agent nobody ever connected on a pod that starts agents on Connect). Probes run about every
 30 seconds. "The dev server is not serving" stays the preview card's alone and is NOT added here.
 
 #### Scenario: A wiped sign-in
 
-- **WHEN** Codex's credentials file is gone after setup finished
+- **WHEN** the credentials file of a Codex that was signed in is gone after setup finished
 - **THEN** `/healthz` SHALL report `agent-needs-signin:codex` with the cockpit link, and the pod card SHALL
   show its existing "Needs you" state
 

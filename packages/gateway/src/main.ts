@@ -490,12 +490,12 @@ async function main(): Promise<void> {
         const saved = new Map(
           (
             await db
-              .select({ id: pods.id, downSince: pods.appDownSince, diskWarnedAt: pods.appDiskWarnedAt })
+              .select({ id: pods.id, downSince: pods.appDownSince, diskWarnedAt: pods.appDiskWarnedAt, authedAt: pods.authedAt })
               .from(pods)
               .where(inArray(pods.id, ps.map((p) => p.id)))
           ).map((r) => [r.id, r]),
         );
-        return ps.map((p) => ({ ...p, downSince: saved.get(p.id)?.downSince ?? null, diskWarnedAt: saved.get(p.id)?.diskWarnedAt ?? null }));
+        return ps.map((p) => ({ ...p, downSince: saved.get(p.id)?.downSince ?? null, diskWarnedAt: saved.get(p.id)?.diskWarnedAt ?? null, agentSignedIn: !!saved.get(p.id)?.authedAt }));
       },
       markDown: async (id, since) => void (await db.update(pods).set({ appDownSince: since }).where(eq(pods.id, id))),
       // Claim today's disk warning atomically: only one writer wins per 24 h (two overlapping machines).

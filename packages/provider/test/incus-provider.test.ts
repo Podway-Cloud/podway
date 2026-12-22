@@ -710,6 +710,18 @@ describe("IncusProvider", () => {
   });
 });
 describe("refreshSpecPermissions", () => {
+  it("PODWAY_AGENTS_ON_CONNECT=0 on the control plane reaches an existing pod's spec, and unsetting it does too", () => {
+    try {
+      process.env.PODWAY_AGENTS_ON_CONNECT = "0";
+      const off = refreshSpecPermissions("{}", undefined);
+      expect(JSON.parse(off)).toEqual({ agentsOnConnect: false });
+      delete process.env.PODWAY_AGENTS_ON_CONNECT;
+      expect(JSON.parse(refreshSpecPermissions(off, undefined))).toEqual({});
+    } finally {
+      delete process.env.PODWAY_AGENTS_ON_CONNECT;
+    }
+  });
+
   it("re-syncs the relentless switch from the DB (the spec is otherwise preserved verbatim)", () => {
     // podway dev, 2026-10-06: dashboard ON, but the pod kept the pre-update spec's hold:false — so the
     // gate stripped the rules and the owner's switch silently did nothing.

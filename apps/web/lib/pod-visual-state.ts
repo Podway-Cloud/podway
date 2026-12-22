@@ -55,7 +55,7 @@ export interface PodCardLive {
   /** The agent's true idle duration in ms (session-file mtime) — the accurate basis for the
    * idle-update dwell + label; null when the pod doesn't report it. */
   agentIdleMs?: number | null;
-  agents: { id: string; authed: boolean; loginExpired?: boolean; needsReauth?: boolean; expiresAt?: number | null; authState?: AgentAuthState; plan?: string | null }[];
+  agents: { id: string; authed: boolean; loginExpired?: boolean; needsReauth?: boolean; expiresAt?: number | null; authState?: AgentAuthState; plan?: string | null; connected?: boolean }[];
   appListening: boolean | null;
   criticalIssue: { title: string; detail: string } | null;
   unreachable: boolean;

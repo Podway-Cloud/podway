@@ -15,7 +15,7 @@ import type { SandboxProvider, CodexPairing, DoctorReport, DoctorMode, PodHealth
 } from "../provider.js"
 import { narrowSnapshot } from "../provider.js";
 import type { FetchReport, BundleDelivery, BundleApplyResult } from "../provider.js";
-import { buildInitFiles, toEnvFile } from "../pod-init.js";
+import { agentsOnConnectOff, buildInitFiles, toEnvFile } from "../pod-init.js";
 import { HOME_SNAPSHOTS, IncusApi, type IncusInstance } from "./http-client.js";
 
 const log = createLogger("provider-incus");
@@ -166,6 +166,11 @@ export function refreshSpecPermissions(
       // forever — podway dev kept hold:false while the owner had it ON (2026-10-06).
       if (relentless && JSON.stringify(s.relentless) !== JSON.stringify(relentless)) {
         s.relentless = relentless;
+        changed = true;
+      }
+      if (agentsOnConnectOff() !== (s.agentsOnConnect === false)) {
+        if (agentsOnConnectOff()) s.agentsOnConnect = false;
+        else delete s.agentsOnConnect;
         changed = true;
       }
       if (healCockpitUrl(s)) changed = true;

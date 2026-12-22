@@ -138,6 +138,7 @@ export class TerminalClient {
     ws.onopen = () => {
       this.backoff = 500;
       this.attempts = 0;
+      this.send({ type: "hello" }); // this app asks for sign-ins itself; older pods ignore it
       this.emit("state", "connected");
     };
     ws.onmessage = (ev) => this.handle(String(ev.data));

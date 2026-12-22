@@ -2737,6 +2737,26 @@ whose agent card holds "Open in Claude".
 - **THEN** the page shows the step bar and only "Connect Claude" with its steps — not the
   finished build step
 
+### Requirement: Opening Connect asks the pod to start the login
+
+A pod runs no login until asked, so the set-up page's Connect step and the sign-in wizard SHALL call
+`connectAgent` as soon as they open, and show the link from its answer. `connectAgent` SHALL start a login only for
+an agent the pod reports as `connected: false` with no login running; for any other pod it does nothing, so an older
+pod's login is never restarted. Meanwhile the step SHALL show "Getting your sign-in link…" with the seconds. The 30 s
+paste timer SHALL start only when a code is sent, and a code for a login that has ended SHALL read as expired at once.
+When the pod ended the login, the step SHALL offer "Get a new link" and never the dead one; the stored link SHALL be
+cleared. The dashboard card and the admin page SHALL show such a pod as "not connected".
+
+#### Scenario: Sign in from the cockpit
+
+- **WHEN** the owner presses "Sign in to Claude" on a pod whose Claude is not connected
+- **THEN** the pod SHALL be asked at once, not after the wizard's 8 s stall retry, and the link SHALL appear
+
+#### Scenario: The owner comes back to an old Connect step
+
+- **WHEN** the pod stopped the login while the page was open
+- **THEN** the page SHALL say it expired and offer "Get a new link"
+
 ### Requirement: Connecting Claude is one component with two steps in place
 
 Every Claude sign-in SHALL render one component (`ConnectAgent`): the set-up page, the sign-in / reconnect
@@ -3305,3 +3325,8 @@ rely on it; `translate="no"` is only for small parts that make no sense translat
 #### Scenario: The pod page is translated while the agent's status changes
 - **WHEN** the browser has translated the pod page and React removes or replaces a translated text
 - **THEN** the page SHALL keep working, with no "Something went wrong" screen
+
+#### Scenario: Claude is connected on a translated page
+- **WHEN** the browser has translated the set-up page or the sign-in wizard, and the link arrives, a code is sent, is
+  rejected or signs in, or the pod ends the login
+- **THEN** each step SHALL show, the waiting seconds SHALL keep counting, and the page SHALL NOT crash

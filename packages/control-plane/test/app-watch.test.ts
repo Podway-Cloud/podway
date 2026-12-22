@@ -49,6 +49,30 @@ describe("app watch: Podway checks app pods, restarts, emails, wakes the agent",
     expect(log.emails).toEqual(["Uptime Kuma is down", "Uptime Kuma is back up"]);
   });
 
+  it("the emails mention the AI admin only when an agent is signed in on the pod", async () => {
+    const run = async (agentSignedIn: boolean) => {
+      const text: string[] = [];
+      const seq = [DOWN, DOWN, DOWN, UP, DOWN, DOWN, UP]; // restart fails → back up → down again, the restart helps
+      const svc = new AppWatchService({
+        listPods: async () => [{ id: "p1", name: null, ownerId: "u1", app: "Umami", agentSignedIn }],
+        check: async () => seq.shift() ?? UP,
+        restart: async () => undefined,
+        sendPodMessage: async () => undefined,
+        owner: async () => ({ name: null, email: "a@x.com" }),
+        sendEmail: async (_to, _subject, c) => void text.push(c.paragraphs.join(" ")),
+        appUrl: "https://podway.io",
+        sleep: async () => undefined,
+      });
+      for (let i = 0; i < 5; i++) await svc.sweep();
+      return text;
+    };
+    const without = await run(false);
+    expect(without).toHaveLength(3);
+    expect(without.join(" ")).not.toContain("AI admin");
+    expect(without.join(" ")).not.toContain("  ");
+    expect((await run(true)).every((t) => t.includes("AI admin"))).toBe(true);
+  });
+
   it("an app whose first setup failed is reported but never started (it was stopped so no stranger becomes admin)", async () => {
     const emails: { subject: string; text: string }[] = [];
     const messages: string[] = [];

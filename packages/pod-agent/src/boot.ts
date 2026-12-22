@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { NO_AGENT_MARKER } from "@podway/shared/pane";
 /**
  * Commands run in the pod's persistent tmux session.
  *
@@ -338,7 +339,9 @@ export function loginCommandFor(agent: string, codexLogin: CodexLogin = "browser
   // the owner pastes back the address of the page that did not load, and /agent/input replays it to that
   // listener (codex-callback.ts). BROWSER=true: no browser on the pod, the link is only printed. The login
   // never times out by itself, so it ends after 15 min (the link's life). Device code is the fallback.
-  const login = codexLogin === "device" ? `${codex} login --device-auth` : `BROWSER=true timeout 900 ${codex} login`;
+  // --foreground: `timeout` otherwise moves the login to its own process group, which outlives its window and
+  // keeps port 1455.
+  const login = codexLogin === "device" ? `${codex} login --device-auth` : `BROWSER=true timeout --foreground 900 ${codex} login`;
   return codexLoginInScratch(login);
 }
 
@@ -422,4 +425,44 @@ export function bootCommandForAgent(
     `bash -lc 'cd ~/work 2>/dev/null || cd ~; ` +
     `${superviseAgent(`if [ -f ${creds} ]; then ${agentInvocation(cli, mode)}; else ${login}${afterLogin}; fi`)}'`
   );
+}
+
+/**
+ * Does an agent process belong on this pod now? Signed in, or once signed in: an EXPIRED login keeps its
+ * file, so it counts and the owner still sees the reconnect state. An API key, or Claude on a setup-token,
+ * is the login itself (no file).
+ */
+export function agentConnected(agent: string, agentAuth: AgentAuth, credsPath = credentialsPathForAgent(agent)): boolean {
+  return agentAuth === "api-key" || (agentAuth === "setup-token" && agent !== "codex") || existsSync(credsPath);
+}
+
+/** The window of an agent nobody connected: a plain shell with one line. `exit` opens a new shell, because the
+ * window (and with it the whole tmux session) must not close. */
+export function notConnectedCommand(agent: string): string {
+  const name = agent === "codex" ? "Codex" : "Claude";
+  return (
+    `bash -lc ': ${NO_AGENT_MARKER}; cd ~/work 2>/dev/null || cd ~; trap : INT; while :; do ` +
+    `echo "${name} is not connected. To connect it, open this pod in your Podway dashboard. This is a normal shell."; ` +
+    `bash; sleep 1; done'`
+  );
+}
+
+/** Agents start only when the owner connects them (owner, 2026-12-22: a signed-out Claude costs ~80 MB of
+ * host memory per pod). Off, i.e. the login starts at boot as before: PODWAY_AGENTS_ON_CONNECT=0 for the
+ * pod-agent, or `"agentsOnConnect": false` in the pod-spec (the control plane writes it when ITS
+ * PODWAY_AGENTS_ON_CONNECT is 0). Neither needs a new image. */
+export function agentsOnConnect(spec: Record<string, unknown>, env: Record<string, string | undefined> = process.env): boolean {
+  return env.PODWAY_AGENTS_ON_CONNECT !== "0" && spec.agentsOnConnect !== false;
+}
+
+/** What an agent's window runs: the agent (or its login) — or, on a pod that starts agents on Connect, the
+ * plain shell until someone asks for the login (`login`). */
+export function windowCommandForAgent(
+  agent: string,
+  mode: string,
+  agentAuth: AgentAuth,
+  o: { onConnect: boolean; login?: boolean; codexLogin?: CodexLogin; credsPath?: string },
+): string {
+  if (o.onConnect && !o.login && !agentConnected(agent, agentAuth, o.credsPath)) return notConnectedCommand(agent);
+  return bootCommandForAgent(agent, mode, agentAuth, o.codexLogin);
 }

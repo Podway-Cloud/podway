@@ -51,6 +51,10 @@ export interface HealthInput {
     /** The classifier's verdict (shared/agent-auth). `needs-login` reaches an agent whose credentials
      * file is GONE — the case loginExpired/needsReauth never see (6 pods, 2026-11-05). */
     authState?: { state: string; reason?: string };
+    /** false = signed out on a pod that starts agents on Connect: no process or window is expected. */
+    connected?: boolean;
+    /** …and it was never signed in here: optional, so nothing to report. */
+    neverConnected?: boolean;
     /** The window exists but the agent exited to a bare shell (PODWAY-AGENT-EXITED in its pane). */
     exited?: boolean;
   }[];
@@ -250,6 +254,7 @@ export function computeIssues(input: HealthInput): PodIssue[] {
   }
 
   for (const a of input.agents) {
+    if (a.neverConnected) continue;
     // An EXPIRED login is invisible otherwise: the agent's window still exists and its credentials
     // file is still there, but its token is dead — it can't run or connect. This is the blind spot
     // that hid a logged-out claude on a prod pod for weeks (2026-08-22). Fires regardless of window.
@@ -335,6 +340,7 @@ export function computeIssues(input: HealthInput): PodIssue[] {
         agent: a.id,
       });
     }
+    if (a.connected === false) continue; // no agent process is expected until the owner connects it
     if (a.window !== null) {
       // The window is there but the agent exited to a bare shell — what doctor saw and /healthz did not
       // (technical-chinchilla, 2026-11-05). Same id as doctor's, so doctor's --fix result replaces it.

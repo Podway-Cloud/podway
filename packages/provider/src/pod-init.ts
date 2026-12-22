@@ -61,9 +61,16 @@ export interface PodSpec {
    * from a wall with nothing to block.
    */
   relentless: { hold: boolean; wake: boolean; autopick: boolean };
+  /** false = start an agent's login at boot, as before 2026-12-22 (agentsOnConnectOff). Absent = the pod
+   * starts an agent only when the owner connects it. */
+  agentsOnConnect?: false;
   egress: ResolvedPod["egress"];
   claudeFiles: string[]; // guest-relative paths of injected .claude files
 }
+
+/** Rollback switch, no new image needed: with PODWAY_AGENTS_ON_CONNECT=0 on the control plane (web AND gateway;
+ * self-host: the serve daemon), every pod it creates or updates starts its login at boot again. */
+export const agentsOnConnectOff = (): boolean => process.env.PODWAY_AGENTS_ON_CONNECT === "0";
 
 const b64 = (s: string | Buffer) => Buffer.from(s).toString("base64");
 
@@ -225,6 +232,7 @@ export async function buildInitFiles(
       wake: input.relentlessWake ?? false,
       autopick: input.relentlessAutopick ?? false,
     },
+    ...(agentsOnConnectOff() ? { agentsOnConnect: false as const } : {}),
     egress: input.resolved.egress,
     claudeFiles: claudeFiles.sort(),
   };

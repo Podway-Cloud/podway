@@ -28,6 +28,53 @@ async function runningPod() {
   return rec.id;
 }
 
+describe("connectAgent: the Connect step asks the pod to start the login", () => {
+  const agent = (over: object) => [{ id: "claude-code", window: 0, authed: false, rcActive: false, authState: { state: "needs-login", reason: "never" }, ...over }] as never;
+  const relogins = () => provider.execCalls.filter((c) => c.join(" ").includes("/agent/relogin")).length;
+
+  it("a pod that starts agents on Connect: starts it and returns the link", async () => {
+    const id = await runningPod();
+    provider.execStdout = JSON.stringify({ ok: true });
+    provider.agentStatesResult = agent({ connected: false });
+    const exec = provider.exec.bind(provider);
+    provider.exec = async (pid, cmd) => {
+      const r = await exec(pid, cmd);
+      if (cmd.join(" ").includes("/agent/relogin"))
+        provider.agentStatesResult = agent({ connected: false, authState: { state: "login-pending", value: "https://claude.ai/oauth/x", issuedAt: 1, expiresAt: Date.now() + 60_000 } });
+      return r;
+    };
+    expect(await svc.connectAgent("u", id, "claude-code")).toBe("https://claude.ai/oauth/x");
+    expect(relogins()).toBe(1);
+    // Asked again (a second tab, the page's retry): the running login is kept.
+    expect(await svc.connectAgent("u", id, "claude-code")).toBe("https://claude.ai/oauth/x");
+    expect(relogins()).toBe(1);
+  });
+
+  it("an older pod, and a signed-in one, are left alone", async () => {
+    const id = await runningPod();
+    provider.agentStatesResult = agent({});
+    expect(await svc.connectAgent("u", id, "claude-code")).toBeNull();
+    provider.agentStatesResult = agent({ connected: true, authed: true, authState: { state: "signed-in" } });
+    expect(await svc.connectAgent("u", id, "claude-code")).toBeNull();
+    expect(relogins()).toBe(0);
+  });
+
+  it("refuses someone else's pod", async () => {
+    const id = await runningPod();
+    provider.agentStatesResult = agent({ connected: false });
+    await expect(svc.connectAgent("stranger", id, "claude-code")).rejects.toThrow();
+    expect(relogins()).toBe(0);
+  });
+
+  it("the stored link of a login that stopped is dropped, so Connect never shows it", async () => {
+    const id = await runningPod();
+    provider.agentStatesResult = agent({ connected: false, authUrl: "https://claude.ai/oauth/x" });
+    expect((await svc.getPod("u", id)).authUrl).toBe("https://claude.ai/oauth/x");
+    provider.agentStatesResult = agent({ connected: false, authUrl: null });
+    expect((await svc.getPod("u", id)).authUrl).toBeNull();
+  });
+});
+
 describe("reconnectAgent waits for the pod to show a NEW sign-in value", () => {
   it("resolves once the pod shows a new code", async () => {
     const id = await runningPod();

@@ -527,8 +527,9 @@ export interface LaunchOptions {
  * and any honest `{ok:false, reason}` all mean "fall back and respawn".
  */
 /** How long a sign-in action waits for the pod to CONFIRM the new state (agent-auth-state D7). Mutable
- * so tests can shrink it. ponytail: fixed poll, no backoff — 30s of 1.5s reads is cheap. */
-export const AUTH_WAIT = { tries: 20, everyMs: 1_500 };
+ * so tests can shrink it. ponytail: fixed poll, no backoff — 30s of 0.5s reads is cheap, and the owner is
+ * looking at a spinner. */
+export const AUTH_WAIT = { tries: 60, everyMs: 500 };
 
 export function reloginSucceeded(exitCode: number, stdout: string): boolean {
   if (exitCode !== 0 || !stdout.trim()) return false;
@@ -4285,6 +4286,22 @@ export class PodService {
     await this.waitForAuthState(ownerId, id, agent, gotNewLogin, "show a new sign-in code");
   }
 
+  /**
+   * The owner opened Connect: make sure a login is RUNNING for this agent, and return its link (Claude, Codex
+   * browser) or device code. A pod that starts agents on Connect (`connected: false`) runs none until asked;
+   * reconnectAgent's /agent/relogin is the trigger. Every other pod started its login at boot, and restarting
+   * that one would cost the owner the link he may already have open: null, the caller keeps polling.
+   */
+  async connectAgent(ownerId: string, id: string, agent: string, codexLogin: "browser" | "device" = "browser"): Promise<string | null> {
+    const a = (await this.podHealth(ownerId, id)).agents.find((x) => x.id === agent);
+    const st = a?.authState;
+    if (st?.state === "login-pending") return st.value;
+    if (a?.connected !== false) return null;
+    await this.reconnectAgent(ownerId, id, agent, codexLogin);
+    const now = await this.authStateOf(ownerId, id, agent);
+    return now?.state === "login-pending" ? now.value : null;
+  }
+
   private async authStateOf(ownerId: string, id: string, agent: string): Promise<AgentAuthState | undefined> {
     return (await this.podHealth(ownerId, id)).agents.find((a) => a.id === agent)?.authState;
   }
@@ -4784,7 +4801,7 @@ export class PodService {
               // transcript read finds nothing (fresh pod) → client falls back to server-rendered lastActiveAt.
               agentIdleMs: activityMs,
               ...(h.updateHolds ? { updateHolds: h.updateHolds } : {}),
-              agents: withAuthState(h.agents.map((a) => ({ id: a.id, authed: a.authed, loginExpired: a.loginExpired ?? false, needsReauth: a.needsReauth ?? false, expiresAt: a.expiresAt ?? null, authUrl: a.authUrl ?? null, authState: a.authState, plan: a.plan ?? null, rcState: a.rcState, rcCapable: a.rcCapable })), p.agentAuth, p.t3Control),
+              agents: withAuthState(h.agents.map((a) => ({ id: a.id, authed: a.authed, loginExpired: a.loginExpired ?? false, needsReauth: a.needsReauth ?? false, expiresAt: a.expiresAt ?? null, authUrl: a.authUrl ?? null, authState: a.authState, plan: a.plan ?? null, rcState: a.rcState, rcCapable: a.rcCapable, connected: a.connected })), p.agentAuth, p.t3Control),
               appListening,
               secretRequests: typeof h.secretRequests === "number" ? h.secretRequests : null,
               criticalIssue: critical ? { title: critical.title, detail: critical.detail } : null,
@@ -6174,6 +6191,10 @@ export class PodService {
         } else if (!record.authedAt && agent?.authUrl && agent.authUrl !== record.authUrl) {
           await this.recordAuthUrl(record.ownerId, id, agent.authUrl).catch(() => undefined);
           record = { ...record, authUrl: agent.authUrl };
+        } else if (record.authUrl && agent?.connected === false && !agent.authUrl) {
+          // Its login stopped (idle) or is only starting: the stored link is dead, and Connect must not show it.
+          await this.store.update(id, { authUrl: null }).catch(() => undefined);
+          record = { ...record, authUrl: null };
         }
       }
     }
