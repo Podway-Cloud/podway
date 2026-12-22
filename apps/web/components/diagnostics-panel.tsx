@@ -47,7 +47,7 @@ export default function DiagnosticsPanel({ id, running }: { id: string; running:
       {report?.sections.map((s) => (
         <details key={s.name} className="rounded-lg border border-border/60">
           <summary className="cursor-pointer px-3 py-2 text-[12.5px] font-medium">{s.name}</summary>
-          <pre className="max-h-72 overflow-auto border-t border-border/60 px-3 py-2 text-[11.5px] leading-relaxed whitespace-pre-wrap break-all">
+          <pre className="ph-no-capture max-h-72 overflow-auto border-t border-border/60 px-3 py-2 text-[11.5px] leading-relaxed whitespace-pre-wrap break-all">
             {s.text || "(empty)"}
           </pre>
         </details>

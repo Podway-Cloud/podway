@@ -58,7 +58,7 @@ export function mdBlocks(src: string): Block[] {
 
 export function ChatMarkdown({ text, className }: { text: string; className?: string }) {
   return (
-    <div className={cn("flex min-w-0 flex-col gap-2 break-words", className)}>
+    <div className={cn("ph-no-capture flex min-w-0 flex-col gap-2 break-words", className)}>
       {mdBlocks(text).map((b, i) =>
         b.kind === "pre" ? (
           <pre key={i} className="overflow-x-auto rounded-md bg-white/[0.04] px-3 py-2 font-mono text-[12.5px] leading-5">

@@ -162,7 +162,7 @@ export default function EventTimeline({ events }: { events: TimelineEvent[] }) {
               {open?.type} · {open ? when(open.at).full : ""}
             </DialogTitle>
           </DialogHeader>
-          <pre className="max-h-[60vh] overflow-auto rounded-lg border border-border/60 bg-black/30 p-3 font-mono text-[12px] leading-relaxed">
+          <pre className="ph-no-capture max-h-[60vh] overflow-auto rounded-lg border border-border/60 bg-black/30 p-3 font-mono text-[12px] leading-relaxed">
             {open ? JSON.stringify(open.meta, null, 2) : ""}
           </pre>
         </DialogContent>

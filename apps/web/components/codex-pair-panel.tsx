@@ -251,7 +251,7 @@ export function CodexPairPanel({
             alt="Codex pairing QR"
             width={132}
             height={132}
-            className="rounded-lg bg-white p-1.5"
+            className="ph-no-capture rounded-lg bg-white p-1.5"
           />
           <span className="text-[13px] leading-relaxed text-muted-foreground">
             Scan this with your phone at step 3, or tap <Chip>Pair manually</Chip> and enter the
@@ -262,7 +262,7 @@ export function CodexPairPanel({
 
       {/* On the phone itself a QR is useless — offer the same pairing link as a tap (codex-first-class 3.2). */}
       {pairing && platform === "phone" && !isWide && !expired && (
-        <Button asChild className="self-start">
+        <Button asChild className="ph-no-capture self-start">
           <a href={`https://chatgpt.com/codex/pair?pairing_code=${pairing.pairingCode}`} target="_blank" rel="noopener noreferrer">
             Pair in the ChatGPT app <ArrowUpRight />
           </a>
@@ -270,7 +270,7 @@ export function CodexPairPanel({
       )}
 
       {pairing && (
-        <div className="flex flex-wrap items-center gap-2.5">
+        <div className="ph-no-capture flex flex-wrap items-center gap-2.5">
           <CopyCodeButton
             code={pairing.manualPairingCode}
             className="px-3 py-2 text-lg tracking-[0.15em]"

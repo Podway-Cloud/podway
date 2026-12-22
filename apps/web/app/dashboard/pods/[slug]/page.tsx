@@ -117,7 +117,7 @@ export default async function PodCockpitPage({ params }: { params: Promise<{ slu
               )}
             </p>
             {pod.provisionError && (
-              <pre className="max-h-40 overflow-auto whitespace-pre-wrap rounded-lg border border-border/60 bg-muted/40 px-3 py-2 text-[12px] leading-relaxed text-muted-foreground">
+              <pre className="ph-no-capture max-h-40 overflow-auto whitespace-pre-wrap rounded-lg border border-border/60 bg-muted/40 px-3 py-2 text-[12px] leading-relaxed text-muted-foreground">
                 {pod.provisionError}
               </pre>
             )}

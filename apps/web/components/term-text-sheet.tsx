@@ -15,7 +15,8 @@ export default function TermTextSheet({ text, onClose }: { text: string; onClose
   const [copied, setCopied] = useState(false);
   return (
     <Dialog open onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="flex max-h-[85dvh] w-[calc(100vw-24px)] max-w-2xl flex-col gap-3 p-4">
+      {/* ph-no-capture: this sheet is a portal OUTSIDE .term-wrap, so replay recorded the terminal text here (22 Dec 2026). */}
+      <DialogContent className="ph-no-capture flex max-h-[85dvh] w-[calc(100vw-24px)] max-w-2xl flex-col gap-3 p-4">
         <DialogHeader>
           <DialogTitle>Terminal text</DialogTitle>
           <DialogDescription>Long-press to select and copy. Links open on tap.</DialogDescription>

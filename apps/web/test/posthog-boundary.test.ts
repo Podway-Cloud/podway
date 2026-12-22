@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 
 const read = (p: string) => readFileSync(path.join(process.cwd(), p), "utf8");
@@ -28,6 +28,21 @@ describe("analytics never records the terminal or secret values", () => {
 
   it("marks the terminal element itself, so it is masked wherever it is mounted", () => {
     expect(read("components/pod-terminal.tsx")).toContain("ph-no-capture");
+  });
+
+  it("marks the Terminal text sheet, a portal outside the terminal element", () => {
+    expect(read("components/term-text-sheet.tsx")).toMatch(/<DialogContent className="ph-no-capture /);
+  });
+
+  // Policy check over the source: raw text blocks show pod output (terminal text, logs, agent messages). The
+  // terminal sheet was recorded for weeks because only the terminal element itself was marked (22 Dec 2026).
+  it("every <pre> in the signed-in app is marked, or listed here as public text", () => {
+    const PUBLIC = ["components/blog-body.tsx"];
+    const files = ["components", "app/dashboard", "app/pods"].flatMap((d) =>
+      (readdirSync(path.join(process.cwd(), d), { recursive: true }) as string[]).filter((f) => f.endsWith(".tsx")).map((f) => path.join(d, f)));
+    const withPre = files.filter((f) => /<pre\b/.test(read(f)) && !PUBLIC.includes(f));
+    expect(withPre.length).toBeGreaterThan(3);
+    expect(withPre.filter((f) => !/ph-no-capture/.test(read(f)))).toEqual([]);
   });
 
   it("marks secret inputs, whose eye toggle can reveal plaintext", () => {
