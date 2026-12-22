@@ -958,6 +958,24 @@ that could not see the gateway app left every domain on "Verifying" for weeks, w
 - **THEN** the gateway log shows `custom_domain_cert_state_failed` with that message, and the domain stays
   verifying (not an owner-facing error)
 
+### Requirement: A stuck certificate says why
+
+While a `verifying` domain's certificate is pending, `refreshCert` SHALL read the edge's validation errors
+(Fly GraphQL `certificate.validationErrors`, read-only) and store one owner-facing reason in
+`custom_domains.error`, and clear it when the edge reports none or the certificate is issued. The domain
+SHALL stay `verifying` and the poller SHALL keep trying. An unreadable reason is logged
+(`custom_domain_cert_reason_failed`) and keeps the last one. For a `CAA_*` code the reason SHALL say to
+delete the CAA records the owner added at their DNS provider or to add the exact value, which goes on a second
+line of its own so the page can offer a copy button. Any other code SHALL show the edge's message as plain
+text. The hosting provider SHALL NOT be named, except inside the value to copy. The domain page and the
+Settings row show the reason. (2026-12-22: a domain sat on "Being issued" while the edge already reported
+`CAA_RECORD_MISSING_FLY`.) Self-host has no custom domains and no issuer, so nothing changes there.
+
+#### Scenario: Hand-made CAA records block the certificate
+- **WHEN** the edge reports `CAA_RECORD_MISSING_FLY` for a verifying domain
+- **THEN** the domain page says to delete the CAA records or add the shown value, the domain stays verifying,
+  and once the records are gone the next poll makes it live and clears the reason
+
 ### Requirement: A new domain waits for DNS before it is an error
 
 When a DNS check finds a custom domain's records missing or not pointing at the edge, `verify` SHALL keep the

@@ -107,6 +107,40 @@ test.describe("custom domains — what the user sees", () => {
     await expect(page.getByText("1 · Address record")).toHaveCount(0, { timeout: 20_000 });
   });
 
+  test("a stuck certificate says why, and the domain keeps waiting (2026-12-22)", async ({ page }) => {
+    test.skip(
+      !process.env.PODWAY_DOMAIN_CNAME_TARGET || !process.env.PODWAY_DOMAIN_ANYCAST_IP,
+      "needs a provisioned edge — see docs/runbooks/custom-domains-edge.md",
+    );
+    await page.setViewportSize({ width: 1280, height: 1000 });
+    await login(page, "approved");
+    const slug = await launchPod(page);
+    // An .invalid name never resolves; answer "both records found", as they are when only the certificate is stuck.
+    await page.route(`**/dashboard/pods/${slug}/domain`, async (route) => {
+      if (route.request().method() !== "POST") return route.continue();
+      const res = await route.fetch();
+      await route.fulfill({ response: res, body: (await res.text()).replaceAll('"pointer":false,"txt":false', '"pointer":true,"txt":true') });
+    });
+    await page.goto(`/dashboard/pods/${slug}/domain`);
+    await page.getByLabel("Your domain").fill("app.acme-shop.invalid");
+    await page.getByRole("button", { name: "Continue" }).click();
+    await expect(page.getByText("1 · Address record")).toBeVisible();
+    const value = 'issue "letsencrypt.org; accounturi=https://acme-v02.api.letsencrypt.org/acme/acct/1234567"';
+    const reason = "CAA records on your domain block the certificate. Delete the CAA records you added at your DNS provider, or add this one:";
+    await failPodDomain(slug, `${reason}\n${value}`, "verifying");
+    await page.reload();
+    const box = page.getByTestId("cert-reason");
+    await expect(box).toContainText(reason);
+    await expect(box.locator("code")).toHaveText(value);
+    await expect(page.getByText("Waiting for a fix")).toBeVisible();
+    await expect(page.getByText(/Being issued/)).toHaveCount(0);
+    await expect(page.getByTestId("dns-error")).toHaveCount(0);
+    await page.screenshot({ path: `${SHOTS}/15-cert-reason.png`, fullPage: true });
+    await page.goto(`/dashboard/pods/${slug}`);
+    await page.getByRole("tab", { name: /settings/i }).click();
+    await expect(page.getByText(reason, { exact: false })).toBeVisible();
+  });
+
   test("stay connected: a stored Cloudflare connection writes, replaces and removes the records (2026-11-03)", async ({ page }) => {
     test.skip(
       !process.env.PODWAY_DOMAIN_CNAME_TARGET || !process.env.PODWAY_DOMAIN_ANYCAST_IP,

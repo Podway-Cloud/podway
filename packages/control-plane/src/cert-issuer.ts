@@ -18,6 +18,9 @@ export interface CertIssuer {
   issue(hostname: string): Promise<void>;
   /** What the edge currently thinks. */
   state(hostname: string): Promise<CertState>;
+  /** Why a pending certificate is stuck, in words for the owner; null when the edge gives no reason.
+   *  A second line, when present, is the exact value to copy. */
+  pendingReason?(hostname: string): Promise<string | null>;
   /** Stop serving and renewing it. Called when an owner removes a domain. */
   revoke(hostname: string): Promise<void>;
 }
@@ -30,6 +33,25 @@ export const noCertIssuer: CertIssuer = {
   },
   async revoke() {},
 };
+
+interface ValidationError {
+  errorCode: string | null;
+  message: string;
+  remediation: string | null;
+}
+
+/** The edge's validation errors as one owner-facing reason. The provider is never named, except inside
+ *  the value to copy. A CAA record comes first: it is the one the owner must fix by hand. */
+export function certReason(errors: ValidationError[]): string | null {
+  const caa = errors.find((e) => e.errorCode?.startsWith("CAA_"));
+  if (caa) {
+    const value = /issue\s+"[^"]+"/.exec(caa.remediation ?? "")?.[0];
+    const fix = "CAA records on your domain block the certificate. Delete the CAA records you added at your DNS provider";
+    return value ? `${fix}, or add this one:\n${value}` : `${fix}.`;
+  }
+  const message = errors[0]?.message.replace(/\s+/g, " ").trim();
+  return message ? message.replace(/(?<![\w.-])Fly(\.io)?(?![\w-]|\.\w)/gi, "the certificate service").slice(0, 300) : null;
+}
 
 interface GraphQLResponse<T> {
   data?: T;
@@ -90,6 +112,14 @@ export class FlyCertIssuer implements CertIssuer {
     if (t.includes("ready") || t.includes("issued")) return "issued";
     if (t.includes("fail") || t.includes("error")) return "failed";
     return "pending";
+  }
+
+  async pendingReason(hostname: string): Promise<string | null> {
+    const d = await this.gql<{ app: { certificate: { validationErrors: ValidationError[] } | null } | null }>(
+      `query($app:String!,$host:String!){app(name:$app){certificate(hostname:$host){validationErrors{errorCode message remediation}}}}`,
+      { app: this.appName, host: hostname },
+    );
+    return certReason(d.app?.certificate?.validationErrors ?? []);
   }
 
   async revoke(hostname: string): Promise<void> {

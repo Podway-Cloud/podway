@@ -2,6 +2,10 @@ import posthog from "posthog-js";
 import { scrubEventProperties } from "@/lib/analytics-scrub";
 import { CONSENT_COOKIE, readConsentFromDocument } from "@/lib/consent";
 import { SESSION_REPLAY_CONFIG } from "@/lib/posthog-replay-config";
+import { installTranslateGuard } from "@/lib/translate-guard";
+
+// Here because this file runs before React hydrates, on every page and in both editions.
+installTranslateGuard();
 
 const token = process.env.NEXT_PUBLIC_POSTHOG_PROJECT_TOKEN;
 const host = process.env.NEXT_PUBLIC_POSTHOG_HOST;

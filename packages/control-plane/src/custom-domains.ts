@@ -353,7 +353,13 @@ export class CustomDomainService {
     } else {
       // still pending — retry issuance, since an `addCertificate` may have been lost
       await this.certs.issue(domain.hostname).catch((e) => warnCert("issue", domain.hostname, e));
-      await this.db.update(customDomains).set({ lastCheckedAt: now }).where(eq(customDomains.id, id));
+      // Say WHY it is stuck (a CAA record, 2026-12-22) but stay `verifying`: it is not failed and the poller
+      // keeps trying. An unreadable reason (undefined) leaves the last one in place.
+      const error =
+        domain.status === "verifying" && state === "pending"
+          ? await this.certs.pendingReason?.(domain.hostname).catch((e) => warnCert("reason", domain.hostname, e))
+          : undefined;
+      await this.db.update(customDomains).set({ error, lastCheckedAt: now }).where(eq(customDomains.id, id));
     }
     return this.get(id);
   }
@@ -423,7 +429,8 @@ export class CustomDomainService {
     // `pending` for DNS_WAIT_MS; only then — or once it had verified and then broke — is it `error`.
     const waiting = !domain.verifiedAt && Date.now() - Date.parse(domain.createdAt) < DNS_WAIT_MS;
     const patch = txtOk && pointerOk
-      ? { status: "verifying", verifiedAt: now, error: null, lastCheckedAt: now }
+      ? // Already verifying: `error` is the certificate's reason, refreshCert owns it (no blink on every poll).
+        { status: "verifying", verifiedAt: now, error: domain.status === "verifying" ? domain.error : null, lastCheckedAt: now }
       : waiting
       ? { status: "pending", error: null, lastCheckedAt: now }
       : {
@@ -545,7 +552,7 @@ export class CustomDomainService {
 
 /** A certificate call failed. Logged, never thrown: the poller retries, and the owner must not see a
  * transient edge error. But NOT silent — a wrong FLY_API_TOKEN hid behind a bare catch for weeks. */
-function warnCert(op: "issue" | "state", hostname: string, e: unknown): undefined {
+function warnCert(op: "issue" | "state" | "reason", hostname: string, e: unknown): undefined {
   console.warn(`custom_domain_cert_${op}_failed host=${hostname} err=${e instanceof Error ? e.message : String(e)}`);
   return undefined;
 }

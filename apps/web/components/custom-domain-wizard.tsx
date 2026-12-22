@@ -355,6 +355,22 @@ export default function CustomDomainWizard({
 
           {overall !== "active" && <DomainSteps domains={all} />}
 
+          {/* The certificate is stuck on something the owner can fix; still waiting, so amber and not red. */}
+          {all.map((d) => {
+            if (d.status !== "verifying" || !d.error) return null;
+            const [reason, value] = d.error.split("\n");
+            return (
+              <div key={d.id} role="note" data-testid="cert-reason" className="flex flex-col gap-2 rounded-lg border border-warning/40 bg-warning/10 px-3 py-2.5 text-[13px] text-foreground/90">
+                <span>
+                  {alias && <span className="font-mono">{d.hostname}: </span>}
+                  {reason}
+                </span>
+                {value && <Field label="CAA" value={value} />}
+                <span className="text-muted-foreground">We keep trying. HTTPS turns on by itself once this is fixed.</span>
+              </div>
+            );
+          })}
+
           <RecordKindNote domain={existing} />
           {existing.records.map((rec) => (
             <RecordCard key={rec.type + rec.name} rec={rec} apex={existing.zone} found={foundOf(existing, rec.type)} />
@@ -465,6 +481,7 @@ function DomainSteps({ domains }: { domains: CustomDomainView[] }) {
   const pointer = domains.every((d) => d.status === "active" || d.checks?.pointer);
   const txt = domains.every((d) => d.status === "active" || d.checks?.txt);
   const certFailed = domains.some((d) => d.certStatus === "failed");
+  const certStuck = domains.some((d) => d.status === "verifying" && d.error);
   const err = domains.some((d) => d.status === "error");
   const missing = (ok: boolean, found: string): [StepState, string] => (ok ? ["done", found] : err ? ["failed", "Not found"] : ["now", "Not found yet"]);
   const [pState, pText] = missing(pointer, "Found");
@@ -475,7 +492,7 @@ function DomainSteps({ domains }: { domains: CustomDomainView[] }) {
     {
       title: "HTTPS certificate",
       state: certFailed ? "failed" : pointer && txt ? "now" : "wait",
-      text: certFailed ? "Failed" : pointer && txt ? "Being issued · 1–5 min" : "After the records",
+      text: certFailed ? "Failed" : pointer && txt ? (certStuck ? "Waiting for a fix" : "Being issued · 1–5 min") : "After the records",
     },
   ];
   return (
@@ -565,7 +582,7 @@ function Field({ label, value }: { label: string; value: string }) {
       <span className="w-12 shrink-0 text-[10.5px] font-semibold uppercase tracking-wide text-muted-foreground/80">
         {label}
       </span>
-      <code className="min-w-0 flex-1 overflow-x-auto whitespace-nowrap rounded bg-background px-2 py-1 font-mono text-[12px] text-foreground/90">
+      <code translate="no" className="min-w-0 flex-1 overflow-x-auto whitespace-nowrap rounded bg-background px-2 py-1 font-mono text-[12px] text-foreground/90">
         {value}
       </code>
       <Button

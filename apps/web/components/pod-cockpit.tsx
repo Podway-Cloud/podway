@@ -1474,7 +1474,8 @@ export default function PodCockpit(props: PodCockpitProps) {
           <span className={onboarding ? "" : "ml-1"}>{envLabel ?? environmentName}</span>
           {/* The AGENT's real activity (session mtime) — counts remote-control + autonomous work;
               lastActiveAt only sees terminal traffic and goes stale. Falls back until the first poll. */}
-          {!onboarding && <span>
+          {/* "5m ago" on the server is "6m ago" by the time a slow page hydrates (React #418). */}
+          {!onboarding && <span suppressHydrationWarning>
             · active{" "}
             {live?.agentIdleMs != null
               ? ago(new Date(Date.now() - live.agentIdleMs).toISOString())

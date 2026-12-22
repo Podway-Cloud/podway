@@ -3293,3 +3293,15 @@ to the podway GTM pod, which answers directly until a conversation reaches the a
 #### Scenario: Self-host
 - **WHEN** the edition is `oss`
 - **THEN** no Support item SHALL render and `supportChatSession()` SHALL return null
+
+### Requirement: Pages survive the browser's page translation
+
+Every page SHALL keep working while the browser translates it (Chrome and Edge replace each text node with
+`<font>` wrappers). `apps/web/lib/translate-guard.ts`, installed before hydration on both editions, SHALL make
+`removeChild` and `insertBefore` act on the wrapper when React's own node is gone, instead of throwing. A node
+that is in place SHALL take the native path. Translation SHALL NOT be turned off for a whole page: many owners
+rely on it; `translate="no"` is only for small parts that make no sense translated (ids, values to copy).
+
+#### Scenario: The pod page is translated while the agent's status changes
+- **WHEN** the browser has translated the pod page and React removes or replaces a translated text
+- **THEN** the page SHALL keep working, with no "Something went wrong" screen

@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { createTestDb, customDomains, eq, type Database } from "@podway/db";
 import { CustomDomainService, type DnsResolver } from "../src/custom-domains.js";
-import { FlyCertIssuer, noCertIssuer, type CertIssuer, type CertState } from "../src/cert-issuer.js";
+import { certReason, FlyCertIssuer, noCertIssuer, type CertIssuer, type CertState } from "../src/cert-issuer.js";
 
 const EDGE = { cnameTarget: "cname.podway.cloud", anycastIp: "37.16.21.185" };
 const goodDns = (token: string): DnsResolver => ({
@@ -388,5 +388,81 @@ describe("custom domains — a bare domain needs the AAAA record", () => {
     expect(d?.error).toMatch(/AAAA record/);
     const withAaaa: DnsResolver = { ...goodDns(added.domain.verifyToken), resolveAAAA: async () => ["2a09:8280:1::182:9d9c:0"] };
     expect((await new CustomDomainService(db, EDGE6, withAaaa, fakeIssuer().issuer).verify(added.domain.id))?.status).toBe("verifying");
+  });
+});
+
+// 2026-12-22: a domain sat on "Being issued" while the edge already said its CAA records blocked it.
+describe("custom domains — why a certificate is stuck", () => {
+  let db: Database;
+  let close: () => Promise<void>;
+  beforeEach(async () => ({ db, close } = await createTestDb()));
+  afterEach(async () => close && (await close()));
+
+  const VALUE = 'issue "letsencrypt.org; accounturi=https://acme-v02.api.letsencrypt.org/acme/acct/123"';
+  const CAA = {
+    errorCode: "CAA_RECORD_MISSING_FLY",
+    message: "CAA records for Let's Encrypt are missing Fly's account URI",
+    remediation: `Update your CAA record to include '${VALUE}'`,
+  };
+  /** The real issuer over a fake edge whose answer the test drives. */
+  function edge() {
+    const answer = { clientStatus: "Awaiting configuration", validationErrors: [] as object[], down: false };
+    const issuer = new FlyCertIssuer("app", "tok", "https://fly.test/graphql", (async (_u: string, init: RequestInit) => {
+      const reads = String(init.body).includes("validationErrors");
+      if (reads && answer.down) return new Response("", { status: 500 });
+      return Response.json({ data: { app: { certificate: answer } } });
+    }) as unknown as typeof fetch);
+    return { answer, issuer };
+  }
+  async function seed(issuer: CertIssuer) {
+    const added = await new CustomDomainService(db, EDGE).add("o1", "pod1", "app.acme.com");
+    if (!added.ok) throw new Error(added.error);
+    return { svc: new CustomDomainService(db, EDGE, goodDns(added.domain.verifyToken), issuer), id: added.domain.id };
+  }
+
+  it("CAA: says what to delete or add, stays verifying, keeps the reason between polls, clears it when issued", async () => {
+    const { answer, issuer } = edge();
+    answer.validationErrors = [{ errorCode: "DNS_TIMEOUT", message: "DNS resolution timed out", remediation: null }, CAA];
+    const { svc, id } = await seed(issuer);
+    await svc.pollPending();
+    const d = await svc.get(id);
+    expect(d?.status).toBe("verifying");
+    const [reason, value] = d!.error!.split("\n");
+    expect(reason).toMatch(/Delete the CAA records you added at your DNS provider, or add this one/);
+    expect(reason).not.toMatch(/fly/i);
+    expect(value).toBe(VALUE);
+
+    expect((await svc.verify(id))?.error).toBe(d!.error); // the DNS half of a poll must not blank it
+    answer.down = true; // an unreadable reason keeps the last one
+    await svc.pollPending();
+    expect((await svc.get(id))?.error).toBe(d!.error);
+    answer.down = false;
+
+    answer.clientStatus = "Ready"; // the poller never stopped
+    expect((await svc.pollPending()).nowActive).toEqual(["app.acme.com"]);
+    expect((await svc.get(id))?.error).toBeNull();
+  });
+
+  it("clears the reason when the edge no longer reports one", async () => {
+    const { answer, issuer } = edge();
+    answer.validationErrors = [CAA];
+    const { svc, id } = await seed(issuer);
+    await svc.pollPending();
+    expect((await svc.get(id))?.error).toBeTruthy();
+    answer.validationErrors = [];
+    await svc.pollPending();
+    expect(await svc.get(id)).toMatchObject({ status: "verifying", error: null });
+  });
+
+  it("CAA without a value to copy still says what to delete", () => {
+    expect(certReason([{ ...CAA, errorCode: "CAA_RECORD_INVALID", remediation: null }])).toMatch(/Delete the CAA records you added at your DNS provider\.$/);
+  });
+
+  it("an unknown code shows the provider's message as plain text, without the provider's name", () => {
+    const say = (message: string) => certReason([{ errorCode: "SOMETHING_NEW", message, remediation: "run fly ips" }]);
+    expect(say("Let's Encrypt rate limit exceeded.\n Try later")).toBe("Let's Encrypt rate limit exceeded. Try later");
+    expect(say("Record is missing Fly's account URI")).toBe("Record is missing the certificate service's account URI");
+    expect(say("Point it at x.fly.dev")).toBe("Point it at x.fly.dev"); // a value is left alone
+    expect(certReason([])).toBeNull();
   });
 });

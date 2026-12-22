@@ -50,7 +50,7 @@ export async function agePod(slug: string, hours: number): Promise<void> {
 
 /** A pod's custom domain as the gateway's poller leaves it an hour after a failed DNS check: old + in
  *  `error` with the reason (the e2e stack runs no poller; the transition itself is a control-plane test). */
-export async function failPodDomain(slug: string, error: string): Promise<void> {
+export async function failPodDomain(slug: string, error: string, status: "error" | "verifying" = "error"): Promise<void> {
   const { Client } = await import("pg");
   const { readFileSync } = await import("node:fs");
   const path = await import("node:path");
@@ -59,7 +59,7 @@ export async function failPodDomain(slug: string, error: string): Promise<void> 
   const c = new Client({ connectionString: state.dbUrl });
   await c.connect();
   try {
-    await c.query(`UPDATE custom_domains SET status = 'error', error = $2, created_at = now() - interval '2 hours' WHERE pod_id = $1`, [slug, error]);
+    await c.query(`UPDATE custom_domains SET status = $3, error = $2, created_at = now() - interval '2 hours' WHERE pod_id = $1`, [slug, error, status]);
   } finally {
     await c.end();
   }

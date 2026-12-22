@@ -69,7 +69,7 @@ export default function CustomDomainRow({
               <span className={`rounded-md px-1.5 py-0.5 text-[11px] font-semibold ${STATUS[domain.status]?.tagCls ?? ""}`}>
                 {STATUS[domain.status]?.tag ?? domain.status}
               </span>
-              <span className="w-full text-muted-foreground sm:w-auto">{(domain.status === "error" && domain.error) || STATUS[domain.status]?.desc}</span>
+              <span className="w-full text-muted-foreground sm:w-auto">{((domain.status === "error" || domain.status === "verifying") && domain.error) || STATUS[domain.status]?.desc}</span>
             </div>
           ) : (
             <div className="text-[12.5px] text-muted-foreground">
