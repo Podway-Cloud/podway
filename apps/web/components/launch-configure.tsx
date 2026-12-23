@@ -1,6 +1,6 @@
 "use client";
 
-import { FREE_POD_TAKEN } from "@/lib/pod-copy";
+import { FREE_POD_REFUSALS, FREE_POD_TAKEN } from "@/lib/pod-copy";
 import { useEffect, useRef, useState, useTransition } from "react";
 import { track } from "@/lib/track";
 import { claimAutoCreate } from "@/lib/autostart";
@@ -31,6 +31,8 @@ import type { DeclaredSecret } from "@/lib/environments";
 import type { EnvPair } from "@/lib/env-paste";
 import { sendGaEvent } from "@/lib/ga-events";
 
+/** sessionStorage: the last free-pod refusal this tab saw. */
+const REFUSED_KEY = "podway:free-pod-refused";
 const KEY_RE = /^[A-Z][A-Z0-9_]*$/;
 
 // SHELVED: api-key auth mode works headless but the interactive TUI won't run cleanly on
@@ -176,6 +178,26 @@ export default function LaunchConfigure({
   const router = useRouter();
   const [pending, start] = useTransition();
   const [error, setError] = useState<string | null>(null);
+  // A refused free pod: kept for this tab, so the next app does not offer "Create my free pod" again (one person
+  // pressed it 8 times on 4 apps, 2026-12-23). "Try again" clears it, e.g. after support helped.
+  const refused = error !== null && FREE_POD_REFUSALS.includes(error);
+  useEffect(() => {
+    try {
+      const saved = sessionStorage.getItem(REFUSED_KEY);
+      if (freeMode && !signInHref && saved && FREE_POD_REFUSALS.includes(saved)) setError(saved);
+    } catch {
+      /* no storage: the button shows, and the server refuses again */
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  const rememberRefusal = (message: string | null) => {
+    try {
+      if (message) sessionStorage.setItem(REFUSED_KEY, message);
+      else sessionStorage.removeItem(REFUSED_KEY);
+    } catch {
+      /* best-effort */
+    }
+  };
   const [name, setName] = useState(initialName ?? "");
   const nameRef = useRef<HTMLInputElement>(null);
   const didAutofocus = useRef(false);
@@ -438,6 +460,7 @@ export default function LaunchConfigure({
       });
       if ("error" in r) {
         setError(r.error);
+        if (FREE_POD_REFUSALS.includes(r.error)) rememberRefusal(r.error);
         return;
       }
       if (r.reused) track("autostart_duplicate_blocked", { env });
@@ -759,7 +782,7 @@ export default function LaunchConfigure({
         </details>
 
         <div className="flex flex-col gap-3 pt-1">
-          {freePod && !needsCard && <p className="text-[13px] font-medium text-success">{freeLabel}</p>}
+          {freePod && !needsCard && !refused && <p className="text-[13px] font-medium text-success">{freeLabel}</p>}
           {freePod && needsCard && (
             <div className="flex flex-col gap-1" data-testid="card-for-free-pod">
               <p className="text-[13px] font-medium text-success">{CARD_FOR_FREE_POD}</p>
@@ -822,7 +845,13 @@ export default function LaunchConfigure({
                 {credit > 0 ? ` Your $${credit % 1 === 0 ? credit : credit.toFixed(2)} credit is used first.` : ""}
               </p>
             )}
-          {error && <p className="text-sm text-destructive">{error}</p>}
+          {refused ? (
+            <div role="alert" data-testid="free-pod-refused" className="rounded-lg border border-border bg-white/[0.02] px-3.5 py-3 text-sm">
+              {error}
+            </div>
+          ) : (
+            error && <p className="text-sm text-destructive">{error}</p>
+          )}
           {/* A missing public link needs no line here: the link field already says what to do. */}
           {!launchable && !error && !(publicRepo && !repoPicked) && (ramFit || quotaHint || !requiredFilled || !keyProvided) && (
             <p className="text-[13px] text-muted-foreground">
@@ -836,9 +865,27 @@ export default function LaunchConfigure({
             </p>
           )}
           <div className="flex flex-col gap-2">
-            <Button className="w-full sm:w-fit" onClick={submit} disabled={!launchable}>
-              {signInHref ? "Sign in and create" : freeMode && freePod ? "Create my free pod" : "Create my pod"}
-            </Button>
+            {refused ? (
+              <div className="flex flex-wrap items-center gap-3">
+                <Button variant="outline" className="w-full sm:w-fit" onClick={() => openSupportChat(`I could not create a free pod. The page said: "${error}"`)}>
+                  Contact support
+                </Button>
+                <button
+                  type="button"
+                  className="text-[13px] text-muted-foreground underline underline-offset-2 hover:text-foreground"
+                  onClick={() => {
+                    rememberRefusal(null);
+                    setError(null);
+                  }}
+                >
+                  Try again
+                </button>
+              </div>
+            ) : (
+              <Button className="w-full sm:w-fit" onClick={submit} disabled={!launchable}>
+                {signInHref ? "Sign in and create" : freeMode && freePod ? "Create my free pod" : "Create my pod"}
+              </Button>
+            )}
             {nextSteps}
             {signInHref && (
               <p className="text-[12.5px] text-muted-foreground">

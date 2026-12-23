@@ -37,6 +37,10 @@ export const FREE_POD_HELD =
   "We're checking new accounts by hand right now. Your pod will start once we've had a look — usually within a few hours.";
 export const FREE_POD_ACCOUNT_BLOCKED = "Free pods aren't available for this account yet. Contact support and we'll help.";
 
+/** The launch answers that pressing Create again cannot change: the wizard shows support in place of the button.
+ * ("At capacity" is not one: it can work a minute later.) */
+export const FREE_POD_REFUSALS: readonly string[] = [FREE_POD_ACCOUNT_BLOCKED, FREE_POD_NETWORK_TAKEN, FREE_POD_HELD];
+
 /** The bulk update's result line, under the button (owner, 2026-11-12): what started, and — by name — each
  * pod the owner confirmed that did NOT start, with why. Short: ≤ 2 lines on a phone. */
 export function bulkResultLine(started: number, skipped: { name: string; reason: string }[]): string {

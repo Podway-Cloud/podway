@@ -331,6 +331,11 @@ Shared networks (offices, carrier NAT) can refuse a second real person; support 
 - **WHEN** an account on that network has a card or credit, or a creator or support-restored offer
 - **THEN** its pod is created normally and nothing is recorded for it
 
+#### Scenario: A refused free pod is not offered again in the same tab
+- **WHEN** the launch answers with the network, account or held message
+- **THEN** the create page shows that message with "Contact support" and "Try again" in place of the Create button, also for
+  the next app opened in that tab; "at capacity" keeps the Create button (it can work a minute later)
+
 ### Requirement: No free pod for relay emails or new or inactive GitHub logins
 
 On cloud with billing on (owner, 2026-12-20; a bot farm made 24 GitHub accounts on @duck.com relays from
