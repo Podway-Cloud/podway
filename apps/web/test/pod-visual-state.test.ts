@@ -88,6 +88,17 @@ describe("deriveState reads the classified authState (agent-auth-state) — dash
     const r = run([{ id: "codex", authed: false, authState: { state: "needs-login", reason: "login-exited" } }]);
     expect(r.chip?.label).toBe("Signed out");
   });
+  const unused = { id: "claude-code", authed: false, authState: { state: "needs-login" as const, reason: "login-exited" as const } };
+  it("a Claude nobody ever signed in to (its link ran out) is a first connect, never 'signed out'", () => {
+    const r = run([{ ...unused, expiresAt: null }]);
+    expect(r.chip?.label).toBe("Setup");
+    expect(r.ribbon).not.toMatch(/signed out/);
+    const app = deriveState("running", false, live({ agentStatus: "idle", agentWaitingFor: null, agents: [unused] }), true, null, true);
+    expect(`${app.chip?.label} ${app.activity?.text} ${app.ribbon}`).not.toMatch(/signed out|reconnect/i);
+  });
+  it("a Claude that WAS signed in (it still has an expiry date) keeps the reconnect wording", () => {
+    expect(run([{ ...unused, expiresAt: Date.now() - 1000 }]).chip?.label).toBe("Signed out");
+  });
   it("wrong-mode (setup-token) → needs you, even though a raw mask said authed", () => {
     const r = run([{ id: "claude-code", authed: true, authState: { state: "wrong-mode" } }]);
     expect(r.activity?.text).toBe("Claude — no remote control with this login");

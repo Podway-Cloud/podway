@@ -800,6 +800,11 @@ offer minting a 1-year token. A `wrong-mode` agent SHALL offer only "Sign in wit
   "Claude's login can't use remote control. Sign in again to use it from the Claude app." — never
   "Signed out … about once a month" (test:2, 2026-11-05)
 
+#### Scenario: A Claude nobody ever connected is not "signed out"
+- **WHEN** the pod reports Claude `needs-login` / `login-exited` (its unused login link ran out) with no login expiry
+- **THEN** the dashboard card and the Agents tab say it is not connected yet (optional on an app pod) and offer
+  "Connect Claude", never "signed out" or "reconnect"; a Claude with an expiry date keeps the reconnect wording
+
 ### Requirement: Sign-in success is verified
 Sign-in, reconnect, renew and revert actions SHALL report success only after the pod reports the target
 `authState`. A wizard SHALL close only when the agent is `signed-in`.

@@ -6,20 +6,29 @@
 
 import type { AgentAuthState } from "@podway/shared";
 
-type LiveAgentAuth = { authed: boolean; loginExpired?: boolean; needsReauth?: boolean; authState?: AgentAuthState };
+type LiveAgentAuth = { id?: string; authed: boolean; expiresAt?: number | null; loginExpired?: boolean; needsReauth?: boolean; authState?: AgentAuthState };
+
+/** A Claude nobody ever signed in to: its login link ran out unused, which the pod reports as "login-exited" like
+ * an ended login. A Claude that WAS signed in still has its login's expiry date. Without this, every pod whose owner
+ * skipped Claude said "Claude signed out. This happens about once a month" (45 of 45 checked, 2026-12-23). Codex
+ * reports no expiry, so it cannot be told apart and keeps the reconnect wording. */
+export function claudeNeverSignedIn(a: LiveAgentAuth): boolean {
+  const s = a.authState;
+  return a.id === "claude-code" && s?.state === "needs-login" && s.reason === "login-exited" && a.expiresAt == null && !a.needsReauth && !a.loginExpired;
+}
 
 /** Needs a NEW login (was signed in; expired, rejected, or its login ended). Reads the ONE classified
  * `authState` (agent-auth-state) so the dashboard and the cockpit can never disagree; the raw fields
  * are only the fallback for a response without it. */
 export function agentNeedsReconnect(a: LiveAgentAuth): boolean {
   const s = a.authState;
-  return s ? s.state === "needs-login" && s.reason !== "never" : !!(a.loginExpired || a.needsReauth);
+  return s ? s.state === "needs-login" && s.reason !== "never" && !claudeNeverSignedIn(a) : !!(a.loginExpired || a.needsReauth);
 }
 
 /** Needs a FIRST sign-in, a sign-in in progress, or a subscription sign-in (wrong-mode). */
 export function agentNeedsSignin(a: LiveAgentAuth): boolean {
   const s = a.authState;
-  if (s) return s.state === "login-pending" || s.state === "wrong-mode" || (s.state === "needs-login" && s.reason === "never");
+  if (s) return s.state === "login-pending" || s.state === "wrong-mode" || (s.state === "needs-login" && s.reason === "never") || claudeNeverSignedIn(a);
   return !a.authed && !a.loginExpired && !a.needsReauth;
 }
 

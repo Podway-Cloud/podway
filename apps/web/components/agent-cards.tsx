@@ -1,5 +1,6 @@
 "use client";
 
+import { claudeNeverSignedIn } from "@/lib/pod-visual-state";
 import { useEffect, useRef, useState } from "react";
 import { AlertCircle, ArrowUpRight, CheckCircle2, Circle, Info, Loader2, RefreshCw, X } from "lucide-react";
 import { AgentLogo } from "@/components/agent-logo";
@@ -367,6 +368,8 @@ export default function AgentCards({
   const card = (id: string) => {
     const st = !running ? "unknown" : stateFor(id);
     const name = label(id);
+    const seen = live?.find((s) => s.id === id);
+    const neverSignedIn = !!seen && claudeNeverSignedIn(seen);
     const orgPlan = id === "codex" ? null : orgPlanRcOff(live?.find((s) => s.id === id));
     // A sign-in/reconnect/restart in progress: one forward-only stepper instead of the raw state, so the row
     // never flips green → yellow → grey on a lagging poll. Storing the advanced op here is idempotent.
@@ -383,7 +386,7 @@ export default function AgentCards({
         ? "warn"
       : st === "starting" || st === "claude-recovering"
         ? "spin"
-        : st === "needs-signin" && optionalSignin && id === "claude-code"
+        : (st === "needs-signin" || neverSignedIn) && optionalSignin && id === "claude-code"
           ? "mute"
         : st === "needs-signin" || st === "login-expired" || st === "needs-subscription-signin"
           ? "warn"
@@ -411,6 +414,8 @@ export default function AgentCards({
       <>Not connected · Optional</>
     ) : st === "needs-signin" ? (
       <>Not signed in yet — open the link and paste the code below.</>
+    ) : st === "login-expired" && neverSignedIn ? (
+      <>{optionalSignin ? "Not connected · Optional" : "Not connected yet"}</>
     ) : st === "login-expired" ? (
       <><span className="text-warning">Sign-in expired</span> — reconnect to keep {name} working.</>
     ) : st === "needs-subscription-signin" ? (
@@ -466,7 +471,7 @@ export default function AgentCards({
     ) : st === "login-expired" ? (
       // The login is already dead, so the wizard needs no confirm (§5.1).
       <Button size="sm" variant="outline" onClick={() => onSignin(id, "reconnect")}>
-        Reconnect {name}
+        {neverSignedIn ? "Connect" : "Reconnect"} {name}
       </Button>
     ) : st === "claude-down" || (orgPlan && (st === "claude-ready" || st === "claude-rc-unknown")) ? (
       <Button size="sm" variant="outline" disabled={restoringFor !== null} onClick={() => doRestoreRc(id)}>
