@@ -1,6 +1,6 @@
 import "server-only";
 
-import { notifyOps } from "@podway/auth";
+import { notifyOps, turnstileSiteKey } from "@podway/auth";
 import { createAppDb, freePodHolds, user as userTable, session, billingAccounts, and, eq, gt, inArray } from "@podway/db";
 import { createLogger } from "@podway/shared/log";
 import { networkHash, RELAY_EMAIL_DOMAINS } from "./free-pod-network";
@@ -31,10 +31,35 @@ export const RISK_WEIGHTS = {
   signupBurst: 1,
   /** The farm's favourite apps. */
   favoriteApp: 1,
+  /**
+   * The sign-in bot check (Turnstile) at sign-up failed, or the browser never sent a token. Never a hold on its
+   * own: ad blockers and slow networks do this to real people. 3 = it holds with any one 2-point signal, or with two
+   * 1-point ones, but not with a single 1-point one: a sign-up wave or a popular app says nothing about the person.
+   * 13-18 Dec prod launches: at 3, 25 of 65 would be held if the check were missing for everyone; at 4, 45 of 65.
+   */
+  botCheckFailed: 3,
+  botCheckMissing: 3,
 } as const;
 export const RISK_THRESHOLD = 5;
 
 export type RiskSignal = keyof typeof RISK_WEIGHTS;
+
+/** Plain words for the ops alert and the admin page. */
+const SIGNAL_TEXT: Record<RiskSignal, string> = {
+  generatedName: "name looks generated",
+  privateMail: "private or relay email",
+  youngGithub: "GitHub login under 90 days old",
+  noFollowers: "GitHub login has 0 followers",
+  sameNetwork: "another sign-up from the same network that day",
+  signupBurst: "5 or more sign-ups that hour",
+  favoriteApp: "an app the bot farm likes",
+  botCheckFailed: "failed the bot check at sign-up",
+  botCheckMissing: "bot check did not finish at sign-up",
+};
+
+export function explainSignals(signals: Record<string, number>): string {
+  return Object.entries(signals).map(([k, v]) => `${SIGNAL_TEXT[k as RiskSignal] ?? k} +${v}`).join(", ");
+}
 
 const GENERATED_NAME = /^[a-z]+\d{2,4}$/;
 const PRIVATE_MAIL = [...RELAY_EMAIL_DOMAINS, "proton.me", "protonmail.com", "protonmail.ch", "pm.me", "tuta.io", "tutanota.com", "tutanota.de", "tutamail.com", "aliasvault.net"];
@@ -51,6 +76,8 @@ export interface RiskInput {
   networkSignups: number;
   /** No-card sign-ups in the last hour. */
   recentSignups: number;
+  /** user.signupBotCheck; null = not checked, "unknown" = Cloudflare could not say. Neither counts. */
+  botCheck?: string | null;
   now?: number;
 }
 
@@ -66,6 +93,8 @@ export function riskScore(i: RiskInput): { score: number; signals: Partial<Recor
     sameNetwork: i.networkSignups >= 2,
     signupBurst: i.recentSignups >= 5,
     favoriteApp: FAVORITE_APPS.has(i.environmentName),
+    botCheckFailed: i.botCheck === "failed",
+    botCheckMissing: i.botCheck === "missing",
   };
   const signals: Partial<Record<RiskSignal, number>> = {};
   for (const k of Object.keys(fired) as RiskSignal[]) if (fired[k]) signals[k] = RISK_WEIGHTS[k];
@@ -94,7 +123,7 @@ export async function freePodHold(
   if (holds.some((h) => h.status === "held")) return "held";
 
   const [me] = await db
-    .select({ name: userTable.name, githubCreatedAt: userTable.githubCreatedAt, githubFollowers: userTable.githubFollowers })
+    .select({ name: userTable.name, githubCreatedAt: userTable.githubCreatedAt, githubFollowers: userTable.githubFollowers, botCheck: userTable.signupBotCheck })
     .from(userTable)
     .where(eq(userTable.id, u.id));
   const now = Date.now();
@@ -125,6 +154,9 @@ export async function freePodHold(
     environmentName,
     networkSignups,
     recentSignups: hourUsers.filter((h) => !h.hasCard).length,
+    // Only counted, not scored, until PODWAY_BOT_CHECK_SCORES=1 (owner, 2026-12-23: 3 days of numbers first; the share
+    // of real people whose check goes "missing" is unknown). Switching the check off (no keys) also drops it.
+    botCheck: process.env.PODWAY_BOT_CHECK_SCORES === "1" && turnstileSiteKey() ? me?.botCheck : null,
     now,
   });
   log.info("free_pod_risk", { userId: u.id, score: risk.score, signals: risk.signals, held: risk.held });
@@ -132,9 +164,8 @@ export async function freePodHold(
 
   await db.insert(freePodHolds).values({ userId: u.id, environmentName, config, ipHash: hash, score: risk.score, signals: risk.signals });
   const base = process.env.BETTER_AUTH_URL ?? "https://podway.io";
-  const why = Object.entries(risk.signals).map(([k, v]) => `${k} +${v}`).join(", ");
   await notifyOps(
-    `🛑 Free pod held (score ${risk.score}/${RISK_THRESHOLD})\n${me?.name ?? "?"} <${u.email}>\napp: ${environmentName}\n${why}\nApprove or deny: ${base}/admin/users/${u.id}`,
+    `🛑 Free pod held (score ${risk.score}/${RISK_THRESHOLD})\n${me?.name ?? "?"} <${u.email}>\napp: ${environmentName}\n${explainSignals(risk.signals)}\nApprove or deny: ${base}/admin/users/${u.id}`,
     {
       token: process.env.TELEGRAM_OPS_BOT_TOKEN ?? process.env.TELEGRAM_BOT_TOKEN,
       chatId: process.env.TELEGRAM_OPS_CHAT_ID ?? process.env.TELEGRAM_CHAT_ID,

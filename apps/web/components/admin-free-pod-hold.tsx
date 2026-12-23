@@ -9,12 +9,13 @@ export default function AdminFreePodHold({
   holdId,
   app,
   score,
-  signals,
+  why,
 }: {
   holdId: number;
   app: string;
   score: number;
-  signals: Record<string, number>;
+  /** The signals in plain words (explainSignals). */
+  why: string;
 }) {
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [pending, start] = useTransition();
@@ -27,7 +28,7 @@ export default function AdminFreePodHold({
     <div className="flex flex-col gap-2 text-[13px]" data-testid="free-pod-hold">
       <p>
         <span className="font-mono">{app}</span> · score {score}:{" "}
-        <span className="text-muted-foreground">{Object.entries(signals).map(([k, v]) => `${k} +${v}`).join(", ")}</span>
+        <span className="text-muted-foreground">{why}</span>
       </p>
       <div className="flex items-center gap-2">
         <Button variant="outline" className="border-success/40 text-success hover:bg-success/10" disabled={pending || msg?.ok} onClick={() => decide(true)}>

@@ -51,9 +51,8 @@ if printf '%s' "$body" | grep -qi 'INVALID_ORIGIN'; then
 elif printf '%s' "$body" | grep -q 'INVALID_ERROR_CALLBACK_URL'; then
   pass "social sign-in passes the origin + callback check (no OAuth state written)"
 elif printf '%s' "$body" | grep -q 'MISSING_RESPONSE'; then
-  # Turnstile is on (TURNSTILE_* set, 2026-12-20): the captcha check runs first and refuses a tokenless call,
-  # so the origin check can't be reached from here. That refusal is the expected, healthy answer.
-  pass "social sign-in refuses a call with no Turnstile token (bot check active; no OAuth state written)"
+  # Turnstile is a signal, never a gate (2026-12-23): a sign-in without a token must go through.
+  bad "social sign-in refuses a call with no Turnstile token (the bot check must never block sign-in)"
 else
   bad "social sign-in gave an unexpected answer: $(printf '%s' "$body" | head -c 120)"
 fi

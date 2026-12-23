@@ -16,7 +16,8 @@ afterAll(() => rmSync(dir, { recursive: true, force: true }));
 const notifyOps = vi.fn(async (_t: string, _d?: unknown) => undefined);
 const requireAdmin = vi.fn(async () => ({ id: "admin", email: "admin@example.com" }));
 const launchPod = vi.fn(async (_u: string, _e: string, _o: Record<string, unknown>) => ({ id: "pod-1" }));
-vi.mock("@podway/auth", () => ({ notifyOps: (t: string, d?: unknown) => notifyOps(t, d) }));
+const turnstileSiteKey = vi.fn((): string | null => "site");
+vi.mock("@podway/auth", () => ({ notifyOps: (t: string, d?: unknown) => notifyOps(t, d), turnstileSiteKey: () => turnstileSiteKey() }));
 vi.mock("@/lib/access", () => ({ requireAdmin: () => requireAdmin() }));
 vi.mock("@/lib/pod-service", () => ({ getPodService: () => ({ launchPod }), getBillingService: () => ({}) }));
 vi.mock("@/lib/account-limits", () => ({ accountRamCapGb: async () => 2 }));
@@ -49,6 +50,32 @@ describe("riskScore", () => {
     const r = riskScore({ ...REAL, name: "tovivi687", githubFollowers: 0, environmentName: "n8n", networkSignups: 2, recentSignups: 5, now: NOW });
     expect(r.signals).toMatchObject({ generatedName: 2, noFollowers: 1, sameNetwork: 2, signupBurst: 1 });
     expect(r.score).toBeGreaterThanOrEqual(RISK_THRESHOLD);
+  });
+
+  // The bot check is a hint (owner, 2026-12-23): alone it never holds; with one more 2-point signal it does.
+  const quiet = { ...REAL, environmentName: "n8n", networkSignups: 1, recentSignups: 1, now: NOW };
+  const TWO_POINT = {
+    generatedName: { name: "tovivi687" },
+    privateMail: { email: "jane@proton.me" },
+    youngGithub: { githubCreatedAt: new Date(NOW - 41 * DAY) },
+    sameNetwork: { networkSignups: 2 },
+  };
+  const ONE_POINT = { noFollowers: { githubFollowers: 0 }, signupBurst: { recentSignups: 9 }, favoriteApp: { environmentName: "open-webui" } };
+
+  it.each(["failed", "missing"])("bot check %s: not held alone, held with one 2-point or two 1-point signals", async (botCheck) => {
+    const { riskScore } = await import("@/lib/free-pod-risk");
+    expect(riskScore({ ...quiet, botCheck })).toMatchObject({ score: 3, held: false });
+    for (const [k, v] of Object.entries(TWO_POINT)) {
+      expect(riskScore({ ...quiet, ...v }).held, k).toBe(false);
+      expect(riskScore({ ...quiet, ...v, botCheck }).held, `${k} + ${botCheck}`).toBe(true);
+    }
+    for (const [k, v] of Object.entries(ONE_POINT)) expect(riskScore({ ...quiet, ...v, botCheck }).held, `${k} + ${botCheck}`).toBe(false);
+    expect(riskScore({ ...quiet, ...ONE_POINT.noFollowers, ...ONE_POINT.favoriteApp, botCheck }).held).toBe(true);
+  });
+
+  it.each(["passed", "unknown", null, undefined])("bot check %s adds nothing", async (botCheck) => {
+    const { riskScore } = await import("@/lib/free-pod-risk");
+    expect(riskScore({ ...quiet, botCheck })).toMatchObject({ score: 0, signals: {} });
   });
 });
 
@@ -83,6 +110,25 @@ describe("freePodHold + admin decision", () => {
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ userId: "farm", environmentName: "open-webui", status: "held", config: cfg });
     expect(JSON.stringify(rows)).not.toContain("203.0.113.7");
+  }, 60_000);
+
+  it("a missing bot check tips one weak signal into a hold, in plain words; switched off, it does not count", async () => {
+    const { db, app, risk } = await setup();
+    await app.insert(db.user).values([
+      { id: "tipped", ...REAL, name: "tovivi687", email: "tovivi@gmail.com", signupBotCheck: "missing" },
+      { id: "alone", ...REAL, email: "jane2@gmail.com", signupBotCheck: "missing" },
+    ]);
+    // Count-only launch: the outcome is stored, but holds nothing until the switch is set.
+    expect(await risk.freePodHold({ id: "tipped", email: "tovivi@gmail.com" }, "n8n", {}, "203.0.113.8")).toBeNull();
+    vi.stubEnv("PODWAY_BOT_CHECK_SCORES", "1");
+    turnstileSiteKey.mockReturnValueOnce(null);
+    expect(await risk.freePodHold({ id: "tipped", email: "tovivi@gmail.com" }, "n8n", {}, "203.0.113.8")).toBeNull();
+    expect(await risk.freePodHold({ id: "alone", email: "jane2@gmail.com" }, "n8n", {}, "203.0.113.9")).toBeNull();
+    expect(await risk.freePodHold({ id: "tipped", email: "tovivi@gmail.com" }, "n8n", {}, "203.0.113.8")).toBe("held");
+    expect(notifyOps.mock.calls[0]![0]).toContain("name looks generated +2, bot check did not finish at sign-up +3");
+    const hold = await risk.openFreePodHold("tipped");
+    expect(risk.explainSignals(hold!.signals)).toContain("bot check did not finish at sign-up +3");
+    vi.unstubAllEnvs();
   }, 60_000);
 
   it("counts sign-ups from the same network (sessions, hashed) and the last hour's no-card sign-ups", async () => {

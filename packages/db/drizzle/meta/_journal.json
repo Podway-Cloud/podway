@@ -687,6 +687,13 @@
       "when": 1792000025000,
       "tag": "0097_free_pod_holds",
       "breakpoints": true
+    },
+    {
+      "idx": 98,
+      "version": "7",
+      "when": 1792000026000,
+      "tag": "0098_user_signup_bot_check",
+      "breakpoints": true
     }
   ]
 }

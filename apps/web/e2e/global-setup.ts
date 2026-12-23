@@ -181,6 +181,12 @@ export default async function globalSetup(): Promise<void> {
     ]),
     NEXT_PUBLIC_GATEWAY_URL: stack.gatewayUrl,
     ADMIN_EMAILS,
+    // The sign-in bot check is ON with Cloudflare's published always-pass (invisible) test keys, and a dummy GitHub
+    // client lets "Continue with GitHub" start; signin-bot-check.spec.ts stubs the script and github.com.
+    TURNSTILE_SITE_KEY: "1x00000000000000000000BB",
+    TURNSTILE_SECRET_KEY: "1x0000000000000000000000000000000AA",
+    GITHUB_CLIENT_ID: "e2e-github",
+    GITHUB_CLIENT_SECRET: "e2e-github-secret",
     // Support chat (support-chat.spec.ts routes the SDK to a stub). Overridable to point a local run at a
     // real Chatwoot for screenshots.
     CHATWOOT_URL: process.env.CHATWOOT_URL ?? "https://chatwoot.e2e.invalid",

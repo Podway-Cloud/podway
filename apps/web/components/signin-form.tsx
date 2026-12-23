@@ -41,7 +41,7 @@ export default function SignInForm({
   hasGoogle?: boolean;
   /** Passkey sign-in is enabled on this install (isPasskeyEnabled): offer "Sign in with a passkey". */
   passkey?: boolean;
-  /** Cloud: Cloudflare Turnstile's public site key (turnstileSiteKey); unset ⇒ no challenge. */
+  /** Cloud: Cloudflare Turnstile's public site key (turnstileSiteKey); unset ⇒ no bot check. */
   turnstileSiteKey?: string;
   /** Cloud: one line naming the app the visitor is setting up (from `next`), e.g. "free during early access". */
   setupNote?: string;
@@ -75,7 +75,7 @@ function GoogleIcon() {
 
 /** "Sign in with a passkey" (passkey-signin). Only for an existing account: a first-time visitor signs up
  * with GitHub/Google and adds a passkey in Settings. A cancelled browser prompt shows nothing. */
-function PasskeyButton({ next, disabled, getToken }: { next: string; disabled?: boolean; getToken?: () => Promise<string | undefined> }) {
+function PasskeyButton({ next, disabled }: { next: string; disabled?: boolean }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   async function go() {
@@ -84,8 +84,7 @@ function PasskeyButton({ next, disabled, getToken }: { next: string; disabled?: 
     setError(null);
     track("sign_in_initiated", { provider: "passkey" });
     try {
-      const token = await getToken?.();
-      const r = await authClient.signIn.passkey(token ? { fetchOptions: { headers: { "x-captcha-response": token } } } : undefined);
+      const r = await authClient.signIn.passkey();
       if (r?.error) {
         // Browsers report "cancelled" and "no passkey here" the same way (NotAllowedError), so one calm line.
         setError("Passkey sign-in did not finish. No passkey for Podway yet? Use GitHub or Google, then add one in Settings.");
@@ -162,7 +161,7 @@ function CloudForm({ next, hasGoogle, passkey, setupNote, authError, turnstileSi
       </p>
 
       <div className={styles.oauthButtons} aria-busy={Boolean(busy)}>
-        {passkey && <PasskeyButton next={next} disabled={Boolean(busy)} getToken={turnstile.getToken} />}
+        {passkey && <PasskeyButton next={next} disabled={Boolean(busy)} />}
         <button
           className={`${styles.oauthButton} ${styles.oauthGithub}`}
           type="button"
@@ -185,8 +184,8 @@ function CloudForm({ next, hasGoogle, passkey, setupNote, authError, turnstileSi
         )}
       </div>
 
-      {/* Turnstile: empty for most visitors; a checkbox appears here only when Cloudflare wants one. */}
-      {turnstileSiteKey && <div ref={turnstile.slot} data-testid="turnstile" />}
+      {/* The bot check's mount point: never visible or focusable, so it can't change the sign-in. */}
+      {turnstileSiteKey && <div ref={turnstile.slot} className="absolute h-0 w-0 overflow-hidden" aria-hidden inert data-testid="turnstile" />}
       <p className={styles.error} aria-live="polite">{error}</p>
 
       <p className={styles.footnote}>
