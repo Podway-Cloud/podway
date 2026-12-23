@@ -359,13 +359,15 @@ async function main(): Promise<void> {
         token: edgeDnsToken,
         base: process.env.PODWAY_PREVIEW_BASE!,
         boxes: parseEdgeBoxes(process.env.PODWAY_EDGE_BOXES),
-        // + each relay-tunnel box's own name (edge-<box>), through the same cert gate as pod names.
+        budget: Number(process.env.PODWAY_EDGE_DNS_BUDGET) || undefined,
+        // Each relay-tunnel box's own name (edge-<box>) first, through the same cert gate as pod names; then the
+        // pods that run. A suspended pod needs no record: Fly answers for it, and its record is back a pass after it wakes.
         pods: async () => [
-          ...(await db.select({ id: pods.id, provider: pods.provider }).from(pods)),
           ...tunnelBoxes.map((b) => ({ id: `edge-${b}`, provider: b })),
+          ...(await db.select({ id: pods.id, provider: pods.provider }).from(pods).where(inArray(pods.status, ["running", "waking", "provisioning"])).orderBy(pods.createdAt)),
         ],
       })
-        .then((r) => (r.created.length || r.updated.length || r.deleted.length || r.gated.length) && console.log("edge_dns_sync", JSON.stringify(r)))
+        .then((r) => (r.created.length || r.updated.length || r.deleted.length || r.gated.length || r.overBudget) && console.log("edge_dns_sync", JSON.stringify(r)))
         .catch((e) => console.error("edge_dns_sync_failed", e))
         .finally(() => (syncing = false));
     };

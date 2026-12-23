@@ -192,7 +192,10 @@ database credential and no `BETTER_AUTH_SECRET`: it asks the Fly gateway (`/edge
 with a bearer derived per box from the secret, and the gateway SHALL answer only about pods whose
 provider is that box. A pod's name SHALL resolve to its box only while the box is listed in
 `PODWAY_EDGE_BOXES` (an A record kept by the gateway's DNS sync, touching only records it created);
-otherwise the `*.<preview base>` wildcard keeps routing it to the Fly gateway. The sync SHALL publish a pod's name only while the box serves, for that name, a publicly trusted certificate valid for 7+ more days (checked by a TLS handshake every pass), and SHALL delete a published name that fails the check. The edge SHALL request a
+otherwise the `*.<preview base>` wildcard keeps routing it to the Fly gateway. Only running, waking and provisioning pods get a
+record (Fly answers for the rest). The zone has a record limit (200 on Cloudflare's Free plan, which also holds the
+certificates' short-lived TXT records), so a pass SHALL delete before it creates and SHALL stop creating at a budget
+(180, `PODWAY_EDGE_DNS_BUDGET`), box edge names first; a pod over it stays on Fly. The sync SHALL publish a pod's name only while the box serves, for that name, a publicly trusted certificate valid for 7+ more days (checked by a TLS handshake every pass), and SHALL delete a published name that fails the check. The edge SHALL request a
 certificate for a custom domain only when the authority routes that host to a pod on the box.
 
 #### Scenario: A box only learns about its own pods

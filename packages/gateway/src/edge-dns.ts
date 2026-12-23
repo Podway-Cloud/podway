@@ -4,10 +4,18 @@
  * gateway — so every pod without a record (other boxes, edge off, a record deleted) is served by Fly as
  * before. One idempotent sync covers launch, move and delete; removing a box from the live list deletes
  * its records on the next pass (the rollback). Only records carrying OUR comment are ever touched.
+ *
+ * The zone has a record limit (200 on Cloudflare's Free plan). It filled up on 2026-12-20: every pass failed on its
+ * first create, so the deletes after it never ran, new pods stayed on Fly, and Caddy could not add the TXT records
+ * its certificates need. So: delete first, only running pods get a record, and stop creating at RECORD_BUDGET.
  */
 import tls from "node:tls";
 
 export const EDGE_DNS_COMMENT = "podway-edge";
+
+/** Records we may hold; the rest of the 200 is for the zone's own records and Caddy's short-lived ACME TXT ones.
+ * A pod over it is served by Fly, as before. Raise it with the Cloudflare plan (PODWAY_EDGE_DNS_BUDGET). */
+export const RECORD_BUDGET = 180;
 
 /** A served certificate is good enough to route visitors to: trusted by the public roots (a staging or
  * self-signed cert is not) and valid for at least 7 more days. Pure, for tests. */
@@ -41,6 +49,8 @@ export interface EdgeDnsDeps {
   base: string;
   /** Live edge boxes: provider name → the box's public IPv4. */
   boxes: Record<string, string>;
+  /** Most records to hold (default RECORD_BUDGET). Names earlier in `pods()` win. */
+  budget?: number;
   pods: () => Promise<{ id: string; provider: string }[]>;
   fetch?: typeof fetch;
   /** Safety gate: may visitors of `host` be sent to `ip`? Default tlsCertOk. A name is published only
@@ -67,7 +77,7 @@ export function parseEdgeBoxes(raw: string | undefined): Record<string, string> 
 
 export async function syncEdgeDns(
   d: EdgeDnsDeps,
-): Promise<{ created: string[]; updated: string[]; deleted: string[]; gated: string[] }> {
+): Promise<{ created: string[]; updated: string[]; deleted: string[]; gated: string[]; overBudget: number }> {
   const f = d.fetch ?? fetch;
   const api = `https://api.cloudflare.com/client/v4/zones/${d.zoneId}/dns_records`;
   const call = async (url: string, init: RequestInit = {}) => {
@@ -108,23 +118,29 @@ export async function syncEdgeDns(
   for (const name of gated) want.delete(name);
   gated.sort();
 
-  const out = { created: [] as string[], updated: [] as string[], deleted: [] as string[], gated };
+  const out = { created: [] as string[], updated: [] as string[], deleted: [] as string[], gated, overBudget: 0 };
   const body = (name: string, content: string) =>
     JSON.stringify({ type: "A", name, content, ttl: 60, proxied: false, comment: EDGE_DNS_COMMENT });
+  for (const [name, r] of ours) {
+    if (want.has(name)) continue;
+    await call(`${api}/${r.id}`, { method: "DELETE" });
+    out.deleted.push(name);
+  }
+  let held = ours.size - out.deleted.length;
   for (const [name, ip] of want) {
     const have = ours.get(name);
     if (!have) {
+      if (held >= (d.budget ?? RECORD_BUDGET)) {
+        out.overBudget++;
+        continue;
+      }
+      held++;
       await call(api, { method: "POST", body: body(name, ip) });
       out.created.push(name);
     } else if (have.content !== ip) {
       await call(`${api}/${have.id}`, { method: "PUT", body: body(name, ip) });
       out.updated.push(name);
     }
-  }
-  for (const [name, r] of ours) {
-    if (want.has(name)) continue;
-    await call(`${api}/${r.id}`, { method: "DELETE" });
-    out.deleted.push(name);
   }
   return out;
 }

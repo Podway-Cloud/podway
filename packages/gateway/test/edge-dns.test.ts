@@ -60,13 +60,33 @@ describe("edge DNS sync", () => {
       fetch: z.fetch,
       probe: pass,
     });
-    expect(r).toEqual({ created: ["new.podway.site"], updated: ["moved.podway.site"], deleted: ["gone.podway.site"], gated: [] });
+    expect(r).toEqual({ created: ["new.podway.site"], updated: ["moved.podway.site"], deleted: ["gone.podway.site"], gated: [], overBudget: 0 });
     expect(z.records().map((x) => `${x.name}=${x.content}`).sort()).toEqual([
       "gw.podway.site=1.1.1.1",
       "moved.podway.site=216.106.184.218",
       "new.podway.site=216.106.184.218",
       "same.podway.site=216.106.184.218",
     ]);
+  });
+
+  // 2026-12-20..23: the zone sat at Cloudflare's 200-record limit. The first create failed, the pass ended there, and
+  // the deletes that would have made room never ran.
+  it("a full zone frees itself: deletes run before creates", async () => {
+    const z = fakeZone([{ id: "1", name: "gone.podway.site", content: "1.2.3.4", comment: EDGE_DNS_COMMENT }]);
+    const full = (async (url: string, init?: RequestInit) =>
+      init?.method === "POST" && z.records().length >= 1
+        ? Response.json({ success: false, errors: [{ code: 81045, message: "Record quota exceeded." }] })
+        : z.fetch(url, init)) as typeof globalThis.fetch;
+    const r = await syncEdgeDns({ zoneId: "z", token: "t", base: "podway.site", boxes: { b: "1.2.3.4" }, pods: async () => [{ id: "new", provider: "b" }], fetch: full, probe: pass });
+    expect(r).toMatchObject({ deleted: ["gone.podway.site"], created: ["new.podway.site"] });
+  });
+
+  it("stops creating at the budget (room for ACME records); earlier names win and nothing published is dropped", async () => {
+    const z = fakeZone([{ id: "1", name: "old.podway.site", content: "1.2.3.4", comment: EDGE_DNS_COMMENT }]);
+    const pods = async () => ["edge-b", "p1", "p2", "old"].map((id) => ({ id, provider: "b" }));
+    const r = await syncEdgeDns({ zoneId: "z", token: "t", base: "podway.site", boxes: { b: "1.2.3.4" }, pods, budget: 2, fetch: z.fetch, probe: pass });
+    expect(r).toMatchObject({ created: ["edge-b.podway.site"], deleted: [], overBudget: 2 });
+    expect(z.records().map((x) => x.name).sort()).toEqual(["edge-b.podway.site", "old.podway.site"]);
   });
 
   it("with no live box, removes every record it made (the rollback)", async () => {
@@ -90,7 +110,7 @@ describe("edge DNS sync", () => {
       probe: async (ip, host) => (probed.push(`${ip} ${host}`), good.has(host)),
     });
     expect(probed.sort()).toEqual(["216.106.184.218 live.podway.site", "216.106.184.218 nocert.podway.site", "216.106.184.218 ok.podway.site"]);
-    expect(r).toEqual({ created: ["ok.podway.site"], updated: [], deleted: ["live.podway.site"], gated: ["live.podway.site", "nocert.podway.site"] });
+    expect(r).toEqual({ created: ["ok.podway.site"], updated: [], deleted: ["live.podway.site"], gated: ["live.podway.site", "nocert.podway.site"], overBudget: 0 });
     expect(z.records().map((x) => x.name)).toEqual(["ok.podway.site"]);
   });
 });
