@@ -1,5 +1,5 @@
 import { test, expect, type Page } from "@playwright/test";
-import { login } from "./helpers";
+import { login, waitForHydrated } from "./helpers";
 
 const SHOTS = process.env.PODWAY_UX_SHOTS ?? "/tmp/ux";
 
@@ -20,10 +20,22 @@ async function virtualAuthenticator(page: Page): Promise<void> {
   });
 }
 
+/** Every track() event of this page's tab, across navigations. */
+async function trackedEvents(page: Page): Promise<{ event: string; props: Record<string, unknown> }[]> {
+  const events: { event: string; props: Record<string, unknown> }[] = [];
+  await page.exposeFunction("__e2eTrack", (d: (typeof events)[number]) => void events.push(d));
+  await page.addInitScript(() =>
+    window.addEventListener("podway:track", (e) => (window as unknown as { __e2eTrack: (d: unknown) => void }).__e2eTrack((e as CustomEvent).detail)),
+  );
+  return events;
+}
+
 test.describe("passkey sign-in (passkey-signin)", () => {
   test("add a passkey in Settings, sign out, sign in with it, then remove it", async ({ page }) => {
     test.setTimeout(150_000);
     await virtualAuthenticator(page);
+    const events = await trackedEvents(page);
+    const results = () => events.filter((e) => e.event === "sign_in_result").map((e) => e.props);
     await login(page, "passkey");
 
     // Settings → Passkeys: add one.
@@ -45,12 +57,27 @@ test.describe("passkey sign-in (passkey-signin)", () => {
     await page.goto("/signin");
     const passkeyButton = page.getByTestId("signin-passkey");
     await expect(passkeyButton).toBeVisible();
-    // It sits ABOVE GitHub (first in the stack).
-    const buttons = page.locator("button");
-    await expect(buttons.first()).toHaveAttribute("data-testid", "signin-passkey");
+    // It sits BELOW GitHub and Google (most visitors have no passkey), and the keyboard reaches it.
+    const social = page.getByRole("button", { name: /^Continue with / }).last(); // Google only where configured
+    expect((await passkeyButton.boundingBox())!.y).toBeGreaterThan((await social.boundingBox())!.y);
+    await social.focus();
+    await page.keyboard.press("Tab");
+    await expect(page.getByRole("button", { name: "Sign in with a passkey" })).toBeFocused();
     await page.screenshot({ path: `${SHOTS}/passkeys-signin-desktop.png`, fullPage: true });
+
+    // The server refuses it (a passkey removed in Settings): the message shows, the event has the server's code.
+    const verify = "**/api/auth/passkey/verify-authentication";
+    await page.route(verify, (r) => r.fulfill({ status: 401, json: { code: "PASSKEY_NOT_FOUND", message: "Passkey not found" } }));
+    await waitForHydrated(passkeyButton);
+    await passkeyButton.click();
+    await expect(page.getByText(/Passkey sign-in did not finish/)).toBeVisible();
+    expect(results()).toEqual([{ result: "error", provider: "passkey", error: "PASSKEY_NOT_FOUND" }]);
+    await page.unroute(verify);
+
     await passkeyButton.click();
     await expect(page).toHaveURL(/\/dashboard/, { timeout: 20_000 });
+    await expect.poll(() => results().at(-1)).toEqual({ result: "ok", provider: "passkey" });
+    expect(results()).toHaveLength(2);
 
     // The sign-in stamped "last used".
     await page.goto("/dashboard/settings/signin");
@@ -71,11 +98,15 @@ test.describe("passkey sign-in (passkey-signin)", () => {
   test("the sign-in page offers a passkey, and a device with none gets a plain message", async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await virtualAuthenticator(page); // an authenticator with NO Podway passkey on it
+    const events = await trackedEvents(page);
     await page.goto("/signin");
     await expect(page.getByTestId("signin-passkey")).toBeVisible();
     await page.screenshot({ path: `${SHOTS}/passkeys-signin-phone.png`, fullPage: true });
     await page.getByTestId("signin-passkey").click();
     await expect(page.getByText(/Passkey sign-in did not finish/)).toBeVisible({ timeout: 20_000 });
     await expect(page).toHaveURL(/\/signin/);
+    expect(events.filter((e) => e.event === "sign_in_result").map((e) => e.props)).toEqual([
+      { result: "error", provider: "passkey", error: "cancelled_or_no_passkey" },
+    ]);
   });
 });

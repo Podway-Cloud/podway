@@ -7,7 +7,7 @@ export default function TermsPage() {
   return (
     <LegalDoc
       title="Terms of Service"
-      updated="November 29, 2026"
+      updated="December 23, 2026"
       intro="The agreement between you and Podway for using the service. Plain language where we can; the bolded clauses are the ones that matter most."
     >
       <h2>1. Agreement to these terms</h2>
@@ -99,7 +99,7 @@ export default function TermsPage() {
 
       <h2>8. Fees</h2>
       <p>
-        {FREE_OFFER} A new account adds a card to start it; the free pod is not charged. Other pods are billed monthly at the prices shown when you create
+        {FREE_OFFER} The free pod is not charged. Other pods are billed monthly at the prices shown when you create
         them, against any credit on your account and then the card you add. If you resize your free pod
         above {FREE_SIZE_LABEL}, it is billed at the full price of its new size; if you also run another
         pod of {FREE_SIZE_LABEL} or smaller, that pod becomes your free one. We&rsquo;ll give notice before

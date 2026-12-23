@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { login, launchPod, pinLandingArm } from "./helpers";
+import { login, launchPod, pinLandingArm, waitForHydrated } from "./helpers";
 
 test.describe("dashboard shell + cards", () => {
   test("create-a-pod page shows the marketplace gallery", async ({ page }) => {
@@ -18,6 +18,32 @@ test.describe("dashboard shell + cards", () => {
     // Switching to Apps reveals an app launch.
     await page.getByRole("tab", { name: "Apps" }).click();
     await expect(page.getByRole("link", { name: /^Launch / }).first()).toBeVisible();
+  });
+
+  // 23 rage-clicks on "Apps" in 14 days (2026-12-23): the tab waited for the server to render the page again.
+  test("the Apps tab opens at once, with no server round trip, and Back returns to it", async ({ page }) => {
+    await login(page, "approved");
+    await page.goto("/dashboard/create?all=1");
+    const apps = page.getByRole("tab", { name: "Apps" });
+    await waitForHydrated(apps);
+    // A server that never answers: the tab must not need it.
+    const blocked: string[] = [];
+    const isCreate = (u: URL) => u.pathname === "/dashboard/create";
+    await page.route(isCreate, (r) => void blocked.push(r.request().url()));
+    await apps.click();
+    await expect(page.getByRole("searchbox", { name: "Search apps" })).toBeVisible({ timeout: 2_000 });
+    await expect(page).toHaveURL(/\?all=1&tab=apps$/);
+    await page.getByRole("tab", { name: "Workspaces" }).click();
+    await expect(page.getByRole("link", { name: /^Launch / }).first()).toBeVisible({ timeout: 2_000 });
+    await expect(page).toHaveURL(/\?all=1$/);
+    await apps.click();
+    expect(blocked).toEqual([]);
+    await page.unroute(isCreate);
+
+    await page.getByRole("link", { name: /^Launch / }).first().click();
+    await expect(page).toHaveURL(/\/dashboard\/pods\/new\?env=/);
+    await page.goBack();
+    await expect(apps).toHaveAttribute("aria-selected", "true");
   });
 
   test("clicking an app's NAME launches it; only the arrow opens the app's site", async ({ page }) => {

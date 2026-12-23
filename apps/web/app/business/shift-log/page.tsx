@@ -21,7 +21,7 @@ export const metadata: Metadata = {
   title: { absolute: `Podway: ${title}` },
   description,
   alternates: { canonical: url },
-  openGraph: { title: `Podway: ${title}`, description, url, siteName: "Podway", type: "website" },
+  openGraph: { title: `Podway: ${title}`, description, url, siteName: "Podway", type: "website", images: ["/opengraph-image.png"] },
 };
 
 const SHIFT_DATE = "Sunday 25 to Monday 26 October 2026";

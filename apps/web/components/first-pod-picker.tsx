@@ -66,7 +66,7 @@ export default async function FirstPodPicker() {
             </section>
           )}
           <Link
-            href="/dashboard/create?all=1"
+            href="/dashboard/create?all=1&tab=apps"
             data-choice="catalog"
             className="inline-flex w-fit items-center gap-1.5 text-sm text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
           >

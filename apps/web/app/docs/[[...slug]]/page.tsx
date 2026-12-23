@@ -52,6 +52,7 @@ export async function generateMetadata({ params }: PageProps): Promise<Metadata>
       description: page.data.description,
       url: canonical,
       type: "article",
+      images: ["/opengraph-image.png"], // a page openGraph replaces the root one, picture included
     },
   };
 }

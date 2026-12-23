@@ -147,11 +147,32 @@
 .oauthGithub { border: 1px solid #30363d; background: #1f2328; color: #fff; }
 .oauthGithub:hover:not(:disabled) { background: #2c333a; transform: translateY(-1px); }
 /* Google — white surface, multicolour G, dark text (Google button guidance). */
-/* Passkey (passkey-signin): the page's own blue, first in the stack. */
-.oauthPasskey { border: 1px solid var(--auth-blue); background: var(--auth-blue); color: #fff; }
-.oauthPasskey:hover:not(:disabled) { filter: brightness(1.08); transform: translateY(-1px); }
 .oauthGoogle { border: 1px solid #dadce0; background: #fff; color: #1f1f1f; }
 .oauthGoogle:hover:not(:disabled) { background: #f7f8f8; border-color: #cfd3d9; transform: translateY(-1px); }
+
+/* Passkey (passkey-signin): a quiet text link under the main buttons, still a full-height tap target. */
+.passkeyLink {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: fit-content;
+  min-height: 44px;
+  margin: 8px auto 0;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--auth-muted);
+  cursor: pointer;
+  font: inherit;
+  font-size: 14px;
+}
+.passkeyLink span { text-decoration: underline; text-underline-offset: 3px; }
+.passkeyLink svg { width: 15px; height: 15px; flex: none; }
+.passkeyLink:hover:not(:disabled) { color: var(--auth-text); }
+.passkeyLink:disabled { cursor: wait; opacity: 0.72; }
+.passkeyLink:focus-visible { outline: 3px solid #91adff; outline-offset: 1px; }
+.passkeyError { color: #f08f87; font-size: 14px; line-height: 1.5; }
 
 /* OSS owner form (self-host-auth-gate) */
 .field { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; text-align: left; }

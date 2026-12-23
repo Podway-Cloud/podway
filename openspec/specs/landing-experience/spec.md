@@ -393,7 +393,9 @@ page in search indexes. Public discovery URLs, canonical URLs, and structured-da
 use `https://podway.io`; the retired application origin SHALL NOT be published as the canonical site.
 Organization and software-application structured data SHALL be scoped to the public acquisition and
 self-host landings rather than inherited by authenticated or internal application routes. Both
-landings SHALL provide explicit Open Graph and Twitter images for link previews.
+landings SHALL provide explicit Open Graph and Twitter images for link previews. Every page in the sitemap SHALL
+publish an `og:image`; a page with its own `openGraph` object must name one, because that object replaces the
+root layout's, picture included (#991, `e2e/og-image.spec.ts`).
 
 #### Scenario: Canonical landing metadata is rendered
 - **GIVEN** a crawler or link preview requests `/`
@@ -534,7 +536,8 @@ same kind of button. Below the hero SHALL come real owner requests, each quoted 
 source, then a box whose placeholder text animates through those requests. The placeholder SHALL never
 change the box's value or show an agreement. The agreement SHALL stay hidden until the visitor presses
 "Write my agreement" with text in the box; with an empty box the button SHALL only move the cursor to the
-box. Enter SHALL make a new line. "Use this" on a request SHALL put it in the box, log
+box. One short line by the box SHALL say that we keep the text for 90 days and send it to an AI service, with a
+link to the Privacy Policy; the box's accessible description SHALL include it. Enter SHALL make a new line. "Use this" on a request SHALL put it in the box, log
 landing_example_select, and write nothing.
 
 Text that matches an owner-approved preset SHALL get that agreement without an AI call. Any other text SHALL

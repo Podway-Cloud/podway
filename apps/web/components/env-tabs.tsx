@@ -1,6 +1,6 @@
 "use client";
 
-import { useSearchParams, useRouter, usePathname } from "next/navigation";
+import { useSearchParams, usePathname } from "next/navigation";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 
 /**
@@ -20,7 +20,6 @@ export default function EnvTabs({
   apps?: React.ReactNode;
 }) {
   const params = useSearchParams();
-  const router = useRouter();
   const pathname = usePathname();
   const tab = params.get("tab") === "apps" && apps != null ? "apps" : "workspaces";
   const onValueChange = (v: string) => {
@@ -28,7 +27,10 @@ export default function EnvTabs({
     if (v === "workspaces") p.delete("tab");
     else p.set("tab", v);
     const qs = p.toString();
-    router.replace(qs ? `${pathname}?${qs}` : pathname, { scroll: false });
+    // Not router.replace: that is a navigation, so the tab waited for the server to render the whole page
+    // again (pods, billing, catalog) although both grids are already here. Visitors clicked "Apps" over and
+    // over (23 rage-clicks in 14 days, 2026-12-23). replaceState updates useSearchParams at once.
+    window.history.replaceState(null, "", qs ? `${pathname}?${qs}` : pathname);
   };
   return (
     <Tabs value={tab} onValueChange={onValueChange} data-testid="env-gallery">

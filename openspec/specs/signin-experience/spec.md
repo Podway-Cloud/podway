@@ -243,7 +243,9 @@ wizard). Signed in, the link still goes to the dashboard catalog. Self-host keep
 ### Requirement: Passkey sign-in
 
 Podway SHALL offer passkey sign-in to existing accounts wherever it knows its own https URL (or localhost
-for development): a "Sign in with a passkey" button first on the sign-in page, above GitHub and Google.
+for development): a quiet "Sign in with a passkey" text link below the main buttons (GitHub and Google; on
+self-host, the password form). It is never the first or a filled button: 73 visitors pressed it in 14 days and
+16 users have a passkey (2026-12-23). It SHALL be a real button, reachable by keyboard.
 A passkey is added in Settings by a signed-in user and is bound to Podway's hostname. GitHub and Google
 sign-in stay. A self-host install without an https `BETTER_AUTH_URL` shows no passkey option.
 
@@ -254,6 +256,12 @@ sign-in stay. A self-host install without an https `BETTER_AUTH_URL` shows no pa
 #### Scenario: No passkey on this device
 - **WHEN** a visitor chooses "Sign in with a passkey" and the browser finds none (or they cancel)
 - **THEN** the page stays on sign-in and says to use GitHub or Google, then add a passkey in Settings
+
+#### Scenario: A passkey sign-in reports how it ended
+- **WHEN** a passkey sign-in ends
+- **THEN** one `sign_in_result` event with `provider=passkey` SHALL be sent: `ok` from the page it lands on, or
+  `error` with `cancelled_or_no_passkey` (browsers report the two the same way) or the refusal's own code
+  (e.g. `PASSKEY_NOT_FOUND`), and no email, token or user id
 
 ### Requirement: Manage passkeys in Settings
 

@@ -81,3 +81,14 @@ export function reportSigninResult(): void {
     track("sign_in_result", r);
   } catch { /* never break the page it measures */ }
 }
+
+/** What the browser's own passkey step reports when the visitor cancels OR has no passkey here: the two look
+ * the same (NotAllowedError), and better-auth's client adds AUTH_CANCELLED for anything else it caught. */
+const PASSKEY_CANCELLED = new Set(["AUTH_CANCELLED", "ERROR_CEREMONY_ABORTED", "ERROR_PASSTHROUGH_SEE_CAUSE_PROPERTY"]);
+
+/** The `error` of a failed passkey sign_in_result: "cancelled_or_no_passkey", else the refusal's own code
+ * (the server's, e.g. PASSKEY_NOT_FOUND, or the browser's, e.g. ERROR_INVALID_RP_ID). Never a message: no PII. */
+export function passkeyFailure(e: { code?: string; status?: number }): string {
+  if (e.code && PASSKEY_CANCELLED.has(e.code)) return "cancelled_or_no_passkey";
+  return (e.code ?? `http_${e.status ?? 0}`).slice(0, 64);
+}

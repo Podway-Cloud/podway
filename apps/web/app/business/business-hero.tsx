@@ -132,6 +132,7 @@ export function OwnerAsks() {
             ref={box}
             rows={3}
             maxLength={600}
+            aria-describedby="hire-ask-privacy"
             className={styles.askBox}
             placeholder={placeholder}
             value={text}
@@ -142,6 +143,9 @@ export function OwnerAsks() {
           <button type="button" className={styles.btnPrimary} onClick={write} disabled={busy}>
             {busy ? "Writing your job description…" : "Write job description →"}
           </button>
+          <p id="hire-ask-privacy" className={styles.askNote}>
+            We keep what you write for 90 days and send it to an AI service. <a href="/privacy">Privacy Policy</a>
+          </p>
           {error && <p className={styles.askError} role="alert">{error}</p>}
           {agreement && (
             <aside ref={paper} className={`${styles.paper} ${serif.className}`} aria-live="polite" aria-label="Job description">

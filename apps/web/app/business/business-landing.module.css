@@ -195,6 +195,8 @@
 .askLabel { color: var(--ink); font-size: var(--type-base); font-weight: 650; }
 .askBox { width: 100%; box-sizing: border-box; padding: 14px 16px; border: 1.5px solid var(--line-2); border-radius: 12px; font: 500 17px/1.45 inherit; font-family: inherit; color: var(--ink); background: var(--ground); resize: vertical; }
 .askBox:focus-visible { outline: 3px solid rgb(47 107 255 / 35%); outline-offset: 2px; border-color: var(--accent); }
+.askNote { margin: 0; color: var(--muted); font-size: var(--type-sm); line-height: 1.5; }
+.askNote a { color: inherit; text-decoration: underline; text-underline-offset: 2px; }
 .askError { margin: 0; color: #b42318; font-size: var(--type-sm); }
 .paper {
   --paper: #fdfaf1; --paper-line: #e8e0c8; --paper-rule: #d9cfae; --paper-ink: #211c12; --paper-muted: #6e6450; --paper-hint: #9a8f72;

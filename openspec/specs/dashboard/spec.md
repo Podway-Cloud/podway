@@ -308,6 +308,11 @@ taxonomy tags do not help the owner choose and SHALL NOT dominate the card.
 - **THEN** the catalog SHALL present three tabs, "Workspaces", "Playbooks", and "Apps", with **Workspaces active by default**
 - **AND** an engine environment (e.g. `byo-project`) SHALL be launchable from the Workspaces tab, a playbook environment from the Playbooks tab, and an app environment (e.g. Baserow) from the Apps tab
 
+#### Scenario: Switching tabs needs no server
+- **WHEN** the owner clicks a catalog tab
+- **THEN** its content SHALL show at once, without a server request, and the tab SHALL be kept in the URL
+  (`?tab=apps`) so Back returns to it
+
 #### Scenario: Searching the Apps tab
 - **WHEN** the owner types in the Apps tab's search box (signed in or on the public `/start?tab=apps`)
 - **THEN** the grid SHALL show only the apps whose name or description contains the text, and say so when none
@@ -330,7 +335,7 @@ taxonomy tags do not help the owner choose and SHALL NOT dominate the card.
 On cloud, a signed-in user with no pods (gone pods do not count) who opens Create a pod without an app
 in the link (`/dashboard/create`, or `/start` with no app) SHALL see "Start your first pod" instead of the
 full catalog: one recommended "Start my workspace" (the empty `byo-project` workspace), the 4 most-starred
-catalog apps, and "See all apps" (`/dashboard/create?all=1`), which opens the full catalog. A link that
+catalog apps, and "See all apps" (`/dashboard/create?all=1&tab=apps`), which opens the full catalog on its Apps tab. A link that
 asks for every app (`/start?all=1`, the landing's "Explore all N apps") skips this screen. A user with a
 pod SHALL see the full catalog as before. Self-host SHALL keep its catalog. The choice is recorded as
 `first_pod_choice` (owner, 2026-11-12: the 5 sign-ups who never made a pod all landed on the full catalog).
@@ -338,7 +343,7 @@ pod SHALL see the full catalog as before. Self-host SHALL keep its catalog. The 
 #### Scenario: A new user without an app in mind
 - **WHEN** a signed-in cloud user with no pods opens `/start?tab=apps`
 - **THEN** they SHALL see "Start your first pod" with "Start my workspace" and 4 apps, and "See all apps"
-  SHALL open the full catalog
+  SHALL open the full catalog with the Apps tab selected
 
 ### Requirement: Owner-scoped pod list
 

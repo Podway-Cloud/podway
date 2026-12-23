@@ -28,6 +28,14 @@ test.describe("business hero: hire an AI that works while you sleep", () => {
     await expect(page.getByRole("complementary", { name: "Job description" })).toHaveCount(0);
   });
 
+  test("the box says what happens to the text, with a link to the Privacy Policy (#992)", async ({ page }) => {
+    await page.goto("/business");
+    await expect(page.locator("#hire-ask")).toHaveAccessibleDescription(
+      "We keep what you write for 90 days and send it to an AI service. Privacy Policy",
+    );
+    await expect(page.locator("#hire").getByRole("link", { name: "Privacy Policy" })).toHaveAttribute("href", "/privacy");
+  });
+
   test("real job-post quotes scroll by in one row, with no Use this button", async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto("/business");

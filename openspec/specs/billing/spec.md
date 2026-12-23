@@ -204,7 +204,8 @@ SHALL NOT show any cost note.
   "From $<price>/mo" otherwise (QA F02, 2026-11-23); the catalog's app cards on the free path use the same words; it
   shows the banner "During early access, one Small pod is free." (the one shared offer sentence, `FREE_OFFER` in
   apps/web/lib/free-offer.ts; since 2026-12-13 public marketing pages say nothing about a card, neither "no card"
-  nor "card required" — the one factual line is in the billing doc and Terms §8) and a
+  nor "card required"; the docs and Terms §8 may describe cards for PAID pods only, and SHALL NOT ask for one for
+  the free pod while `PODWAY_FREE_POD_NEEDS_CARD_FROM` is unset) and a
   "Start free" main button, and sign-in shows "You're setting up
   <App> — free during early access." when the `next` app fits the visitor's no-card budget
 

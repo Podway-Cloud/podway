@@ -30,11 +30,12 @@ describe("the free offer is worded one way", () => {
     expect(read("content/docs/billing/index.mdx")).toContain(`**${FREE_OFFER}**`);
   });
 
-  // Owner, 2026-12-13: the free pod needs a card, but marketing never mentions a card for it — neither "no card"
-  // nor "card required". The one factual line lives in the billing doc (and Terms §8), nowhere else.
+  // Owner, 2026-12-13: public copy never mentions a card for the free pod — neither "no card" nor "card required".
+  // Since 2026-12-16 the free pod needs none, so the docs and Terms §8 may not ask for one either (#978).
   it("no public copy talks about a card for the free pod", () => {
-    const noCard = /no card needed|needs no card|no card\.|, no card|without a card|Free · no card|card is required|card required|add a card to start their free pod|adds a card to start it/i;
-    const allowed = new Set(["content/docs/billing/index.mdx", "app/terms/page.tsx"]);
+    const noCard = /no card needed|needs no card|no card\.|, no card|without a card|Free · no card|card is required|card required|adds? a card to start (it|their|your free)/i;
+    // CARD_FOR_FREE_POD: the create page shows it only while PODWAY_FREE_POD_NEEDS_CARD_FROM is set.
+    const allowed = new Set(["lib/pricing-catalog.ts"]);
     const hits: string[] = [];
     const walk = (dir: string) => {
       for (const n of readdirSync(join(root, dir))) {

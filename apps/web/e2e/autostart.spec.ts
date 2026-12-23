@@ -87,8 +87,11 @@ test.describe("autostart + first pod", () => {
     await expect(page.getByRole("link", { name: "Start my workspace" })).toHaveAttribute("href", /env=byo-project/);
     await expect(page.getByRole("link", { name: /^Launch / })).toHaveCount(4);
     await page.getByRole("link", { name: /See all apps/ }).click();
-    await page.waitForURL(/\/dashboard\/create\?all=1/);
+    await page.waitForURL(/\/dashboard\/create\?all=1&tab=apps$/);
     await expect(page.getByRole("heading", { name: "Create a pod" })).toBeVisible();
+    // The app list, not the Workspaces tab (#993).
+    await expect(page.getByRole("tab", { name: "Apps" })).toHaveAttribute("aria-selected", "true");
+    await expect(page.getByRole("searchbox", { name: "Search apps" })).toBeVisible();
     expect(await podCount(USERS.firstpod.email, "byo-project")).toBe(0);
   });
 });

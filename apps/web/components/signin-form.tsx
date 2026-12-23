@@ -4,7 +4,7 @@ import { useState, type FormEvent } from "react";
 import { KeyRound } from "lucide-react";
 import { authClient } from "@/lib/auth-client";
 import { useTurnstile } from "@/components/turnstile";
-import { track, markSigninStart } from "@/lib/track";
+import { track, markSigninStart, passkeyFailure } from "@/lib/track";
 import styles from "@/app/signin/signin.module.css";
 
 /** A strong, copy-pasteable password from the browser CSPRNG (no ambiguous chars). */
@@ -73,8 +73,12 @@ function GoogleIcon() {
   );
 }
 
+// Browsers report "cancelled" and "no passkey here" the same way (NotAllowedError), so one calm line.
+const PASSKEY_ERROR = "Passkey sign-in did not finish. No passkey for Podway yet? Use GitHub or Google, then add one in Settings.";
+
 /** "Sign in with a passkey" (passkey-signin). Only for an existing account: a first-time visitor signs up
- * with GitHub/Google and adds a passkey in Settings. A cancelled browser prompt shows nothing. */
+ * with GitHub/Google and adds a passkey in Settings. So it is a quiet link under the main buttons (as the
+ * first button it drew 73 visitors in 14 days; 16 users have a passkey, 2026-12-23). */
 function PasskeyButton({ next, disabled }: { next: string; disabled?: boolean }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -86,20 +90,24 @@ function PasskeyButton({ next, disabled }: { next: string; disabled?: boolean })
     try {
       const r = await authClient.signIn.passkey();
       if (r?.error) {
-        // Browsers report "cancelled" and "no passkey here" the same way (NotAllowedError), so one calm line.
-        setError("Passkey sign-in did not finish. No passkey for Podway yet? Use GitHub or Google, then add one in Settings.");
+        track("sign_in_result", { result: "error", provider: "passkey", error: passkeyFailure(r.error) });
+        setError(PASSKEY_ERROR);
         setBusy(false);
         return;
       }
+      // The next page reports the "ok", as after GitHub/Google: an event sent here is lost to the navigation.
+      markSigninStart("passkey");
       window.location.assign(next);
     } catch {
+      track("sign_in_result", { result: "error", provider: "passkey", error: "exception" });
+      setError(PASSKEY_ERROR);
       setBusy(false);
     }
   }
   return (
     <>
       <button
-        className={`${styles.oauthButton} ${styles.oauthPasskey}`}
+        className={styles.passkeyLink}
         type="button"
         disabled={disabled || busy}
         onClick={go}
@@ -108,7 +116,7 @@ function PasskeyButton({ next, disabled }: { next: string; disabled?: boolean })
         <KeyRound aria-hidden="true" />
         <span>{busy ? "Waiting for your passkey…" : "Sign in with a passkey"}</span>
       </button>
-      {error && <p className={styles.error} aria-live="polite">{error}</p>}
+      <p className={styles.passkeyError} aria-live="polite">{error}</p>
     </>
   );
 }
@@ -161,7 +169,6 @@ function CloudForm({ next, hasGoogle, passkey, setupNote, authError, turnstileSi
       </p>
 
       <div className={styles.oauthButtons} aria-busy={Boolean(busy)}>
-        {passkey && <PasskeyButton next={next} disabled={Boolean(busy)} />}
         <button
           className={`${styles.oauthButton} ${styles.oauthGithub}`}
           type="button"
@@ -183,6 +190,7 @@ function CloudForm({ next, hasGoogle, passkey, setupNote, authError, turnstileSi
           </button>
         )}
       </div>
+      {passkey && <PasskeyButton next={next} disabled={Boolean(busy)} />}
 
       {/* The bot check's mount point: never visible or focusable, so it can't change the sign-in. */}
       {turnstileSiteKey && <div ref={turnstile.slot} className="absolute h-0 w-0 overflow-hidden" aria-hidden inert data-testid="turnstile" />}
@@ -248,11 +256,6 @@ function OwnerForm({ next, setup, ownerEmail, passkey }: { next: string; setup: 
           : "Enter your owner password to continue."}
       </p>
 
-      {passkey && (
-        <div className={styles.oauthButtons}>
-          <PasskeyButton next={next} disabled={busy} />
-        </div>
-      )}
       <form className={styles.authForm} onSubmit={submit} aria-busy={busy}>
         <div className={styles.field}>
           <label className={styles.fieldLabel} htmlFor="owner-email">Email</label>
@@ -307,6 +310,7 @@ function OwnerForm({ next, setup, ownerEmail, passkey }: { next: string; setup: 
               : "Sign in"}
         </button>
       </form>
+      {passkey && <PasskeyButton next={next} disabled={busy} />}
 
       <p className={styles.error} aria-live="polite">{error}</p>
     </div>
