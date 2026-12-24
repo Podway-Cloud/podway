@@ -28,9 +28,9 @@ export function updateHoldWarning(hold: { reason: string; since: string }, now =
 /** A no-card, no-credit account already has its one free pod (create-wizard-v1). Shown by the wizard and
  * returned by the launch action, so both say the same thing. */
 export const FREE_POD_TAKEN = "Your free pod is in use. Add a card to create more.";
-/** Another no-card account already made a free pod from this network (lib/free-pod-network.ts). */
+/** Another no-card account already made a free pod from this network or device (lib/free-pod-network.ts). */
 export const FREE_POD_NETWORK_TAKEN =
-  "One free pod per person during early access. This network already has one. Contact support if this is a mistake.";
+  "One free pod per person during early access. This device or network already has one. Contact support if this is a mistake.";
 /** A relay/disposable email or a GitHub login < 7 days old gets no free pod (lib/free-pod-network.ts). */
 /** A free pod whose risk score reached the threshold waits for an admin (lib/free-pod-risk.ts). No card wording. */
 export const FREE_POD_HELD =

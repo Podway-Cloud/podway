@@ -36,8 +36,8 @@ async function setup() {
   await app.update(db.user).set({ freeOffer: "support-restored" }).where(db.eq(db.user.id, "restored"));
   const mod = await import("@/lib/free-pod-network");
   // The launch action's sequence: check, launch, record.
-  const launch = async (userId: string, ip = IP) => {
-    const net = await mod.freePodNetwork(userId, `${userId}@example.com`, ip);
+  const launch = async (userId: string, ip = IP, device?: string) => {
+    const net = await mod.freePodNetwork(userId, `${userId}@example.com`, ip, device);
     if (net.blocked) return "blocked";
     if (net.taken) return "refused";
     await mod.recordFreePodNetwork(net.hashes, userId);
@@ -60,6 +60,17 @@ describe("one free pod per network", () => {
     expect(await launch("a")).toBe("ok"); // the same account retrying (a failed first pod)
     expect(await launch("b")).toBe("refused");
     expect(await launch("b", "198.51.100.9")).toBe("ok");
+  }, 60_000);
+
+  it("one device gets one free pod, whatever its address (one phone made 5 accounts, 2026-12-24)", async () => {
+    const { launch, app, db } = await setup();
+    const phone = "0b8f2a54-1111-4222-8333-444455556666";
+    expect(await launch("a", "198.51.100.1", phone)).toBe("ok");
+    expect(await launch("a", "198.51.100.2", phone)).toBe("ok"); // the same account retrying
+    expect(await launch("b", "198.51.100.3", phone)).toBe("refused");
+    expect(await launch("carded", "198.51.100.3", phone)).toBe("ok");
+    expect(await launch("b", "198.51.100.3", "0b8f2a54-9999-4222-8333-444455556666")).toBe("ok");
+    expect(JSON.stringify(await app.select().from(db.freePodNetworks))).not.toContain(phone); // only the hash
   }, 60_000);
 
   it("an IPv6 visitor is one network across its /64", async () => {
@@ -233,7 +244,7 @@ describe("no free pod for a relay/disposable email or a new GitHub login (bot fa
 describe("the launch action uses the gate", () => {
   it("refuses with the owner's wording, which never mentions a card", async () => {
     const { FREE_POD_NETWORK_TAKEN } = await import("@/lib/pod-copy");
-    expect(FREE_POD_NETWORK_TAKEN).toBe("One free pod per person during early access. This network already has one. Contact support if this is a mistake.");
+    expect(FREE_POD_NETWORK_TAKEN).toBe("One free pod per person during early access. This device or network already has one. Contact support if this is a mistake.");
     expect(FREE_POD_NETWORK_TAKEN).not.toMatch(/card/i);
   });
 
@@ -257,7 +268,7 @@ describe("the launch action uses the gate", () => {
     const { readFileSync } = await import("node:fs");
     const src = readFileSync(join(process.cwd(), "lib/actions.ts"), "utf8");
     const ip = src.indexOf("const ip = clientIp(await headers())");
-    const check = src.indexOf("freePodNetwork(user.id, user.email, ip)");
+    const check = src.indexOf("freePodNetwork(user.id, user.email, ip, device)");
     const refuse = src.indexOf("if (network.taken) return { error: FREE_POD_NETWORK_TAKEN }");
     // The risk hold (free-pod-risk.ts) runs on the free path only, after the hard refusals, before the launch.
     const hold = src.indexOf("if (network.free) {");

@@ -303,7 +303,7 @@ exempt.
 On cloud with billing on (owner, 2026-12-20; one Mac made 4 accounts in 30 minutes), a no-card, no-credit
 account's free pod SHALL be refused, server-side in the launch action, when ANOTHER no-card account created a
 free pod from the same network in the last 30 days, with "One free pod per person during early access. This
-network already has one. Contact support if this is a mistake." The network is the visitor
+device or network already has one. Contact support if this is a mistake." The network is the visitor
 IP Fly reports (`Fly-Client-IP`, falling back to `X-Forwarded-For`), an IPv6 address cut to its /64
 (`::ffff:` v4-mapped is the v4 address). An account's networks are the launch request's AND those of its
 sign-in sessions (`session.ip_address`; 2026-12-21: a visitor often signs in from one address and launches
@@ -315,6 +315,14 @@ A network (an exact `session.ip_address`, the /64 for IPv6) that MORE THAN 2 acc
 be skipped, neither checked nor recorded (owner, 2026-12-21: one shared VPN exit blocked a real user on every
 network after another account made a free pod through it); so a farm on one network can get 2 free pods.
 Shared networks (offices, carrier NAT) can refuse a second real person; support restores them.
+
+The device SHALL count like a network (owner, 2026-12-24; one phone made 5 accounts, each from a new address):
+making a free pod sets a random id in the httpOnly 30-day cookie `podway_device`, and only its peppered sha256 is
+stored. The shared-network exemption does not apply to a device. Another browser or cleared cookies pass.
+
+#### Scenario: A second account on the same phone
+- **WHEN** a no-card account creates a free pod in a browser that made another account's free pod in the last 30 days
+- **THEN** the create is refused, even from a different network
 
 #### Scenario: A second account on the same network
 - **WHEN** a no-card account creates its free pod, and within 30 days another no-card account on the same IP tries to create one

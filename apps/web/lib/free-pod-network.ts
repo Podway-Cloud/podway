@@ -23,10 +23,14 @@ const log = createLogger("web");
  * one IPv6 got two free pods. So the networks of the account's sign-in sessions count too: checked and recorded.
  * A network that more than SHARED_ACCOUNTS accounts signed in from is skipped (owner, 2026-12-21): a shared VPN
  * exit blocked a real user on every network after one other account made a free pod through it.
- * ponytail: check-then-record is not atomic; two launches in the same second can both pass. Fine for a speed bump.
+ * The device counts too (owner, 2026-12-24: one phone made 5 accounts, each from a new address): a random id in a
+ * 30-day cookie, set when the free pod is made. Hashed and stored like a network, never skipped as shared.
+ * ponytail: another browser or cleared cookies pass; check-then-record is not atomic; two launches in the same second can both pass. Fine for a speed bump.
  */
 const WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
 const SHARED_ACCOUNTS = 2;
+export const DEVICE_COOKIE = "podway_device";
+export const DEVICE_COOKIE_MAX_AGE = WINDOW_MS / 1000;
 
 /** The stored form of a visitor IP: sha256(pepper + network). Null when the IP is unknown (no gate). */
 export function networkHash(ip: string): string | null {
@@ -76,7 +80,7 @@ async function onFreePath(userId: string, email: string, offer: string | null): 
 /** Before a launch: `blocked` (relay/disposable email, GitHub login < 7 days old or with no public activity) or `taken` (another account's
  * free pod on one of this account's networks: the launch IP's or a sign-in session's) refuses it; `hashes` are
  * recorded once the pod exists. */
-export async function freePodNetwork(userId: string, email: string, ip: string): Promise<{ free: boolean; blocked: boolean; taken: boolean; hashes: string[] }> {
+export async function freePodNetwork(userId: string, email: string, ip: string, device?: string): Promise<{ free: boolean; blocked: boolean; taken: boolean; hashes: string[] }> {
   const meta = await accountMeta(userId);
   if (!(await onFreePath(userId, email, meta.offer))) return { free: false, blocked: false, taken: false, hashes: [] };
   // Unknown GitHub age (older accounts, Google sign-in, API failure) fails open: auth logs the failure.
@@ -99,7 +103,9 @@ export async function freePodNetwork(userId: string, email: string, ip: string):
       .filter((r) => r.n > SHARED_ACCOUNTS)
       .map((r) => r.ip),
   );
-  const hashes = [...new Set(ips.filter((a) => !shared.has(a)).map(networkHash).filter((h): h is string => !!h))];
+  const keys = ips.filter((a) => !shared.has(a));
+  if (device) keys.push(`device:${device}`);
+  const hashes = [...new Set(keys.map(networkHash).filter((h): h is string => !!h))];
   if (!hashes.length) return { free: true, blocked: false, taken: false, hashes };
   const [other] = await db
     .select({ id: freePodNetworks.id })

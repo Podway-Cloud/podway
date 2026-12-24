@@ -4,7 +4,8 @@ import { recentDuplicate } from "@/lib/launch-guard";
 import type { AgentAuthState } from "@podway/shared";
 
 import { revalidatePath } from "next/cache";
-import { headers } from "next/headers";
+import { randomUUID } from "node:crypto";
+import { cookies, headers } from "next/headers";
 import { createLogger } from "@podway/shared/log";
 import { getPostHogClient } from "./posthog-server";
 import type { MetricsSnapshot, PodIssue } from "@podway/shared";
@@ -16,7 +17,7 @@ import { syncOwnerBilling } from "./billing-sync";
 import { DEFAULT_POD_SIZE, maxSize, type PodSize } from "@podway/shared/tiers";
 import { accountRamCapGb, freePodTaken } from "@/lib/account-limits";
 import { FREE_POD_ACCOUNT_BLOCKED, FREE_POD_HELD, FREE_POD_NETWORK_TAKEN, FREE_POD_TAKEN } from "@/lib/pod-copy";
-import { freePodNetwork, recordFreePodNetwork } from "@/lib/free-pod-network";
+import { DEVICE_COOKIE, DEVICE_COOKIE_MAX_AGE, freePodNetwork, recordFreePodNetwork } from "@/lib/free-pod-network";
 import { freePodHold } from "@/lib/free-pod-risk";
 import { clientIp } from "@/lib/rate-limit";
 import { getConnectionToken } from "./github-connect";
@@ -391,7 +392,10 @@ export async function launchPod(
     const ref = editionOss() ? null : (sanitizeRef(config?.ref) ?? (await getAccountRef(user.id)));
     if (await freePodTaken(user.id, user.email)) return { error: FREE_POD_TAKEN };
     const ip = clientIp(await headers());
-    const network = await freePodNetwork(user.id, user.email, ip);
+    const jar = await cookies();
+    const known = jar.get(DEVICE_COOKIE)?.value;
+    const device = known && /^[0-9a-f-]{36}$/.test(known) ? known : randomUUID();
+    const network = await freePodNetwork(user.id, user.email, ip, device);
     if (network.blocked) return { error: FREE_POD_ACCOUNT_BLOCKED };
     if (network.taken) return { error: FREE_POD_NETWORK_TAKEN };
     // Risk score (free path only): a risky free pod is held for an admin instead of created.
@@ -427,6 +431,13 @@ export async function launchPod(
       box: launchBoxFor(user, config?.box, incusBoxList()),
     });
     await recordFreePodNetwork(network.hashes, user.id).catch((err) => log.error("free_pod_network_record_failed", { userId: user.id, err }));
+    if (network.free) {
+      try {
+        jar.set(DEVICE_COOKIE, device, { httpOnly: true, secure: process.env.NODE_ENV === "production", sameSite: "lax", path: "/", maxAge: DEVICE_COOKIE_MAX_AGE });
+      } catch (err) {
+        log.error("free_pod_device_cookie_failed", { userId: user.id, err }); // the pod exists: never fail the launch
+      }
+    }
     if (agreementId && signed) await markAgreementSigned(agreementId, user.id, rec.id).catch(() => undefined);
     if (!editionOss()) await recordAttributedUserEvent(user.id, "pod_created", rec.id);
     await syncOwnerBilling(user.id); // new pod → a subscription item at its size price

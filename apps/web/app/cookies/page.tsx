@@ -28,6 +28,11 @@ export default function CookiesPage() {
           you accepted or declined analytics and advertising cookies, so we don&rsquo;t ask again.
         </li>
         <li>
+          <strong>Free-pod cookie</strong> (<code>podway_device</code>) — a random number, set when you
+          create a free pod and kept for 30 days. It lets us give one free pod per person. It is not used
+          for analytics or ads.
+        </li>
+        <li>
           <strong>Cloudflare Turnstile</strong> — the bot check on the sign-in page. Cloudflare may
           store a short-lived token in your browser to tell people from bots; it is not used for ads.
           If it is blocked, sign-in still works.
