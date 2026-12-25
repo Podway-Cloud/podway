@@ -164,7 +164,9 @@ prune_parts() { # [part name to keep]...   PRUNE_KEEP_REL: also keep the parts t
     [ -d "$p" ] || continue
     p="${p%/}"; n="$(basename "$p")"
     for keep in "$@"; do [ "$keep" = "$n" ] && continue 2; done
-    printf '%s\n' "$used" | grep -q "^$p\(/\|$\)" || rm -rf "$p"
+    # A here-string, NOT `printf … | grep -q`: grep -q leaves at the first match, printf then dies of SIGPIPE, and
+    # under pipefail that read as "not used" and deleted the RUNNING claude (6 of 20000 under load, 2026-12-25).
+    grep -q "^$p\(/\|$\)" <<<"$used" || rm -rf "$p"
   done
 }
 

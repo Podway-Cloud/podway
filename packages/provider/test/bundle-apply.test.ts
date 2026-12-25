@@ -159,6 +159,16 @@ describe("podway-bundle-apply", { timeout: 30_000 }, () => { // spawns real shel
     expect(await read(root, "usr/local/bin/claude")).toBe("claude-code-2-claude");
   });
 
+  // The list of used paths went through `printf | grep -q`: once grep left early, pipefail turned "found" into
+  // "not used" and gc deleted the running CLI. A list larger than the pipe buffer makes that certain.
+  it("gc never deletes the CLI in use, however long the list of used paths is", async () => {
+    const root = await twoReleases();
+    const cli = lib(root, "releases/c2/cli");
+    for (let i = 0; i < 400; i++) await fs.symlink(`/nowhere/${"x".repeat(240)}${i}`, path.join(cli, `z${i}`));
+    apply(root, ["gc"], roomy);
+    expect(await read(root, "usr/local/bin/claude")).toBe("claude-code-2-claude");
+  });
+
   it("gc drops the previous release early when the root disk is under 1.5 GB free, never within 10 min of a switch", async () => {
     const root = await twoReleases();
     const low = { PODWAY_BUNDLE_FREE_MB: "1000" };

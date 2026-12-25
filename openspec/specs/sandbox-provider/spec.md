@@ -597,7 +597,7 @@ only while the current release is under 24 h old (the `current` link's mtime is 
 disk has at least 1.5 GB free; past either, gc SHALL delete it, its parts and the `previous` record, and a later
 `rollback` SHALL refuse ("no previous release") changing nothing. gc SHALL never drop it within 10 min of a
 switch (applyBundle's health check may still roll back). A rollback to a previous release whose parts are gone
-SHALL keep the newer CLI's links instead of dangling. gc SHALL run after every successful apply, from pod-agent
+SHALL keep the newer CLI's links instead of dangling. gc SHALL never delete a CLI part that is in use, however long the list of used paths is. gc SHALL run after every successful apply, from pod-agent
 (as root) 15 min after start and every 6 h, and from `podway doctor --fix` on a low root disk — the post-apply
 run alone left ~1.3 GB of old parts on pods whose apply was cut off (inevitable-mollusk, 0.8.145, 93% full,
 2026-12-01).

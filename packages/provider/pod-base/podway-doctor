@@ -371,7 +371,7 @@ check_agent_windows() {
     else
       # An ADDED agent needs a named window. If it's GONE, restore it via the pod-agent's
       # own add path (idempotent by window name; it knows the right boot command).
-      if ! printf '%s\n' "$windows" | grep -qx "$a"; then
+      if ! grep -qx "$a" <<<"$windows"; then
         local fixed=false
         if [ "$FIX" = 1 ]; then
           curl -fsS -m 20 -X POST "$AGENT_URL/agent/add" -H 'Content-Type: application/json' \
