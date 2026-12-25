@@ -2578,6 +2578,27 @@ picker (the browser's list of IANA zones, the stored zone preselected, or the br
 a pick is stored in the same column (QA F23). A pod set to auto-update "off" is still skipped. Cloud only.
 "Once a night" SHALL be durable: before the run the platform records the owner's local date in `user.night_update_ran_on` with a conditional write that only one gateway can win, and an owner whose recorded date is tonight is not run again, so a gateway deploy or restart inside the window (or two machines overlapping during a rolling deploy) never repeats the update or re-sends the summary (2026-11-15: a deploy at 12:52 UTC sent one owner the email twice).
 
+One night SHALL update at most 10 pods per box (`PODWAY_NIGHT_UPDATE_MAX_PER_BOX`), image updates and bundle
+switches together, counted per owner's local date over all owners. A pod over the cap SHALL NOT be marked
+queued and SHALL get no event; it is still behind, so the next night takes it. No update SHALL START after
+the owner's window ends (05:00 local): a pod whose turn has not come loses its queued mark, with no event;
+an update already running is finished. Owners are read one after another and passes never overlap. The
+summary email SHALL be sent when the owner's batch has ended and SHALL name as updated only pods that
+really updated; eligible pods that did not update are "still waiting for the update", never busy or failed,
+and an owner whose pods only wait gets no email. The owner's own bulk or single Update is neither counted
+nor capped. `PODWAY_NIGHT_UPDATE_ONLY` (pod ids, comma-separated) limits the run to those pods, to try it on
+one pod; the update-when-idle and update-when-ready sweeps are then off.
+
+#### Scenario: More pods are due than one night may update
+
+- **WHEN** 12 eligible pods on one box are due in one night and the cap is 10
+- **THEN** 10 are updated, the other 2 show no queued or failed state, and the next night updates them
+
+#### Scenario: The owner's window ends while pods wait
+
+- **WHEN** it is 05:00 for the owner and some of their pods have not started
+- **THEN** those pods are not updated, lose their queued mark, and are tried again the next night
+
 #### Scenario: A gateway restart inside the night window
 
 - **WHEN** the night run already ran for an owner tonight and the gateway restarts before 05:00 local

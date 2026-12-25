@@ -369,7 +369,7 @@ export function sanitizePodHealth(h: PodHealth): PodHealth {
  * `user.podway.hostmem`) on Incus's view. Incus counts guest RAM — a memfd — as reclaimable cache, so it
  * showed 81 GB free on a box with 28 GB available (2026-10-01). Stale (>5 min) or bad data is ignored. */
 export function withHostMemory(stats: BoxStats, raw: string | undefined, nowMs: number): BoxStats {
-  let h: { t?: number; totalMb?: number; availMb?: number; swapTotalMb?: number; swapFreeMb?: number; psi60?: number; arcMb?: number; ksmMb?: number; pods?: Record<string, number> };
+  let h: { t?: number; totalMb?: number; availMb?: number; swapTotalMb?: number; swapFreeMb?: number; psi60?: number; load1?: number; cores?: number; arcMb?: number; ksmMb?: number; pods?: Record<string, number> };
   try {
     h = JSON.parse(raw ?? "");
   } catch {
@@ -388,6 +388,7 @@ export function withHostMemory(stats: BoxStats, raw: string | undefined, nowMs: 
       ? { swapTotalMb: h.swapTotalMb, swapUsedMb: Math.max(0, h.swapTotalMb - h.swapFreeMb) }
       : {}),
     ...(typeof h.psi60 === "number" ? { memPressure: h.psi60 } : {}),
+    ...(typeof h.load1 === "number" && h.cores ? { loadPerCore: h.load1 / h.cores } : {}),
     pods: stats.pods.map((p) => (hp[p.id] != null ? { ...p, ramUsedMb: hp[p.id] } : p)),
   };
 }
@@ -1413,11 +1414,11 @@ export class IncusProvider implements SandboxProvider {
   /** Host-level box stats for the backoffice (docs/plans/box-observability-plan.md):
    * CPU/RAM/disk from the Incus API + each instance's live RAM usage. Pod display
    * names are filled by the control plane (this knows only instance ids). */
-  async hostHealth(): Promise<{ availMb: number | null }> {
+  async hostHealth(): Promise<{ availMb: number | null; loadPerCore: number | null }> {
     // One GET /1.0: its own latency is the "is incusd slow" signal; the caller times it.
     const raw = (await this.incus.serverConfig())["user.podway.hostmem"];
     const s = withHostMemory({ ramTotalMb: 0, ramUsedMb: 0, pods: [] } as unknown as BoxStats, raw, Date.now());
-    return { availMb: s.hostMeasured ? s.ramTotalMb - s.ramUsedMb : null };
+    return { availMb: s.hostMeasured ? s.ramTotalMb - s.ramUsedMb : null, loadPerCore: s.loadPerCore ?? null };
   }
 
   async forceRestart(id: string): Promise<void> {

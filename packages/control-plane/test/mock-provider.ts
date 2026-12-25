@@ -60,7 +60,7 @@ export class MockProvider implements SandboxProvider {
     return info;
   }
   /** Optional provider capabilities a test switches on (box-health gate, frozen-pod restart). */
-  hostHealth?: () => Promise<{ availMb: number | null }>;
+  hostHealth?: () => Promise<{ availMb: number | null; loadPerCore?: number | null }>;
   forceRestart?: (id: string) => Promise<void>;
     async getPod(id: string): Promise<PodInfo> {
     return this.pods.get(id) ?? { id, status: "gone", region: this.region, endpoint: null, keepAwake: false };

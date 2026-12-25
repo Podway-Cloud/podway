@@ -88,6 +88,8 @@ export interface BoxStats {
    * minute): ramUsedMb = total − MemAvailable. False/absent = Incus's view, which counts guest RAM
    * (a memfd) as reclaimable cache and so overstates free memory by tens of GB. */
   hostMeasured?: boolean;
+  /** Host 1-min load average per CPU thread, when the box publishes it. */
+  loadPerCore?: number;
   /** ZFS ARC on the box (reclaimable, but capped and wanted). */
   cacheMb?: number;
   /** Memory KSM saves by merging identical pages across pods. */

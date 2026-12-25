@@ -473,7 +473,7 @@ fail the image update — the pod simply keeps its existing layer.
 ### Requirement: Machine recreates are bounded GLOBALLY, not per caller
 
 Every operation that recreates a pod's machine — an image update, a resize and an app-bundle switch
-alike — SHALL pass through one admission gate shared by all callers, with a limit of TWO, so the number running at once is bounded no
+alike — SHALL pass through its box's admission gate, shared by all callers, with a limit of TWO per box, so the number running on a box at once is bounded no
 matter how many owners, batches, admin sweeps and one-off actions are in flight.
 
 A per-CALL cap does not achieve this and must not be mistaken for it. Two owners each running a
@@ -516,15 +516,36 @@ process can recreate, the bound must move to a durable lease — raising the lim
 
 Every AUTOMATIC recreate or bundle switch — the night image run, the night bundle run, the update-when-idle
 and update-when-ready sweeps, and the same-night retry — SHALL hold a global admission slot for the whole
-update (handoff, recreate, bundle) and SHALL then take a turn: turns are granted one at a time, at least
-60 s apart, and only while the provider reports the box healthy — host MemAvailable at least 8 GB
-(`PODWAY_UPDATE_MIN_AVAIL_MB`) and the host API answering within 5 s. An unhealthy box is polled every
-30 s; still unhealthy after 20 min, that pod and every automatic update for the next 3 h SHALL be skipped
+update (handoff, recreate, bundle) and SHALL then take a turn: turns are granted one at a time per box, at
+least 60 s apart, and only while the provider reports the box healthy — host MemAvailable at least 8 GB
+(`PODWAY_UPDATE_MIN_AVAIL_MB`), the host API answering within 5 s, and a 1-min host load of at most 1.5 per
+CPU thread (`PODWAY_UPDATE_MAX_LOAD`; skipped when the box does not publish `load1` and `cores` in
+`user.podway.hostmem`) — and while the gateway process itself is not overloaded (event loop delay p99 over
+the last 30 s at most 200 ms, `PODWAY_UPDATE_MAX_LOOP_DELAY_MS`: the same machine carries every preview and
+terminal). Slots, turns, the wait and the pause below are PER BOX: a busy box SHALL NOT delay another box's
+updates. An unhealthy box or gateway is polled every
+30 s; still unhealthy after 20 min, that pod and every automatic update on that box for the next 3 h SHALL be skipped
 with a quiet `update_deferred` event (meta `reason: "box_busy"`, `touched: false`): no banner, no
 same-night retry, and it SHALL NOT count toward the 3-night owner email. A provider with no host-health
 read (self-host `LocalProvider`) is only staggered. Rationale: on 2026-12-01 the night run recreated 8
 pods at once (per-owner lanes, owners in parallel); box load went 16 → 343, incusd timed out and was
 restarted, and every pod was unreachable for 15 min.
+
+When a pod's turn comes, and as the last step before its start, the control plane SHALL ask again whether
+that pod is still eligible, by the rules that picked it (for a when-ready update: auto-update on, running, no
+T3, no hold). It SHALL probe that one pod afresh: no cached live signals or activity, and no probe already
+under way. A pod that is no longer eligible, or that gives no answer (an error, unreachable, or none within
+15 s), SHALL NOT be started: its queued mark is cleared, no event is recorded, it does not use the 60 s gap,
+and it is not counted as updated. A pod waiting for "update when idle" gets its first mark back. The owner's
+own Update click is not asked again.
+
+#### Scenario: The agent starts to work while its pod waits for its turn
+- **WHEN** an idle pod was picked, and its agent is busy when the turn comes (image or bundle)
+- **THEN** the pod SHALL NOT be updated, SHALL lose its queued mark, and SHALL have no failure event
+
+#### Scenario: The pod does not answer at its turn
+- **WHEN** the probe at the pod's turn fails
+- **THEN** the pod SHALL NOT be updated
 
 #### Scenario: Eight owners' night runs at once
 - **WHEN** eight owners' night runs each start an idle update at the same time
@@ -534,7 +555,15 @@ restarted, and every pod was unreachable for 15 min.
 #### Scenario: Low memory on the box
 - **WHEN** the box reports less than 8 GB available for 20 minutes
 - **THEN** the pod SHALL NOT be touched, a `update_deferred` (reason `box_busy`) SHALL be recorded, and
-  the remaining automatic updates that night SHALL be deferred at once
+  the remaining automatic updates on that box that night SHALL be deferred at once
+
+#### Scenario: One of two boxes is busy
+- **WHEN** one box is unhealthy and pods on both boxes are due
+- **THEN** only the unhealthy box's pods SHALL wait or be deferred; the other box's pods SHALL update
+
+#### Scenario: The gateway is overloaded
+- **WHEN** the gateway's event loop delay is above the limit
+- **THEN** no automatic update SHALL start until it recovers; an owner's Update click SHALL start as before
 
 ### Requirement: Encrypted app-secret management
 

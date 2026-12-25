@@ -42,6 +42,7 @@ describe("night update throttle (2026-12-01 box overload)", () => {
 
   async function makePod(svc: PodService, owner: string, digest = "olddigest"): Promise<string> {
     const p = await svc.launchPod(owner, "plain", { size: "s", ramCap: Infinity });
+    provider.pods.set(p.id, { id: p.id, status: "running", region: "fra", endpoint: null, keepAwake: false, imageDigest: digest });
     await store.update(p.id, { status: "running" as never, sessionUrl: "wss://mock/session", imageDigest: digest, autoUpdate: "inherit", lastActiveAt: longAgo() });
     return p.id;
   }
@@ -197,6 +198,259 @@ describe("night update throttle (2026-12-01 box overload)", () => {
     await expect(svc.wake("u1", id)).rejects.toThrow(/moving/);
     expect(wakes).toBe(0);
     expect((await store.get(id))?.maintenanceKind).toBe("move");
+  });
+
+  describe("night limits (2026-12-25)", () => {
+    const deferred = async (id: string) => (await store.listEvents(id)).filter((e) => e.type === "update_deferred");
+
+    it("a busy box defers only its own pods; the other box still updates", async () => {
+      const phx = new MockProvider();
+      phx.agentStatusResult = "idle";
+      const svc = svcWith({ providers: { "incus-phx": phx } });
+      const here = [await makePod(svc, "u1"), await makePod(svc, "u1")];
+      const there = await makePod(svc, "u2");
+      await store.update(there, { provider: "incus-phx" });
+      phx.pods.set(there, provider.pods.get(there)!);
+      provider.hostHealth = async () => ({ availMb: 4000 });
+      phx.hostHealth = async () => ({ availMb: 64_000 });
+      expect(await (await svc.updateIdlePods("u1", PIN, DWELL, IMAGE)).done).toEqual([]);
+      expect(await deferred(here[0]!)).toHaveLength(1);
+      expect(await (await svc.updateIdlePods("u2", PIN, DWELL, IMAGE)).done).toEqual([there]);
+      expect(await deferred(there)).toEqual([]);
+    });
+
+    it("a box that is still being waited on holds no slot of the other box", async () => {
+      const phx = new MockProvider();
+      phx.agentStatusResult = "idle";
+      const svc = svcWith({ providers: { "incus-phx": phx }, autoGate: { gapMs: 0, pollMs: 10, maxWaitMs: 2_000 } });
+      for (let i = 0; i < 3; i++) await makePod(svc, "u1");
+      const there = await makePod(svc, "u2");
+      await store.update(there, { provider: "incus-phx" });
+      phx.pods.set(there, provider.pods.get(there)!);
+      let sick = true;
+      provider.hostHealth = async () => ({ availMb: sick ? 4000 : 64_000 });
+      const u1 = await svc.updateIdlePods("u1", PIN, DWELL, IMAGE);
+      await new Promise((r) => setTimeout(r, 30));
+      expect(await (await svc.updateIdlePods("u2", PIN, DWELL, IMAGE)).done).toEqual([there]);
+      expect(provider.updatedImages).toEqual([]); // box 1 was still waiting
+      sick = false;
+      expect(await u1.done).toHaveLength(3);
+    });
+
+    it("one night updates at most the cap per box; the rest are neither queued nor failed and go the next night", async () => {
+      const svc = svcWith({ nightMaxPerBox: 2 });
+      const a = [await makePod(svc, "u1"), await makePod(svc, "u1"), await makePod(svc, "u1")];
+      const b = await makePod(svc, "u2", PIN); // bundle only
+      const run = await svc.updateIdlePods("u1", PIN, DWELL, IMAGE, 3, { night: "2026-12-26" });
+      expect(run.started).toHaveLength(2);
+      expect(run.waiting).toHaveLength(1);
+      const left = run.waiting[0]!;
+      expect(a).toContain(left);
+      expect((await store.get(left))?.updateQueuedSince ?? null).toBeNull();
+      expect(await run.done).toHaveLength(2);
+      expect((await store.listEvents(left)).filter((e) => /update/.test(e.type))).toEqual([]);
+      // The cap is the box's, not the owner's, and a bundle switch counts too.
+      provider.applyBundle = (async () => ({ ok: true, bundleId: B.id, pushedParts: [] })) as typeof provider.applyBundle;
+      const bundle = (night: string) => svc.applyBundleToIdlePods("u2", PIN, DWELL, B, (p) => p.bundleId !== B.id, 3, { night });
+      expect(await bundle("2026-12-26")).toEqual([]);
+      expect(await (await svc.updateIdlePods("u1", PIN, DWELL, IMAGE, 3, { night: "2026-12-27" })).done).toEqual([left]);
+      expect(await bundle("2026-12-27")).toEqual([b]);
+    });
+
+    it("the owner's bulk click is not counted or capped", async () => {
+      const svc = svcWith({ nightMaxPerBox: 0 });
+      const id = await makePod(svc, "u1");
+      expect((await svc.startBulkUpdate("u1", PIN, DWELL, IMAGE)).started).toEqual([id]);
+      await vi.waitFor(() => expect(provider.updatedImages).toHaveLength(1));
+    });
+
+    it("`only` limits the run to the named pods", async () => {
+      const svc = svcWith();
+      await makePod(svc, "u1");
+      const mine = await makePod(svc, "u1");
+      const run = await svc.updateIdlePods("u1", PIN, DWELL, IMAGE, 3, { only: new Set([mine]) });
+      expect([run.started, run.waiting]).toEqual([[mine], []]);
+      await run.done;
+    });
+
+    it("no new start once the owner's window is over: no queued badge, no event, no pause", async () => {
+      const svc = svcWith();
+      const ids = [await makePod(svc, "u1"), await makePod(svc, "u1"), await makePod(svc, "u1")];
+      const s = holdRecreates();
+      let open = true;
+      const run = await svc.updateIdlePods("u1", PIN, DWELL, IMAGE, 1, { mayStart: () => open });
+      await vi.waitFor(() => expect(s.starts.length).toBe(1), { timeout: 5_000 });
+      open = false;
+      s.holds.forEach((h) => h()); // the one that runs is finished, not cut off
+      const updated = await run.done;
+      expect(updated).toHaveLength(1);
+      expect(s.starts.length).toBe(1);
+      for (const id of ids.filter((x) => !updated.includes(x))) {
+        expect((await store.get(id))?.updateQueuedSince ?? null).toBeNull();
+        expect((await store.listEvents(id)).filter((e) => /^update/.test(e.type))).toEqual([]);
+      }
+      const other = await makePod(svc, "u2");
+      const next = await svc.updateIdlePods("u2", PIN, DWELL, IMAGE);
+      await vi.waitFor(() => expect(s.starts.length).toBe(2), { timeout: 5_000 });
+      s.holds.forEach((h) => h());
+      expect(await next.done).toEqual([other]);
+    });
+
+    it("a high host load per core defers the update; an unknown load does not", async () => {
+      const svc = svcWith();
+      const id = await makePod(svc, "u1");
+      provider.hostHealth = async () => ({ availMb: 64_000, loadPerCore: 14 }); // 343 on 24 threads
+      expect(await (await svc.updateIdlePods("u1", PIN, DWELL, IMAGE)).done).toEqual([]);
+      expect((await deferred(id))[0]!.meta).toMatchObject({ reason: "box_busy", error: "the box load is 14.0 per core" });
+      const svc2 = svcWith();
+      provider.hostHealth = async () => ({ availMb: 64_000, loadPerCore: null });
+      expect(await (await svc2.updateIdlePods("u1", PIN, DWELL, IMAGE)).done).toEqual([id]);
+    });
+
+    it("an overloaded gateway holds automatic starts, never the owner's click", async () => {
+      const svc = svcWith({ autoHold: () => "the gateway is slow" });
+      const id = await makePod(svc, "u1");
+      expect(await (await svc.updateIdlePods("u1", PIN, DWELL, IMAGE)).done).toEqual([]);
+      expect((await deferred(id))[0]!.meta).toMatchObject({ reason: "box_busy", error: "the gateway is slow" });
+      await svc.startPodImageUpdate("u1", id, IMAGE);
+      await vi.waitFor(() => expect(provider.updatedImages).toHaveLength(1));
+    });
+  });
+
+  describe("still idle when the pod's turn comes", () => {
+    /** Picks while the box is busy (so the pod waits), runs `meanwhile`, then lets the turn come. */
+    async function waitThen<T>(start: () => Promise<T>, meanwhile: () => unknown): Promise<T> {
+      let sick = true;
+      provider.hostHealth = async () => ({ availMb: sick ? 4000 : 64_000 });
+      const run = await start();
+      await new Promise((r) => setTimeout(r, 30));
+      await meanwhile();
+      sick = false;
+      return run;
+    }
+    const slow = { autoGate: { gapMs: 0, pollMs: 10, maxWaitMs: 5_000 } };
+    const image = (svc: PodService) => () => svc.updateIdlePods("u1", PIN, DWELL, IMAGE);
+    const untouched = async (id: string) => {
+      expect(provider.updatedImages).toEqual([]);
+      expect((await store.get(id))?.updateQueuedSince ?? null).toBeNull();
+      expect((await store.listEvents(id)).filter((e) => /^update/.test(e.type))).toEqual([]);
+    };
+
+    it("image: an agent that began to work after the pick is not updated", async () => {
+      const svc = svcWith(slow);
+      const id = await makePod(svc, "u1");
+      const run = await waitThen(image(svc), () => (provider.agentStatusResult = "busy"));
+      expect(run.started).toEqual([id]);
+      expect(await run.done).toEqual([]);
+      await untouched(id);
+    });
+
+    it("bundle: an agent that began to work after the pick is not switched", async () => {
+      const svc = svcWith(slow);
+      const id = await makePod(svc, "u1", PIN);
+      const run = await waitThen(
+        async () => ({ done: svc.applyBundleToIdlePods("u1", PIN, DWELL, B, (p) => p.bundleId !== B.id) }),
+        () => (provider.agentStatusResult = "busy"),
+      );
+      expect(await run.done).toEqual([]);
+      expect(provider.applyBundleCalls).toEqual([]);
+      await untouched(id);
+    });
+
+    it("a dashboard probe already under way, with an old answer, does not count", async () => {
+      const svc = svcWith(slow);
+      const id = await makePod(svc, "u1");
+      const probe = provider.podHealth.bind(provider);
+      let answer!: () => void;
+      const run = await waitThen(image(svc), async () => {
+        const old = await probe(); // read while idle
+        let first = true;
+        provider.podHealth = (async () => {
+          if (!first) return probe();
+          first = false;
+          await new Promise<void>((r) => (answer = r));
+          return old;
+        }) as typeof provider.podHealth;
+        void svc.ownerLiveSignals("u1", { maxAgeMs: 0 });
+        await vi.waitFor(() => expect(answer).toBeTypeOf("function"));
+        provider.agentStatusResult = "busy";
+        setTimeout(answer, 50);
+      });
+      expect(await run.done).toEqual([]);
+      await untouched(id);
+    });
+
+    it("no answer from the pod (thrown, or reported unreachable) means no start", async () => {
+      for (const broken of [async () => Promise.reject(new Error("timed out")), async () => ({ agents: [], issues: [], reachable: false })]) {
+        const svc = svcWith(slow);
+        const id = await makePod(svc, "u1");
+        await store.update(id, { lastActiveAt: new Date(Date.now() - 48 * 3600_000).toISOString() }); // "abandoned" by the unknown-status rule
+        const probe = provider.podHealth;
+        const run = await waitThen(image(svc), () => (provider.podHealth = broken as never));
+        expect(await run.done).toEqual([]);
+        await untouched(id);
+        provider.podHealth = probe;
+        await store.update(id, { autoUpdate: "off" });
+      }
+    });
+
+    it("an unread transcript on an old image (no activity in its health) means no start", async () => {
+      const svc = svcWith(slow);
+      const id = await makePod(svc, "u1");
+      const run = await waitThen(image(svc), () => (provider.exec = async () => Promise.reject(new Error("timed out"))));
+      expect(await run.done).toEqual([]);
+      await untouched(id);
+    });
+
+    it("asks only the pod whose turn it is", async () => {
+      const svc = svcWith(slow);
+      const id = await makePod(svc, "u1");
+      const other = await makePod(svc, "u1", PIN);
+      const asked: string[] = [];
+      const probe = provider.podHealth.bind(provider);
+      const run = await waitThen(image(svc), () => {
+        provider.podHealth = (async (pid: string) => (asked.push(pid), probe())) as typeof provider.podHealth;
+      });
+      expect(await run.done).toEqual([id]);
+      expect(asked).toContain(id);
+      expect(asked).not.toContain(other);
+    });
+
+    it("a skipped pod leaves its slot and the 60 s gap to the next one", async () => {
+      const svc = svcWith({ autoGate: { gapMs: 60_000, pollMs: 10, maxWaitMs: 5_000 } });
+      await makePod(svc, "u1");
+      const next = await makePod(svc, "u2");
+      const run = await waitThen(image(svc), () => (provider.agentStatusResult = "busy"));
+      expect(await run.done).toEqual([]);
+      provider.agentStatusResult = "idle";
+      expect(await (await svc.updateIdlePods("u2", PIN, DWELL, IMAGE)).done).toEqual([next]);
+    });
+
+    it("update when idle: a pod found busy at its turn keeps its first mark, so the sweep tries again", async () => {
+      const svc = svcWith(slow);
+      const id = await makePod(svc, "u1");
+      const mark = new Date(Date.now() - 3600_000).toISOString();
+      await store.update(id, { updateWhenIdleSince: mark });
+      await waitThen(
+        () => svc.updatePendingWhenIdle("u1", PIN, DWELL, IMAGE),
+        () => (provider.agentStatusResult = "busy"),
+      );
+      await vi.waitFor(async () => expect((await store.get(id))?.updateQueuedSince ?? null).toBeNull());
+      expect((await store.get(id))?.updateWhenIdleSince).toBe(mark);
+      expect(provider.updatedImages).toEqual([]);
+    });
+
+    it("the owner's bulk click is not asked again: it updates what it picked, as before", async () => {
+      const svc = svcWith();
+      for (let i = 0; i < 3; i++) await makePod(svc, "u1");
+      const s = holdRecreates();
+      expect((await svc.startBulkUpdate("u1", PIN, DWELL, IMAGE)).started).toHaveLength(3);
+      provider.agentStatusResult = "busy";
+      await vi.waitFor(() => {
+        s.holds.splice(0).forEach((h) => h());
+        expect(s.starts).toHaveLength(3);
+      });
+    });
   });
 
   describe("frozen pod (VM running, agent silent)", () => {

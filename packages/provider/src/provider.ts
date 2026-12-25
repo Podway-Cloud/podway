@@ -43,10 +43,10 @@ export interface SandboxProvider {
   /** Host-level stats for the self-hosted box this provider runs (backoffice).
    * Optional — providers without a "box" concept (Fly) omit it. */
   boxStats?(): Promise<BoxStats>;
-  /** Cheap box-health read for the automatic-update gate: the host's measured MemAvailable (MB; null when
-   * the box publishes none or it is stale). Throws when the host API does not answer. Optional — a provider
+  /** Cheap box-health read for the automatic-update gate: the host's measured MemAvailable (MB) and its
+   * 1-min load per core (each null when the box publishes none or it is stale). Throws when the host API does not answer. Optional — a provider
    * without it (LocalProvider, self-host) is never held back by the gate. */
-  hostHealth?(): Promise<{ availMb: number | null }>;
+  hostHealth?(): Promise<{ availMb: number | null; loadPerCore?: number | null }>;
   /** Power-cycle a frozen guest (`incus restart --force`). Optional: without it a frozen pod is only reported. */
   forceRestart?(id: string): Promise<void>;
   /** Host-measured cumulative counters for one running VM (abuse watch): CPU time and bytes the VM

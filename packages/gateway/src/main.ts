@@ -2,7 +2,7 @@ import path from "node:path";
 import type { IncomingMessage } from "node:http";
 import { createAuth, getSessionUserId, notifyOps, sendDunningEmail, sendEmail, type AuthEnv } from "@podway/auth";
 import { verifyBridgeToken, PREVIEW_SESSION_COOKIE, BRIDGE_TOKEN_PARAM } from "@podway/auth/bridge-token";
-import { PodService, DrizzlePodStore, FetchMemory, AgentMessages, AgentsChat, RelayService, SecretVault, DrizzleSecretStore, CustomDomainService, FlyCertIssuer, BillingService, DunningService, LoginReminderService, drizzleReminderDeps, StallReminderService, drizzleStallDeps, AppWatchService, AppAutoUpdateService, FleetHealthService, PodOpsAlerts, opsText, NightUpdateService, IDLE_UPDATE_DWELL_MS, DomainCertWatch, DomainUptimeWatch, type UptimeState, PodReports, SYSTEM_SENDER, notifyDomainLive, stripeConfigured, loadBadgeOn, bundleBehind } from "@podway/control-plane";
+import { PodService, DrizzlePodStore, FetchMemory, AgentMessages, AgentsChat, RelayService, SecretVault, DrizzleSecretStore, CustomDomainService, FlyCertIssuer, BillingService, DunningService, LoginReminderService, drizzleReminderDeps, StallReminderService, drizzleStallDeps, AppWatchService, AppAutoUpdateService, FleetHealthService, PodOpsAlerts, opsText, NightUpdateService, IDLE_UPDATE_DWELL_MS, DomainCertWatch, DomainUptimeWatch, type UptimeState, type NightRunOpts, PodReports, SYSTEM_SENDER, notifyDomainLive, stripeConfigured, loadBadgeOn, bundleBehind } from "@podway/control-plane";
 import { RelayRegistry } from "./relay-registry.js";
 import {
   IncusProvider,
@@ -16,6 +16,7 @@ import tls from "node:tls";
 import { credKeyFromEnv } from "@podway/shared/crypto";
 import { offerRamGb } from "@podway/shared";
 import { GatewayServer } from "./server.js";
+import { eventLoopWatch } from "./event-loop-watch.js";
 import { incusWatchdog } from "./incus-watchdog.js";
 import { edgeAuthority, edgeToken } from "./edge.js";
 import { parseEdgeBoxes, syncEdgeDns } from "./edge-dns.js";
@@ -110,6 +111,8 @@ async function main(): Promise<void> {
   const control: PodService = new PodService(provider, podStore, {
     latestBundleFor,
     podReports,
+    // This one small machine also carries every preview and terminal: no automatic update starts while it lags.
+    autoHold: eventLoopWatch(Number(process.env.PODWAY_UPDATE_MAX_LOOP_DELAY_MS ?? 200)),
     // Frozen guest (VM running, agent silent 10 min) — the 2026-09-29 "resuming…" forever. Ops alert only where
     // Podway cannot restart it itself (onPodFrozen covers the rest).
     onPodUnresponsive: (p, i) => podAlerts.unresponsive(p, i),
@@ -706,6 +709,10 @@ async function main(): Promise<void> {
   const nightMs = Number(process.env.PODWAY_NIGHT_UPDATE_SWEEP_MS ?? 15 * 60_000);
   // "Update when ready" for busy pods (#487) — off by default since 2026-10-20 (see askReady below).
   const updateWhenReady = process.env.PODWAY_UPDATE_WHEN_READY === "1";
+  // Try the night run on named pods alone (comma-separated pod ids): no other pod or account is touched, and
+  // the update-when-idle / when-ready sweeps stay off. Empty = everyone.
+  const nightOnly = new Set((process.env.PODWAY_NIGHT_UPDATE_ONLY ?? "").split(",").map((s) => s.trim()).filter(Boolean));
+  const only = nightOnly.size ? nightOnly : undefined;
   const nightPin = process.env.PODWAY_INCUS_IMAGE_DIGEST ?? null;
   const nightImage = process.env.PODWAY_BASE_IMAGE;
   // App bundles (fast-ship-loop D4): after the image step, the current bundle goes to idle pods whose IMAGE
@@ -731,9 +738,9 @@ async function main(): Promise<void> {
         bundleBehind(p, p.imageDigest ? (byDigest.get(shortDigest(p.imageDigest)) ?? null) : null, cur, p.bundleId ? bundleVersions.get(p.bundleId) : null),
     };
   };
-  const bundleStep = async (ownerId: string): Promise<string[]> => {
+  const bundleStep = async (ownerId: string, run: NightRunOpts): Promise<string[]> => {
     const t = bundleAutoApply ? await bundleTarget() : null;
-    return t ? control.applyBundleToIdlePods(ownerId, nightPin, IDLE_UPDATE_DWELL_MS, t.delivery, t.behind) : [];
+    return t ? control.applyBundleToIdlePods(ownerId, nightPin, IDLE_UPDATE_DWELL_MS, t.delivery, t.behind, undefined, run) : [];
   };
   if (nightMs > 0 && nightPin && nightImage && process.env.PODWAY_EDITION !== "oss") {
     const night = new NightUpdateService({
@@ -742,7 +749,12 @@ async function main(): Promise<void> {
           await db
             .select({ id: user.id, tz: user.nightUpdateTz, name: user.name, email: user.email, ranOn: user.nightUpdateRanOn })
             .from(user)
-            .where(eq(user.nightUpdateOff, false))
+            .where(
+              and(
+                eq(user.nightUpdateOff, false),
+                only ? inArray(user.id, db.select({ id: pods.ownerId }).from(pods).where(inArray(pods.id, [...only]))) : undefined,
+              ),
+            )
         ).map((o) => ({ ...o, tz: o.tz ?? "UTC" })), // tz not learned yet → UTC
       // Claim tonight atomically: only one writer flips the date, so a deploy (or two overlapping
       // machines) never runs the owner twice.
@@ -755,20 +767,25 @@ async function main(): Promise<void> {
             .returning({ id: user.id })
         ).length > 0,
       behindPods: async (ownerId) => {
+        const behind = (await control.podsBehind(ownerId, nightPin)).filter((p) => !only || only.has(p.id));
+        if (!behind.length) return []; // nothing behind: do not probe this owner's pods
         const held = await control.updateHolds(ownerId); // a running job holds the update (update-hold)
-        return (await control.podsBehind(ownerId, nightPin)).map((p) => ({ ...p, hold: held.get(p.id)?.reason ?? null }));
+        return behind.map((p) => ({ ...p, hold: held.get(p.id)?.reason ?? null }));
       },
-      updateIdle: async (ownerId) => [
-        ...(await control.updateIdlePods(ownerId, nightPin, IDLE_UPDATE_DWELL_MS, nightImage)).started,
-        ...(await bundleStep(ownerId).catch((e) => {
+      updateIdle: async (ownerId, night) => {
+        const run = { ...night, only };
+        const image = await control.updateIdlePods(ownerId, nightPin, IDLE_UPDATE_DWELL_MS, nightImage, undefined, run);
+        // Not awaited (it ends when its last switch ends): it reads the same owner's cached signals.
+        const bundles = bundleStep(ownerId, run).catch((e) => {
           console.error("bundle_auto_apply_failed", e);
           return [] as string[];
-        })),
-      ],
+        });
+        return { ...image, done: Promise.all([image.done, bundles]).then((r) => r.flat()) };
+      },
       // Busy pods: ask their agent to get ready (once per image); the sweep below updates them later.
       // OFF unless PODWAY_UPDATE_WHEN_READY=1 (owner, 2026-10-20): an agent said "ready" while a nightly
       // crawl ran inside its service, and the update killed the crawl two nights running.
-      askReady: updateWhenReady ? (ownerId, skip) => control.askBusyPodsToGetReady(ownerId, nightPin, skip) : undefined,
+      askReady: updateWhenReady && !only ? (ownerId, skip) => control.askBusyPodsToGetReady(ownerId, nightPin, skip) : undefined,
       readyUpdatedSince: (ownerId, sinceMs) => control.readyUpdatesSince(ownerId, sinceMs),
       sendEmail: (to, subject, content) => sendEmail(to, subject, content),
       appUrl: reminderAppUrl,
@@ -783,7 +800,7 @@ async function main(): Promise<void> {
     // Update when idle (owner, 2026-11-12): pods the owner's bulk "Update idle pods" skipped as busy update as
     // soon as they are idle — any time of day, same rules and handoff. Only owners with a marked pod are read.
     const whenIdleMs = Number(process.env.PODWAY_UPDATE_WHEN_IDLE_SWEEP_MS ?? 2 * 60_000);
-    if (whenIdleMs > 0)
+    if (whenIdleMs > 0 && !only)
       setInterval(() => {
         void (async () => {
           const owners = await db.selectDistinct({ id: pods.ownerId }).from(pods).where(isNotNull(pods.updateWhenIdleSince));
@@ -799,7 +816,7 @@ async function main(): Promise<void> {
       }, whenIdleMs).unref();
     // All day: update the pods whose agent said it is ready (asked by the night run). Same owners,
     // same image; the agent picked its own safe point, so the time of day does not matter.
-    if (updateWhenReady) setInterval(() => {
+    if (updateWhenReady && !only) setInterval(() => {
       void (async () => {
         const owners = await db.select({ id: user.id }).from(user).where(eq(user.nightUpdateOff, false));
         for (const o of owners) {

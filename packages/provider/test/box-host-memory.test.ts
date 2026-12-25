@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import type { BoxStats } from "@podway/shared";
-import { withHostMemory } from "../src/incus/provider.js";
+import { IncusProvider, withHostMemory } from "../src/incus/provider.js";
 
 // Incus's view on 2026-10-01: 49 GB "used" of 130, because guest RAM (a memfd) counts as cache.
 const incusView: BoxStats = {
@@ -25,6 +25,13 @@ describe("box stats use the box's own memory numbers", () => {
     const b = withHostMemory(incusView, pub({ swapTotalMb: 8_182, swapFreeMb: 11 }), NOW);
     expect(b.swapTotalMb).toBe(8_182);
     expect(b.swapUsedMb).toBe(8_171);
+  });
+  it("hostHealth gives free memory and load per core, and null for what the box does not publish", async () => {
+    const health = (o: object) =>
+      new IncusProvider({ serverConfig: async () => ({ "user.podway.hostmem": pub({ t: Date.now() / 1000, ...o }) }) } as never, {} as never).hostHealth();
+    expect(await health({ load1: 48, cores: 24 })).toEqual({ availMb: 28_000, loadPerCore: 2 });
+    expect(await health({})).toEqual({ availMb: 28_000, loadPerCore: null }); // the box still runs the old script
+    expect(await health({ load1: 48, cores: 24, t: 1 })).toEqual({ availMb: null, loadPerCore: null }); // stale
   });
   it("carries box memory pressure (PSI some avg60)", () => {
     expect(withHostMemory(incusView, pub({ psi60: 3.5 }), NOW).memPressure).toBe(3.5);

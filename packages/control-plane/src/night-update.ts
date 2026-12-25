@@ -5,7 +5,8 @@
  * email one summary: what updated, what was skipped and why. Default ON since 2026-10-15 (user.night_update_off).
  *
  * Pure of I/O: every side effect is a dependency. The box is protected by updateIdlePods' own
- * concurrency cap + the global recreate gate (no separate "a pod-base build is running" signal exists).
+ * concurrency cap, the per-box gate, tonight's per-box cap and `mayStart` (the owner's window). Owners are read
+ * one after another; the email goes out when the owner's batch has ENDED, so it names what really updated.
  * The "ran tonight" mark is durable (user.night_update_ran_on, via markRan): a gateway deploy inside the
  * window re-sent the summary on 2026-11-15 when it lived only in memory. The in-memory map is a fast path.
  */
@@ -38,10 +39,14 @@ export interface NightUpdateDeps {
    * (another gateway machine claimed it, e.g. during a rolling deploy) → skip. Absent = memory only. */
   markRan?: (ownerId: string, date: string) => Promise<boolean>;
   behindPods: (ownerId: string) => Promise<BehindPod[]>;
-  /** PodService.updateIdlePods for this owner → the pod ids it started. */
-  updateIdle: (ownerId: string) => Promise<string[]>;
+  /** PodService.updateIdlePods for this owner. `night` = their local date (the cap's key); `mayStart` = still
+   * inside their window. `waiting` = eligible but over the cap; `done` = the ids that really updated. */
+  updateIdle: (
+    ownerId: string,
+    run: { night: string; mayStart: () => boolean },
+  ) => Promise<{ started: string[]; waiting: string[]; done: Promise<string[]> }>;
   /** Ask the agents of the pods tonight's run could not update to get ready (PodService
-   * .askBusyPodsToGetReady); `skip` = the ids updateIdle just started. Absent = old behavior. */
+   * .askBusyPodsToGetReady); `skip` = the ids updateIdle started or left waiting. Absent = old behavior. */
   askReady?: (ownerId: string, skip: string[]) => Promise<string[]>;
   /** Names of pods updated since `sinceMs` because their agent said ready (for the email). */
   readyUpdatedSince?: (ownerId: string, sinceMs: number) => Promise<string[]>;
@@ -52,6 +57,8 @@ export interface NightUpdateDeps {
 
 export const NIGHT_START_HOUR = 3;
 export const NIGHT_END_HOUR = 5;
+
+const inWindow = (hour: number) => hour >= NIGHT_START_HOUR && hour < NIGHT_END_HOUR;
 
 /** The owner's local date (YYYY-MM-DD) and hour, or null for an unknown timezone. */
 export function localDateHour(now: Date, tz: string): { date: string; hour: number } | null {
@@ -84,6 +91,8 @@ export interface SummaryOpts {
   asked?: boolean;
   /** Names of pods updated since the last email because their agent said ready. */
   readyUpdated?: string[];
+  /** Pods that were eligible but did not update: over the cap, night over, busy box, or a failed try. */
+  waiting?: ReadonlySet<string>;
 }
 
 export function nightSummary(
@@ -92,7 +101,8 @@ export function nightSummary(
   opts: SummaryOpts = {},
 ): { subject: string; paragraphs: string[] } | null {
   const updated = behind.filter((p) => started.has(p.id));
-  const rest = behind.filter((p) => !started.has(p.id));
+  const left = behind.filter((p) => !started.has(p.id) && opts.waiting?.has(p.id));
+  const rest = behind.filter((p) => !started.has(p.id) && !left.includes(p));
   const off = rest.filter((p) => p.autoUpdate === "off");
   const t3 = rest.filter((p) => p.autoUpdate !== "off" && p.t3Control);
   const down = rest.filter((p) => p.autoUpdate !== "off" && !p.t3Control && p.status !== "running");
@@ -100,7 +110,7 @@ export function nightSummary(
   const busy = rest.filter((p) => !off.includes(p) && !t3.includes(p) && !down.includes(p) && !held.includes(p));
   const ready = opts.readyUpdated ?? [];
   // Only an update or a retry is news. Pods we never touch (off, suspended, T3) would otherwise mail
-  // the same lines every night.
+  // the same lines every night. Neither is a pod that only waits for its turn.
   if (!updated.length && !busy.length && !ready.length && !held.length) return null;
   const one = (n: number, a: string, b: string) => (n === 1 ? a : b);
   const paragraphs: string[] = [];
@@ -122,6 +132,7 @@ export function nightSummary(
           : `${names(busy)} ${one(busy.length, "was", "were")} busy, so we left ${one(busy.length, "it", "them")} alone. We'll try again tonight.`,
     );
   }
+  if (left.length) paragraphs.push(`${names(left)} ${one(left.length, "is", "are")} still waiting for the update. We'll try again tonight.`);
   // One line per held pod: the reason is the point (what kept it from updating).
   for (const p of held) paragraphs.push(`**${p.name ?? p.id}** had a job running (${p.hold!.replace(/\*/g, "")}), so we left it alone. We'll try again tonight.`);
   if (t3.length) paragraphs.push(`${names(t3)} ${one(t3.length, "is", "are")} being driven by T3 Code, so we skipped ${one(t3.length, "it", "them")}.`);
@@ -147,15 +158,28 @@ export function nightSummary(
 export class NightUpdateService {
   private readonly ranOn = new Map<string, string>(); // ownerId → local date of the last run
 
+  private sweeping = false;
+
   constructor(private readonly deps: NightUpdateDeps) {}
 
-  /** One pass (call every ~15 min). Returns the owners that ran this pass. */
+  /** One pass (call every ~15 min; a pass still running is never doubled). Returns the owners that ran. */
   async sweep(): Promise<string[]> {
-    const now = (this.deps.now ?? (() => new Date()))();
+    if (this.sweeping) return [];
+    this.sweeping = true;
+    try {
+      return await this.pass();
+    } finally {
+      this.sweeping = false;
+    }
+  }
+
+  private async pass(): Promise<string[]> {
+    const clock = this.deps.now ?? (() => new Date());
     const ran: string[] = [];
     for (const o of await this.deps.listOwners()) {
+      const now = clock(); // per owner: a long pass must not run anyone after their window
       const local = localDateHour(now, o.tz);
-      if (!local || local.hour < NIGHT_START_HOUR || local.hour >= NIGHT_END_HOUR) continue;
+      if (!local || !inWindow(local.hour)) continue;
       if (o.ranOn === local.date || this.ranOn.get(o.id) === local.date) continue;
       this.ranOn.set(o.id, local.date);
       // A failed write still runs (the in-memory mark guards this process), like before persistence.
@@ -168,11 +192,16 @@ export class NightUpdateService {
         if (readyUpdated.length) await this.email(o, [], new Set(), { asked: true, readyUpdated });
         continue;
       }
-      const started = new Set(await this.deps.updateIdle(o.id).catch(() => []));
+      const mayStart = () => inWindow(localDateHour(clock(), o.tz)!.hour);
+      const run = await this.deps.updateIdle(o.id, { night: local.date, mayStart }).catch(() => ({ started: [], waiting: [], done: Promise.resolve([]) }));
+      const picked = [...run.started, ...run.waiting];
       const asked = this.deps.askReady !== undefined;
-      if (asked) await this.deps.askReady!(o.id, [...started]).catch(() => []);
+      if (asked) await this.deps.askReady!(o.id, picked).catch(() => []);
       const readyUpdated = (await this.deps.readyUpdatedSince?.(o.id, now.getTime() - 24 * 3600_000).catch(() => [])) ?? [];
-      await this.email(o, behind, started, { asked, readyUpdated });
+      // Not awaited: this owner's updates may take an hour, and the next owner must not wait for them.
+      void run.done
+        .catch(() => [] as string[])
+        .then((updated) => this.email(o, behind, new Set(updated), { asked, readyUpdated, waiting: new Set(picked) }));
     }
     return ran;
   }

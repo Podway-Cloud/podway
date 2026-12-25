@@ -165,6 +165,21 @@ const GLOBAL_RECREATE_LIMIT = 2;
 const AUTO_RECREATE_GAP_MS = 60_000;
 /** Below this host MemAvailable the box is too tight for a recreate. A calibration knob, so env-tunable. */
 const BOX_MIN_AVAIL_MB = Number(process.env.PODWAY_UPDATE_MIN_AVAIL_MB ?? 8 * 1024);
+/** Above this host load per core (1 min) the box is too busy. Only when the box publishes its load. */
+const BOX_MAX_LOAD_PER_CORE = Number(process.env.PODWAY_UPDATE_MAX_LOAD ?? 1.5);
+/** Pods ONE night may update per box; the rest wait for the next night. */
+const NIGHT_MAX_PER_BOX = Number(process.env.PODWAY_NIGHT_UPDATE_MAX_PER_BOX ?? 10);
+/** One box's recreate slots, and its automatic starts: one turn at a time, AUTO_RECREATE_GAP_MS apart. */
+interface BoxTurns {
+  gate: AdmissionGate;
+  turns: Promise<unknown>;
+  lastStart: number;
+  pause: { until: number; reason: string } | null;
+}
+const NIGHT_OVER = "the owner's night window is over";
+const NOT_IDLE = "the pod is no longer idle";
+/** Budget for the still-idle check at a pod's turn: it holds a slot, so no answer in time = not started. */
+const STILL_OK_MS = 15_000;
 /** incusd answering slower than this = busy. */
 const BOX_SLOW_API_MS = 5_000;
 /** Still unhealthy after this long → the remaining automatic updates are deferred for AUTO_PAUSE_MS. */
@@ -266,9 +281,20 @@ export const UNRESPONSIVE_MS = 10 * 60_000;
 /** Crash restarts per pod per hour before the gateway stops restarting it and only alerts. */
 export const CRASH_RESTARTS_PER_HOUR = 3;
 export type UpdateIssue = "update-keeps-failing" | "update-left-pod-off";
+/** Limits of one owner's night run. `night` = the owner's local date (the per-box cap counts per date);
+ * `mayStart` turns false when their window ends; `only` = look at these pods alone. */
+export interface NightRunOpts {
+  night?: string;
+  mayStart?: () => boolean;
+  only?: ReadonlySet<string>;
+}
+
 /** An automatic update run (not the owner's click): failures are quiet `update_deferred` events. */
 interface AutoRun {
   attempt: number;
+  /** Asked when the pod's turn comes (it may have waited an hour): may it still be interrupted? */
+  stillOk: (id: string) => Promise<boolean>;
+  mayStart?: () => boolean;
 }
 const UNTOUCHED_MSG = "The update did not start. Your pod still runs the old version.";
 
@@ -349,6 +375,11 @@ export interface PodServiceConfig {
   /** Box-health gate timings (tests shrink them). Defaults: 60 s between automatic starts, poll every 30 s,
    * give up after 20 min. */
   autoGate?: { gapMs?: number; pollMs?: number; maxWaitMs?: number };
+  /** Why THIS process is too busy to start an automatic update (the gateway also carries every preview and
+   * terminal), or null. Treated like an unhealthy box. */
+  autoHold?: () => string | null;
+  /** Night cap per box. Default PODWAY_NIGHT_UPDATE_MAX_PER_BOX (10). */
+  nightMaxPerBox?: number;
   /** After a pod is deleted (owner or admin): clean up what hangs off it, e.g. its custom domains.
    *  Best-effort — a failure is logged, never resurrects the pod. */
   onPodDestroyed?: (pod: PodRecord) => Promise<void>;
@@ -1940,7 +1971,7 @@ export class PodService {
     try {
       // A resize recreates the machine exactly like an update does, so it shares the ceiling —
       // gating only updates would let a wave of resizes saturate the box unnoticed.
-      const info = await this.recreateGate.run(`resize:${id}`, () =>
+      const info = await this.box(rec.provider).gate.run(`resize:${id}`, () =>
         this.providerFor(rec.provider).resize(id, resources, (stage) => {
           const key = stepForProviderStage(stage);
           if (key) void this.opStep(id, key, "active");
@@ -3598,20 +3629,23 @@ export class PodService {
     /** `only`: look at these pods alone (the update-when-idle sweep). `skipped`: collects WHY each other
      * behind pod was left out — the owner's bulk update reports it. */
     /** `maxAgeMs`: how old the live signals may be (default: the 10 s poll cache); 0 for a fresh read. */
-    opts: { only?: ReadonlySet<string>; skipped?: Map<string, UpdateSkipReason>; maxAgeMs?: number } = {},
+    /** `turnOf`: this one pod's turn has come. Probes it alone, never from a cache or a probe already under way;
+     * ignores its own queued mark; a pod that does not answer is not eligible. */
+    opts: { only?: ReadonlySet<string>; skipped?: Map<string, UpdateSkipReason>; maxAgeMs?: number; turnOf?: string } = {},
   ): Promise<Map<string, { reason: IdleUpdateReason; idleMin: number; agentStatus: string | null }>> {
     const out = new Map<string, { reason: IdleUpdateReason; idleMin: number; agentStatus: string | null }>();
     if (!pin && !behind) return out;
     const isTarget = behind ?? ((p: PodRecord) => isBehind(p, pin!));
     const skip = (id: string, why: UpdateSkipReason) => opts.skipped?.set(id, why);
     const now = Date.now();
-    const [pods, live] = await Promise.all([this.listPods(ownerId), this.ownerLiveSignals(ownerId, { maxAgeMs: opts.maxAgeMs })]);
+    const [pods, live] = await Promise.all([this.listPods(ownerId), opts.turnOf ? this.gatherLiveSignals(ownerId, opts.turnOf) : this.ownerLiveSignals(ownerId, { maxAgeMs: opts.maxAgeMs })]);
     const liveBy = new Map(live.map((l) => [l.id, l]));
     for (const p of pods) {
       if (opts.only && !opts.only.has(p.id)) continue;
+      if (opts.turnOf && (p.id !== opts.turnOf || liveBy.get(p.id)?.unreachable !== false)) continue;
       if (!isTarget(p)) continue;
       // Already updating, or queued in a running batch: spoken for, so neither offered nor "skipped".
-      if (p.updatingSince || (p.updateQueuedSince && now - Date.parse(p.updateQueuedSince) < QUEUE_STALE_MS)) continue;
+      if (p.updatingSince || (!opts.turnOf && p.updateQueuedSince && now - Date.parse(p.updateQueuedSince) < QUEUE_STALE_MS)) continue;
       if (p.status !== "running") {
         skip(p.id, "not running");
         continue;
@@ -3727,11 +3761,25 @@ export class PodService {
       if (rec) await this.emit(rec, "night_update_reason", p.why).catch(() => undefined);
     }
     const started = [...full.map((p) => p.id), ...quick];
+    // Queueing clears "update when idle"; a pod found busy at its turn gets its FIRST stamp back, so the sweep
+    // tries it again later and the one-day expiry still holds.
+    const marks = new Map((auto ? await this.store.listByOwner(ownerId) : []).map((p) => [p.id, p.updateWhenIdleSince ?? null]));
+    const autoRun = (behind?: (p: PodRecord) => boolean): AutoRun | undefined => {
+      if (!auto) return undefined;
+      const idle = this.stillIdle(ownerId, pin, dwellMs, behind);
+      return {
+        attempt: 1,
+        stillOk: async (id) => {
+          const ok = await idle(id).catch(() => false);
+          if (!ok) await this.store.update(id, { updateWhenIdleSince: marks.get(id) ?? null }).catch(() => undefined);
+          return ok;
+        },
+      };
+    };
     await this.markUpdateQueue(started);
-    const recheck = auto ? this.stillIdle(ownerId, pin, dwellMs) : undefined;
-    if (full.length) void this.runIdleUpdateBatch(ownerId, full.map((p) => p.id), image, concurrency, recheck);
+    if (full.length) void this.runIdleUpdateBatch(ownerId, full.map((p) => p.id), image, concurrency, autoRun());
     if (quick.length)
-      void this.runBundleLanes(ownerId, quick, bundle!.delivery, concurrency, auto).catch((e) =>
+      void this.runBundleLanes(ownerId, quick, bundle!.delivery, concurrency, autoRun(this.bundleOnly(pin, bundle!.behind))).catch((e) =>
         this.log.warn("bulk_bundle_update_failed", { ownerId, err: String(e) }),
       );
     await this.markUpdateWhenIdle(plan.skipped.filter((s) => UPDATE_WHEN_IDLE_REASONS.has(s.reason)).map((s) => s.id));
@@ -3822,7 +3870,13 @@ export class PodService {
     for (const p of ready) await this.emit(p, "update_when_ready", { pin });
     const ids = ready.map((p) => p.id);
     await this.markUpdateQueue(ids);
-    void this.runIdleUpdateBatch(ownerId, ids, image, concurrency, async () => new Set<string>()); // auto, no same-night retry
+    // Auto, no same-night retry. The agent chose this moment, so "idle" is not asked again, only the rest.
+    const stillOk = async (id: string): Promise<boolean> => {
+      const l = (await this.gatherLiveSignals(ownerId, id)).find((x) => x.id === id);
+      const p = await this.store.get(id);
+      return !!p && this.readyCandidate(p) && l?.unreachable === false && !activeUpdateHold(l, Date.now());
+    };
+    void this.runIdleUpdateBatch(ownerId, ids, image, concurrency, { attempt: 1, stillOk }, false);
     return ids;
   }
 
@@ -3854,19 +3908,24 @@ export class PodService {
 
   /** Fleet-updates (A): start an image update on every eligible idle pod. Kicks each off sequentially
    * (startPodImageUpdate returns immediately; the recreate runs async) so we don't burst the box, and
-   * re-checks eligibility server-side — never trusts a client-supplied list. */
+   * re-checks eligibility server-side — never trusts a client-supplied list.
+   * `started`: queued now. `waiting`: eligible, but over tonight's cap (not queued). `done`: the ids that
+   * really updated, once the batch has ended. */
   async updateIdlePods(
     ownerId: string,
     pin: string | null,
     dwellMs: number,
     image: string,
     concurrency = BULK_UPDATE_CONCURRENCY,
-  ): Promise<{ started: string[] }> {
-    const reasons = await this.idleUpdateReasons(ownerId, pin, dwellMs);
-    const slugs = [...reasons.keys()];
-    if (slugs.length === 0) return { started: [] };
+    opts: NightRunOpts = {},
+  ): Promise<{ started: string[]; waiting: string[]; done: Promise<string[]> }> {
+    const reasons = await this.idleUpdateReasons(ownerId, pin, dwellMs, undefined, { only: opts.only });
+    const slugs = await this.takeNightSlots([...reasons.keys()], opts.night);
+    const waiting = [...reasons.keys()].filter((id) => !slugs.includes(id));
+    if (slugs.length === 0) return { started: [], waiting, done: Promise.resolve([]) };
     // Record WHY each pod qualified before it is recreated (an old question is interrupted by design).
-    for (const [id, why] of reasons) {
+    for (const id of slugs) {
+      const why = reasons.get(id)!;
       const rec = await this.store.get(id).catch(() => null);
       if (rec) await this.emit(rec, "night_update_reason", why).catch(() => undefined);
     }
@@ -3883,15 +3942,40 @@ export class PodService {
     // was N simultaneous Incus recreates on the box (a thundering herd at fleet scale). Detached so
     // the action returns immediately; each pod's row flips to "updating" only when its recreate
     // actually starts, so the cards roll through the waves honestly.
-    void this.runIdleUpdateBatch(ownerId, slugs, image, concurrency, this.stillIdle(ownerId, pin, dwellMs));
-    return { started: slugs };
+    const done = this.runIdleUpdateBatch(ownerId, slugs, image, concurrency, {
+      attempt: 1,
+      stillOk: this.stillIdle(ownerId, pin, dwellMs),
+      mayStart: opts.mayStart,
+    });
+    return { started: slugs, waiting, done };
+  }
+
+  /** The ids that still fit under tonight's per-box cap (no `night` = no cap). A picked pod keeps its slot even
+   * if its update is deferred. ponytail: counted in memory, so a gateway restart inside the window starts the
+   * count again; count tonight's `updated` events if that ever matters. */
+  private async takeNightSlots(ids: string[], night?: string): Promise<string[]> {
+    if (!night) return ids;
+    const out: string[] = [];
+    for (const id of ids) {
+      const key = `${night} ${this.boxOf((await this.store.get(id).catch(() => null))?.provider)}`;
+      const used = this.nightUsed.get(key) ?? 0;
+      if (!(used < (this.config.nightMaxPerBox ?? NIGHT_MAX_PER_BOX))) continue;
+      this.nightUsed.set(key, used + 1);
+      out.push(id);
+    }
+    return out;
   }
 
   /** Idle pods a bundle update reaches: behind the bundle, NOT behind the pinned image (the image update
    * takes those), under the same idle rules as the image update. One rule for the night run and the
    * owner's bulk "Update idle pods" (bundle-only pods showed "Update available" but no bulk button). */
-  async idleBundlePods(ownerId: string, pin: string | null, dwellMs: number, behind: (p: PodRecord) => boolean): Promise<string[]> {
-    return [...(await this.idleUpdateReasons(ownerId, pin, dwellMs, (p) => !(pin && isBehind(p, pin)) && behind(p))).keys()];
+  async idleBundlePods(ownerId: string, pin: string | null, dwellMs: number, behind: (p: PodRecord) => boolean, only?: ReadonlySet<string>): Promise<string[]> {
+    return [...(await this.idleUpdateReasons(ownerId, pin, dwellMs, this.bundleOnly(pin, behind), { only })).keys()];
+  }
+
+  /** Behind the bundle and NOT behind the pinned image. */
+  private bundleOnly(pin: string | null, behind: (p: PodRecord) => boolean): (p: PodRecord) => boolean {
+    return (p) => !(pin && isBehind(p, pin)) && behind(p);
   }
 
   /**
@@ -3908,26 +3992,29 @@ export class PodService {
     bundle: BundleDelivery,
     behind: (p: PodRecord) => boolean,
     concurrency = BULK_UPDATE_CONCURRENCY,
+    opts: NightRunOpts = {},
   ): Promise<string[]> {
-    return this.runBundleLanes(ownerId, await this.idleBundlePods(ownerId, pin, dwellMs, behind), bundle, concurrency, true);
+    const ids = await this.takeNightSlots(await this.idleBundlePods(ownerId, pin, dwellMs, behind, opts.only), opts.night);
+    const stillOk = this.stillIdle(ownerId, pin, dwellMs, this.bundleOnly(pin, behind));
+    return this.runBundleLanes(ownerId, ids, bundle, concurrency, { attempt: 1, stillOk, mayStart: opts.mayStart });
   }
 
-  /** The pods still eligible for an idle update right now — the same-night retry re-checks, so an agent that
-   * started working since the first try is never interrupted. */
-  private stillIdle(ownerId: string, pin: string | null, dwellMs: number): () => Promise<Set<string>> {
-    return async () => new Set((await this.idleUpdateReasons(ownerId, pin, dwellMs)).keys());
+  /** Whether a picked pod is still eligible when its turn comes, by the same rules: an agent that started
+   * working since it was picked (or since the first try) is never interrupted. */
+  private stillIdle(ownerId: string, pin: string | null, dwellMs: number, behind?: (p: PodRecord) => boolean): (id: string) => Promise<boolean> {
+    return async (id) => (await this.idleUpdateReasons(ownerId, pin, dwellMs, behind, { turnOf: id })).has(id);
   }
 
   /** Switch these pods' bundles, `concurrency` at a time. Returns the ids that switched. */
-  private async runBundleLanes(ownerId: string, ids: string[], bundle: BundleDelivery, concurrency = BULK_UPDATE_CONCURRENCY, auto = false): Promise<string[]> {
+  private async runBundleLanes(ownerId: string, ids: string[], bundle: BundleDelivery, concurrency = BULK_UPDATE_CONCURRENCY, auto?: AutoRun): Promise<string[]> {
     const done: string[] = [];
     let next = 0;
     const lane = async (): Promise<void> => {
       while (next < ids.length) {
         const id = ids[next++]!;
         // A bundle switch restarts pod-agent and pulls parts: it shares the box-wide ceiling with recreates.
-        await this.recreateGate.run(`bundle:${id}`, async () => {
-          if (auto && (await this.autoDeferred(ownerId, id, "bundle"))) return;
+        await (await this.boxOfPod(id)).gate.run(`bundle:${id}`, async () => {
+          if (auto && (await this.autoDeferred(ownerId, id, "bundle", auto))) return;
           // The same per-pod guard as the owner's Update click: a pod already updating (an overlapping
           // sweep, or a manual Update) is skipped, never switched twice (2026-11-04).
           const rec = await this.claimBundleUpdate(ownerId, id, bundle).catch((e) => {
@@ -3936,7 +4023,7 @@ export class PodService {
           });
           if (!rec) return;
           // ponytail: no same-night retry for bundles (a switch is seconds; the next night retries it).
-          const r = await this.runBundleUpdate(ownerId, rec, id, bundle, auto ? { attempt: 1 } : undefined);
+          const r = await this.runBundleUpdate(ownerId, rec, id, bundle, auto);
           if (r.ok) done.push(id);
         });
       }
@@ -3946,20 +4033,27 @@ export class PodService {
   }
 
   /**
-   * The box-health gate for one AUTOMATIC update (caller holds a recreateGate slot). Turns are taken one at a
-   * time, AUTO_RECREATE_GAP_MS apart, and only while the box has BOX_MIN_AVAIL_MB free and incusd answers
-   * within BOX_SLOW_API_MS. Unhealthy for BOX_HEALTH_MAX_WAIT_MS → this and every automatic update for
+   * The box-health gate for one AUTOMATIC update (caller holds a slot of its box's gate). Turns are taken one at a
+   * time per box, AUTO_RECREATE_GAP_MS apart, and only while the box is healthy (boxUnhealthy) and
+   * this process is not overloaded (config.autoHold). Unhealthy for BOX_HEALTH_MAX_WAIT_MS → this and every automatic update on that box for
    * AUTO_PAUSE_MS is deferred: a quiet `update_deferred` (reason box_busy) — no banner, no email, no
    * same-night retry. Returns true when deferred. A provider with no hostHealth (self-host) is only staggered.
+   * `mayStart` false (the owner's night is over) or `stillOk` not true (the agent works again, or did not
+   * answer) → not started and no event: a later run takes it.
    */
-  private async autoDeferred(ownerId: string, id: string, kind: "image" | "bundle"): Promise<boolean> {
+  private async autoDeferred(ownerId: string, id: string, kind: "image" | "bundle", auto: AutoRun): Promise<boolean> {
     const rec = await this.store.get(id).catch(() => null);
     if (!rec || rec.ownerId !== ownerId) return false; // the update itself reports a missing pod
-    const turn = this.autoTurnChain.then(() => this.waitAutoTurn(this.providerFor(rec.provider)));
-    this.autoTurnChain = turn.catch(() => undefined);
+    const box = this.box(rec.provider);
+    const turn = box.turns.then(() => this.waitAutoTurn(box, this.providerFor(rec.provider), id, auto));
+    box.turns = turn.catch(() => undefined);
     const reason = await turn;
     if (!reason) return false;
     await this.clearUpdateQueue([id]);
+    if (reason === NIGHT_OVER || reason === NOT_IDLE) {
+      this.log.info("auto_update_not_started", { podId: id, kind, reason });
+      return true;
+    }
     await this.emit(rec, "update_deferred", { reason: "box_busy", error: reason, message: UNTOUCHED_MSG, touched: false, kind }).catch(
       () => undefined,
     );
@@ -3967,24 +4061,33 @@ export class PodService {
   }
 
   /** null = go; otherwise why the box is not fit for an automatic update. */
-  private async waitAutoTurn(prov: SandboxProvider): Promise<string | null> {
+  private async waitAutoTurn(box: BoxTurns, prov: SandboxProvider, id: string, auto: AutoRun): Promise<string | null> {
+    const mayStart = auto.mayStart ?? (() => true);
     const { gapMs = AUTO_RECREATE_GAP_MS, pollMs = 30_000, maxWaitMs = BOX_HEALTH_MAX_WAIT_MS } = this.config.autoGate ?? {};
-    if (this.autoPause && Date.now() < this.autoPause.until) return this.autoPause.reason;
-    const gap = this.lastAutoStart + gapMs - Date.now();
+    if (!mayStart()) return NIGHT_OVER;
+    if (box.pause && Date.now() < box.pause.until) return box.pause.reason;
+    const gap = box.lastStart + gapMs - Date.now();
     if (gap > 0) await new Promise((r) => setTimeout(r, gap));
     const deadline = Date.now() + maxWaitMs;
     for (;;) {
-      const bad = await this.boxUnhealthy(prov);
+      if (!mayStart()) return NIGHT_OVER;
+      const bad = this.config.autoHold?.() ?? (await this.boxUnhealthy(prov));
       if (!bad) break;
       if (Date.now() >= deadline) {
-        this.autoPause = { until: Date.now() + AUTO_PAUSE_MS, reason: bad };
+        box.pause = { until: Date.now() + AUTO_PAUSE_MS, reason: bad };
         this.log.warn("auto_update_paused_box_busy", { reason: bad, pauseMs: AUTO_PAUSE_MS });
         return bad;
       }
       this.log.info("auto_update_waiting_box_busy", { reason: bad });
       await new Promise((r) => setTimeout(r, pollMs));
     }
-    this.lastAutoStart = Date.now();
+    // Last, so nothing waits between this answer and the start. A pod that is not started leaves the gap unused.
+    const ok = await Promise.race([
+      auto.stillOk(id).catch(() => false),
+      new Promise<false>((r) => setTimeout(() => r(false), STILL_OK_MS).unref?.()),
+    ]);
+    if (!ok) return NOT_IDLE;
+    box.lastStart = Date.now();
     return null;
   }
 
@@ -3998,6 +4101,7 @@ export class PodService {
     const ms = Date.now() - t0;
     if (!h || ms > BOX_SLOW_API_MS) return `the box answered slowly (${ms} ms)`;
     if (h.availMb != null && h.availMb < BOX_MIN_AVAIL_MB) return `the box has ${h.availMb} MB free`;
+    if (h.loadPerCore != null && h.loadPerCore > BOX_MAX_LOAD_PER_CORE) return `the box load is ${h.loadPerCore.toFixed(1)} per core`;
     return null;
   }
 
@@ -4012,33 +4116,35 @@ export class PodService {
     concurrency: number,
     /** Set = an AUTOMATIC run: failures are quiet, and pods that failed before they were stopped get ONE
      * more try after the batch (when still eligible). 2026-11-30: 14 night updates died on an overloaded box. */
-    recheck?: () => Promise<Set<string>>,
-  ): Promise<void> {
-    const retry = await this.runImageLanes(ownerId, slugs, image, concurrency, recheck ? { attempt: 1 } : undefined);
-    if (!recheck || !retry.length) return;
+    auto?: AutoRun,
+    retryOnce = true,
+  ): Promise<string[]> {
+    const { retry, ok } = await this.runImageLanes(ownerId, slugs, image, concurrency, auto);
+    if (!auto || !retryOnce || !retry.length) return ok;
     await new Promise((r) => setTimeout(r, this.config.autoUpdateRetryDelayMs ?? 10 * 60_000));
-    const eligible = await recheck().catch(() => new Set<string>());
-    const again = retry.filter((id) => eligible.has(id));
-    if (again.length) await this.runImageLanes(ownerId, again, image, concurrency, { attempt: 2 });
+    ok.push(...(await this.runImageLanes(ownerId, retry, image, concurrency, { ...auto, attempt: 2 })).ok);
+    return ok;
   }
 
-  /** One pass of the lanes. Returns the pods whose automatic update failed before the pod was touched. */
-  private async runImageLanes(ownerId: string, slugs: string[], image: string, concurrency: number, auto?: AutoRun): Promise<string[]> {
-    // ponytail: one gate + one health read for the process = one box today; key both by provider at a 2nd box.
+  /** One pass of the lanes. `ok`: updated. `retry`: the automatic update failed before the pod was touched. */
+  private async runImageLanes(ownerId: string, slugs: string[], image: string, concurrency: number, auto?: AutoRun): Promise<{ retry: string[]; ok: string[] }> {
+    // ponytail: one owner's lanes are shared by their boxes; split them per box if owners with pods on both wait.
     let next = 0;
     const unreached = new Set(slugs);
     const retry: string[] = [];
+    const ok: string[] = [];
     const lane = async (): Promise<void> => {
       while (next < slugs.length) {
         const id = slugs[next++]!;
         try {
           // Automatic: one slot for the WHOLE update (handoff, recreate, bundle), taken only on a healthy box.
           const r = auto
-            ? await this.recreateGate.run(`auto-update:${id}`, async () =>
-                (await this.autoDeferred(ownerId, id, "image")) ? "deferred" : this.applyPodImageUpdate(ownerId, id, image, auto),
+            ? await (await this.boxOfPod(id)).gate.run(`auto-update:${id}`, async () =>
+                (await this.autoDeferred(ownerId, id, "image", auto)) ? "deferred" : this.applyPodImageUpdate(ownerId, id, image, auto),
               )
             : await this.applyPodImageUpdate(ownerId, id, image);
           if (r === "untouched") retry.push(id);
+          else if (r === "ok") ok.push(id);
         } catch (e) {
           this.log.warn("bulk_update_pod_failed", { id, err: String(e) });
         } finally {
@@ -4056,7 +4162,7 @@ export class PodService {
       // stamp exists to prevent — so clear on every path, exactly as the admin route does.
       if (unreached.size) await this.clearUpdateQueue([...unreached]).catch(() => undefined);
     }
-    return retry;
+    return { retry, ok };
   }
 
   /** Record that the owner has seen the post-create connect walkthrough, so it never
@@ -4611,17 +4717,25 @@ export class PodService {
    * re-probing the whole fleet.
    */
   /**
-   * Every machine RECREATE passes through here, so the box sees a bounded number no matter how
+   * Every machine RECREATE passes through its box's `gate`, so a box sees a bounded number no matter how
    * many owners, sweeps and one-off updates are in flight. See admission.ts for why the per-call
-   * cap was never enough, and for the single-process caveat.
+   * cap was never enough, and for the single-process caveat. Per box, so a busy box never holds up another.
    */
-  private recreateGate = new AdmissionGate(GLOBAL_RECREATE_LIMIT, (event, detail) =>
-    this.log.info(event, detail),
-  );
-  /** Automatic starts take turns: one at a time, AUTO_RECREATE_GAP_MS apart, only on a healthy box. */
-  private autoTurnChain: Promise<unknown> = Promise.resolve();
-  private lastAutoStart = 0;
-  private autoPause: { until: number; reason: string } | null = null;
+  private readonly boxTurns = new Map<string, BoxTurns>();
+  private box(provider: string | null | undefined): BoxTurns {
+    const name = this.boxOf(provider);
+    let b = this.boxTurns.get(name);
+    if (!b) {
+      const gate = new AdmissionGate(GLOBAL_RECREATE_LIMIT, (event, detail) => this.log.info(event, { box: name, ...detail }));
+      this.boxTurns.set(name, (b = { gate, turns: Promise.resolve(), lastStart: 0, pause: null }));
+    }
+    return b;
+  }
+  private async boxOfPod(id: string): Promise<BoxTurns> {
+    return this.box((await this.store.get(id).catch(() => null))?.provider);
+  }
+  /** "<owner's local date> <box>" → pods picked by that night's run. */
+  private readonly nightUsed = new Map<string, number>();
   /** reconcileStuckUpdates: per pod, when it was last tried, how often, and whether a try is running. */
   private hungRecovery = new Map<string, { at: number; n: number; busy: boolean }>();
 
@@ -4698,12 +4812,15 @@ export class PodService {
     }
   }
 
-  private async gatherLiveSignals(ownerId: string): Promise<PodLiveSignals[]> {
+  /** `turnOf`: probe this pod alone, for its automatic update's turn. Nothing old may answer for it: no cached
+   * activity, and "no answer" (podHealth swallows it as `reachable: false`) reads as unreachable. */
+  private async gatherLiveSignals(ownerId: string, turnOf?: string): Promise<PodLiveSignals[]> {
+    if (turnOf) this.agentActivityCache.delete(turnOf);
     const sweepStartedAt = Date.now();
     let probed = 0;
     let breakered = 0;
 
-    const owned = (await this.store.list()).filter((p) => p.ownerId === ownerId);
+    const owned = (await this.store.list()).filter((p) => p.ownerId === ownerId && (!turnOf || p.id === turnOf));
     const base = (p: (typeof owned)[number]) => ({
       id: p.id,
       status: p.status,
@@ -4788,6 +4905,8 @@ export class PodService {
             // "active X ago" AND the lastActiveAt bump — so an un-updated pod shows real agent time
             // (not terminal noise) without a recreate.
             const activityMs = await this.agentActivityMs(prov, p.id, h);
+            // activityMs null with nothing cached = the transcript read failed, not "no transcript".
+            if (turnOf && (h.reachable === false || (activityMs === null && !this.agentActivityCache.has(p.id)))) return unreachableRow();
             await this.bumpLastActive(p, activityMs);
             return {
               ...base(p),
@@ -4823,6 +4942,7 @@ export class PodService {
       Array.from({ length: Math.max(1, Math.min(CONCURRENCY, owned.length)) }, () => lane()),
     );
     const rows = results.filter(Boolean);
+    if (turnOf) return rows; // one pod is not the owner's list
     this.liveSignalsCache.set(ownerId, { at: Date.now(), rows });
     this.recordSweep({ ms: Date.now() - sweepStartedAt, pods: owned.length, probed, breakered });
     return rows;
@@ -5180,7 +5300,7 @@ export class PodService {
   async startPodBundleUpdate(ownerId: string, id: string, bundle: BundleDelivery): Promise<void> {
     const rec = await this.claimBundleUpdate(ownerId, id, bundle);
     if (!rec) throw new Error("This pod is already updating.");
-    void this.recreateGate.run(`bundle:${id}`, () => this.runBundleUpdate(ownerId, rec, id, bundle), { bypass: true });
+    void this.box(rec.provider).gate.run(`bundle:${id}`, () => this.runBundleUpdate(ownerId, rec, id, bundle), { bypass: true });
   }
 
   /** Mark a bundle update in flight, or return null when the pod is ALREADY updating (image or bundle).
@@ -5607,7 +5727,7 @@ export class PodService {
         relentless: relentlessSpec(rec),
       },
     );
-    const info = slot === "held" ? await recreate() : await this.recreateGate.run(`update:${id}`, recreate, { bypass: slot === "bypass" });
+    const info = slot === "held" ? await recreate() : await this.box(rec.provider).gate.run(`update:${id}`, recreate, { bypass: slot === "bypass" });
     const to = info.imageDigest ?? image.split("@")[1] ?? null;
     // The recreate just delivered this env's current layer — record its hash so the drift sweep
     // sees the pod as in-sync and doesn't redundantly re-deliver. Only when it resolved (null hash =
@@ -6373,8 +6493,8 @@ export class PodService {
     }
     this.frozenRestarting.add(rec.id);
     // Detached: the gate may queue it behind updates, and reconcile must not wait for that.
-    void this.recreateGate
-      .run(`frozen-restart:${rec.id}`, async () => {
+    void this.box(rec.provider)
+      .gate.run(`frozen-restart:${rec.id}`, async () => {
         this.frozenRestartAt.set(rec.id, Date.now()); // counted even if it fails: never a restart loop
         await prov.forceRestart!(rec.id);
         this.log.warn("pod_auto_restarted", { podId: rec.id });
