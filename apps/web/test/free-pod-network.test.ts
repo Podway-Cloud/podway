@@ -175,9 +175,9 @@ describe("no free pod for a relay/disposable email or a new GitHub login (bot fa
   it("matches relay and disposable domains case-insensitively, subdomains included, and nothing else", async () => {
     const { isRelayEmail } = await import("@/lib/free-pod-network");
     for (const e of ["noahbrown3492@duck.com", "x@DUCK.COM", "a@mozmail.com", "a@relay.firefox.com", "a@privaterelay.appleid.com",
-      "a@simplelogin.io", "a@aleeas.com", "a@slmail.me", "a@bob.anonaddy.com", "a@addy.io", "a@yopmail.com", "a@mailinator.com", "a@tinkmail.me", "clara6984@freenet.de", "a@Freenet-Mail.de"])
+      "a@simplelogin.io", "a@aleeas.com", "a@slmail.me", "a@bob.anonaddy.com", "a@addy.io", "a@yopmail.com", "a@mailinator.com", "a@tinkmail.me", "clara6984@freenet.de", "a@Freenet-Mail.de", "1@park.edu"])
       expect(isRelayEmail(e), e).toBe(true);
-    for (const e of ["a@gmail.com", "a@notfreenet.de", "a@duckduck.com", "a@notduck.com", "duck.com@gmail.com", "a@example.com"]) expect(isRelayEmail(e), e).toBe(false);
+    for (const e of ["a@gmail.com", "a@notfreenet.de", "a@duckduck.com", "a@notduck.com", "duck.com@gmail.com", "a@example.com", "a@spark.edu", "a@my.ccri.edu"]) expect(isRelayEmail(e), e).toBe(false);
   });
 
   /** A no-card launch for a fresh account with this email and GitHub created_at. */

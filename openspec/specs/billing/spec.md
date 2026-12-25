@@ -351,7 +351,7 @@ On cloud with billing on (owner, 2026-12-20; a bot farm made 24 GitHub accounts 
 rotating IPs), a no-card, no-credit account's pod SHALL be refused, server-side in the launch action, with
 "Free pods aren't available for this account yet. Contact support and we'll help." when its email is on a
 privacy-relay or disposable domain (one list, `RELAY_EMAIL_DOMAINS` in `lib/free-pod-network.ts`, matched
-case-insensitively including subdomains; it includes freenet.de / freenet-mail.de, a real ISP the farm used,
+case-insensitively including subdomains; it includes freenet.de / freenet-mail.de, a real ISP the farm used, and park.edu (owner, 2026-12-25: one person made 3 accounts there),
 accepting that rare real users go through support), or its GitHub login is younger than 7 days, or its GitHub
 login has no public activity (0 public repos AND 0 followers; the farm also uses aged logins). The GitHub
 login's `created_at`, `public_repos` and `followers` SHALL be read from GitHub's `/user` when a GitHub account

@@ -59,6 +59,8 @@ export const RELAY_EMAIL_DOMAINS = [
   "yopmail.com", "maildrop.cc", "trashmail.com", "dispostable.com", "getnada.com", "tinkmail.me",
   // Real ISP mail, but the bot farm used it (owner accepts blocking rare real users; support helps).
   "freenet.de", "freenet-mail.de",
+  // One person made 3 accounts here, each for another free pod (owner, 2026-12-25; support helps a real student).
+  "park.edu",
 ];
 
 export function isRelayEmail(email: string): boolean {
