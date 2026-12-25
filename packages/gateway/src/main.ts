@@ -15,6 +15,7 @@ import { createAppDb, user, eq, and, or, ne, lt, isNull, isNotNull, inArray, pod
 import tls from "node:tls";
 import { credKeyFromEnv } from "@podway/shared/crypto";
 import { offerRamGb } from "@podway/shared";
+import { dropSuspendedConfig } from "./config.js";
 import { GatewayServer } from "./server.js";
 import { eventLoopWatch } from "./event-loop-watch.js";
 import { incusWatchdog } from "./incus-watchdog.js";
@@ -344,6 +345,21 @@ async function main(): Promise<void> {
       ? Number(process.env.PODWAY_MAINTENANCE_DORMANT_DAYS) * 24 * 60 * 60 * 1000
       : undefined,
   });
+
+  // Suspend-archive step 1: remove the machine of a long-suspended pod, keep its home volume. OFF unless
+  // PODWAY_DROP_SUSPENDED=1 (config.ts). One pod at a time, a few per run.
+  const drop = dropSuspendedConfig(process.env);
+  if (drop) {
+    let dropping = false;
+    setInterval(() => {
+      if (dropping) return;
+      dropping = true;
+      void control
+        .dropSuspendedMachines(drop)
+        .catch((e) => console.error("[drop-suspended] failed:", e instanceof Error ? e.message : e))
+        .finally(() => (dropping = false));
+    }, 10 * 60_000).unref();
+  }
 
   const { host, port } = await server.listen();
   console.log(`podway-gateway listening on ${host}:${port}`);

@@ -146,3 +146,22 @@ export interface GatewayConfig {
 
 /** A custom hostname serves a pod (its slug), redirects to its main name (bare domain + www), or is unknown. */
 export type CustomHostRoute = string | { redirect: string } | null;
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Removing the machine of long-suspended pods (suspend-archive step 1). Null = off, which is the default and
+ * always the case on self-host. `PODWAY_DROP_SUSPENDED=1` turns it on; `PODWAY_DROP_SUSPENDED_ONLY` (pod ids,
+ * comma-separated) limits it to those pods. `PODWAY_DROP_SUSPENDED_DAYS` is for testing one pod without the
+ * 3-day wait and counts only together with the list.
+ */
+export function dropSuspendedConfig(
+  env: Record<string, string | undefined>,
+): { minAgeMs: number; limit: number; only?: ReadonlySet<string> } | null {
+  if (env.PODWAY_DROP_SUSPENDED !== "1" || env.PODWAY_EDITION === "oss") return null;
+  const list = env.PODWAY_DROP_SUSPENDED_ONLY;
+  // Set but empty means no pod, not every pod.
+  const only = list === undefined ? undefined : new Set(list.split(",").map((s) => s.trim()).filter(Boolean));
+  const days = only && env.PODWAY_DROP_SUSPENDED_DAYS ? Number(env.PODWAY_DROP_SUSPENDED_DAYS) : 3;
+  return { minAgeMs: (days >= 0 ? days : 3) * DAY_MS, limit: 3, only };
+}

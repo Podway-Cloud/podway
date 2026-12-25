@@ -3305,6 +3305,23 @@ From the podway ops pod's live lifecycle test (2026-11-23):
 - **WHEN** a 390×664 screen opens the pod page with `?tab=admin`
 - **THEN** the Admin tab SHALL be in view without scrolling by hand
 
+### Requirement: The dashboard says what a long suspend removes
+
+The suspend dialog SHALL say that after 3 days programs installed outside the home folder are removed only
+when `PODWAY_DROP_SUSPENDED=1` is set on web, and never on self-host. A suspended pod whose machine was removed SHALL say so and SHALL say
+that resuming takes minutes, not seconds. Its resume SHALL show the operation's real steps; a failed one SHALL
+return to the suspended page with "Your files are safe. Click Resume to try again."
+
+#### Scenario: The switch is off
+
+- **WHEN** `PODWAY_DROP_SUSPENDED` is not `1` on web
+- **THEN** the suspend dialog does not mention the 3 days
+
+#### Scenario: Resume after 3 days
+
+- **WHEN** the owner resumes a pod whose machine was removed
+- **THEN** the page shows "Resuming" with the steps of the `resume` operation, then the cockpit
+
 ### Requirement: Agentic behavior has a wake schedule screen
 
 The cockpit's Control tab "Agentic behavior" dialog (both editions) SHALL offer the wake schedule screen and

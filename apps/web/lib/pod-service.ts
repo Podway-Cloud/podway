@@ -248,6 +248,8 @@ export function getPodService(): PodService {
     latestBundleFor: async (p) => (await (await import("./bundle-update")).pendingBundleUpdate(p))?.delivery ?? null,
     // A deleted pod takes its custom domains with it (cert revoked, hostname freed).
     onPodDestroyed: (pod) => customDomainService().removeForPod(pod.id, pod.name),
+    // The resume already raised the bill to a running pod's price; it is suspended again.
+    onResumeFailed: async (pod) => (await import("./billing-sync")).syncOwnerBilling(pod.ownerId),
     boxRamGb: Number(process.env.PODWAY_BOX_RAM_GB) || undefined,
     boxRamGbByProvider: Object.fromEntries(boxes.flatMap((b) => (b.ramGb ? [[b.name, b.ramGb]] : []))),
     // Box ids or provider names ("phx,incus" = new accounts to Phoenix, box 1 as overflow); unknown ⇒ throws.

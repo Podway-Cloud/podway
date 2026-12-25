@@ -59,6 +59,7 @@ import { agentJobOf, legacyAgentAuthState, type AgentAuthState, type PodAgentSta
 import { agentJobNotices } from "./agent-job-notice.js";
 import { freePodId } from "./billing.js";
 import type {
+  CreatePodInput,
   PodInfo,
   SandboxProvider,
   CodexPairing,
@@ -296,6 +297,7 @@ interface AutoRun {
   stillOk: (id: string) => Promise<boolean>;
   mayStart?: () => boolean;
 }
+const RESUME_FAILED_MSG = "The pod did not start. Your files are safe. Click Resume to try again.";
 const UNTOUCHED_MSG = "The update did not start. Your pod still runs the old version.";
 
 /** Pause before destroy() retries a failed teardown once. */
@@ -323,6 +325,8 @@ export interface PodServiceConfig {
   onPodFrozen?: (pod: PodRecord, info: { stage: "restarted" | "still-frozen" | "not-restarted"; reason?: string }) => Promise<void>;
   /** A running pod's machine stopped on its own (a crash, the box's OOM killer). `restarted` = started again. */
   onPodCrashed?: (pod: PodRecord, info: { restarted: boolean; restartsLastHour: number }) => Promise<void>;
+  /** A resume that had to build a new machine failed: the pod is suspended again (web: back to that price). */
+  onResumeFailed?: (pod: PodRecord) => Promise<void>;
   /** Abuse watch: host-measured CPU/egress looks like mining or spam (usage-watch.ts). Alert-only. */
   onPodUsageAlert?: (pod: PodRecord, alert: UsageAlert) => Promise<void>;
   /** Total pod RAM (GB) the box may be PROMISED (PODWAY_BOX_RAM_GB). Unset ⇒ no box gate (self-host).
@@ -944,6 +948,31 @@ export class PodService {
     return claimed.map((r) => r.id);
   }
 
+  /** What a machine build needs, from durable state only (row + env + secrets). */
+  private async createInput(rec: PodRecord, secrets: Record<string, string> | undefined): Promise<CreatePodInput> {
+    const envDir = path.join(this.config.environmentsRoot, rec.environmentName);
+    const base = await resolveWithConfig(envDir);
+    const brief = secrets?.[KICKOFF_BRIEF_KEY] ? Buffer.from(secrets[KICKOFF_BRIEF_KEY], "base64").toString("utf8") : "";
+    return {
+      id: rec.id,
+      owner: rec.ownerId,
+      resolved: brief ? { ...base, kickoff: [base.kickoff, brief].filter(Boolean).join("\n\n") } : base,
+      envDir,
+      region: this.config.region,
+      // The display name rides the pod-spec so in-pod surfaces (remote-control
+      // session title) match what the user named the pod in the dashboard.
+      name: rec.name ?? undefined,
+      // BYO-repo: the repo to clone (from the durable row). The clone token is
+      // already in `secrets` (reserved key), re-read + injected like any secret.
+      githubRepo: rec.githubRepo ?? undefined,
+      // The pod's chosen agent(s) (multi-agent-plan.md slice 3); undefined ⇒ the
+      // provider falls back to the env's declared agents at spec build.
+      agents: rec.agents ?? undefined,
+      agentAuth: rec.agentAuth ?? undefined,
+      secrets: secrets && Object.keys(secrets).length ? secrets : undefined,
+    };
+  }
+
   /** Build the machine for a pod already claimed by this worker. Reconstructs the
    * createPod inputs from durable state (env + secrets), so it's fully
    * recoverable, and createPod is idempotent by pod id (safe to re-run). */
@@ -960,7 +989,6 @@ export class PodService {
     // week-old pod + its volume. Never again.)
     const hadPriorMachine = Boolean(rec.machineId);
     try {
-      const envDir = path.join(this.config.environmentsRoot, rec.environmentName);
       // A MISSING environment (renamed/removed out from under a live pod) is a
       // PERMANENT failure — retrying can't conjure the directory back. Fail fast
       // with a clear, actionable message instead of looping through the retry
@@ -976,30 +1004,12 @@ export class PodService {
           .catch(() => undefined);
         return; // no retry, no destroy — the machine (if any) is left intact
       }
-      const base = await resolveWithConfig(envDir);
       const secrets = this.config.secretVault
         ? await this.config.secretVault.retrieveAll(rec.id).catch(() => undefined)
         : undefined;
-      const brief = secrets?.[KICKOFF_BRIEF_KEY] ? Buffer.from(secrets[KICKOFF_BRIEF_KEY], "base64").toString("utf8") : "";
-      const resolved = brief ? { ...base, kickoff: [base.kickoff, brief].filter(Boolean).join("\n\n") } : base;
       const alwaysOn = rec.lifecycle === "always-on";
       const info = await prov.createPod({
-        id: rec.id,
-        owner: rec.ownerId,
-        resolved,
-        envDir,
-        region: this.config.region,
-        // The display name rides the pod-spec so in-pod surfaces (remote-control
-        // session title) match what the user named the pod in the dashboard.
-        name: rec.name ?? undefined,
-        // BYO-repo: the repo to clone (from the durable row). The clone token is
-        // already in `secrets` (reserved key), re-read + injected like any secret.
-        githubRepo: rec.githubRepo ?? undefined,
-        // The pod's chosen agent(s) (multi-agent-plan.md slice 3); undefined ⇒ the
-        // provider falls back to the env's declared agents at spec build.
-        agents: rec.agents ?? undefined,
-        agentAuth: rec.agentAuth ?? undefined,
-        secrets: secrets && Object.keys(secrets).length ? secrets : undefined,
+        ...(await this.createInput(rec, secrets)),
         // Sizing. Cloud builds at the pod's tier (CPU/RAM from `size`, disk = high-water mark).
         // Self-host (`local`) uses the owner's explicit `cpus`/`memoryMb` when set — else omits
         // them so the container is unlimited (the OSS default; LocalProvider's cpuMemArgs drops
@@ -1438,6 +1448,7 @@ export class PodService {
 
   async adminUpdatePodImage(id: string, image: string): Promise<PodRecord> {
     const rec = await this.ownedByAnyone(id);
+    this.refuseWithoutMachine(rec);
     await this.emit(rec, "update_started", { to: image });
     // The owner sees "Podway updated this pod" — including a ROLLBACK, which is
     // the one they are least likely to expect and most likely to notice.
@@ -1770,11 +1781,24 @@ export class PodService {
     // is suspended (0 in the tally now), so we just add its size back. Admins pass Infinity.
     // A suspended pod resumes on its OWN box (its disk lives there) — no fallback; a full box says so plainly.
     await this.assertRamFits(ownerId, ramGbForSize(rec.size), opts.ramCap ?? ACCOUNT_RAM_GB, 0, rec.provider, BOX_FULL_RESUME);
-    await this.providerFor(rec.provider).wake(id);
+    if (await this.machineDropped(rec)) {
+      const claimed = await this.claimRebuild(id);
+      // The owner's click starts at once, like their single Update; it still counts as a running recreate.
+      if (claimed) void this.box(rec.provider).gate.run(`resume:${id}`, () => this.rebuildMachine(claimed), { bypass: true });
+      return claimed ?? this.owned(ownerId, id); // null = another resume is already building it
+    }
+    try {
+      await this.providerFor(rec.provider).wake(id);
+    } catch (e) {
+      // The machine sweep took this pod between the check above and the start: resume it the other way.
+      if (await this.machineDropped(rec)) return this.wake(ownerId, id);
+      throw e;
+    }
     // The machine is starting but the pod-agent isn't reachable yet — hold
     // "waking" rather than lying "running". reconcile flips it once it answers.
     return this.store.update(id, {
       status: "waking",
+      machineDroppedAt: null, // it started, so it has its machine (the sweep's delete was refused)
       lastActiveAt: new Date().toISOString(),
     });
   }
@@ -1841,10 +1865,18 @@ export class PodService {
   async resumeFromNonpayment(id: string): Promise<boolean> {
     const rec = await this.store.get(id);
     if (!rec || !rec.nonpaymentSuspendedAt) return false;
-    if (rec.status === "suspended") {
+    if (rec.status === "suspended" && (await this.machineDropped(rec))) {
+      // Queued, not bypassed: one payment can resume many pods. Claimed only when its turn comes, so a restart
+      // while it waits leaves the pod suspended, and the owner's Resume works.
+      void this.box(rec.provider).gate.run(`resume:${id}`, async () => {
+        const claimed = await this.claimRebuild(id);
+        if (claimed) await this.rebuildMachine(claimed);
+      });
+    } else if (rec.status === "suspended") {
       await this.providerFor(rec.provider).wake(id);
       await this.store.update(id, {
         status: "waking",
+        machineDroppedAt: null,
         nonpaymentSuspendedAt: null,
         lastActiveAt: new Date().toISOString(),
       });
@@ -1853,6 +1885,166 @@ export class PodService {
       await this.store.update(id, { nonpaymentSuspendedAt: null });
     }
     return true;
+  }
+
+  // --- A suspended pod without a machine (suspend-archive step 1) ---
+
+  /** Whether this pod's machine was removed. Asks again for a pod whose row was read just before the sweep. */
+  private async machineDropped(rec: PodRecord): Promise<boolean> {
+    if (!this.providerFor(rec.provider).rebuildPod) return false;
+    return Boolean((await this.store.get(rec.id))?.machineDroppedAt);
+  }
+
+  private refuseWithoutMachine(rec: PodRecord): void {
+    if (rec.machineDroppedAt) throw new ControlError("This pod gets the newest version when you resume it.", "invalid");
+  }
+
+  /** Remove the machine (never the home) of pods suspended for `minAgeMs` or longer: one at a time, at most
+   * `limit` deletes or errors per run, `only` = these pod ids alone. Returns the ids whose machine is gone. System op. */
+  async dropSuspendedMachines(opts: { minAgeMs: number; limit: number; only?: ReadonlySet<string>; now?: number }): Promise<string[]> {
+    const now = opts.now ?? Date.now();
+    const dropped: string[] = [];
+    // ponytail: `limit` pods that error on every run would hold back the rest; skip them by last try if it happens.
+    let tried = 0;
+    for (const rec of await this.store.listByStatus(["suspended"])) {
+      if (tried >= opts.limit) break;
+      if (opts.only && !opts.only.has(rec.id)) continue;
+      if (rec.machineDroppedAt || rec.updatingSince || rec.updateQueuedSince || rec.maintenanceKind) continue;
+      const prov = this.providerFor(rec.provider);
+      if (rec.provider === "local" || !prov.dropMachine || !prov.rebuildPod) continue;
+      const since = await this.suspendedSince(rec);
+      if (since === null || now - since < opts.minAgeMs) continue;
+      // A resume builds from the environment: without it this pod could not come back.
+      if (!(await this.createInput(rec, undefined).catch(() => null))) {
+        this.log.warn("machine_drop_skipped_no_env", { podId: rec.id, env: rec.environmentName });
+        continue;
+      }
+      // Recorded BEFORE the delete: a crash in between must read "may be missing", never "gone".
+      if (!(await this.store.updateSuspended(rec.id, { machineDroppedAt: new Date(now).toISOString() }))) continue;
+      const ok = await prov.dropMachine(rec.id).catch((e) => {
+        this.log.warn("machine_drop_failed", { podId: rec.id, err: String(e) });
+        tried++;
+        return false;
+      });
+      if (ok) {
+        tried++;
+        // No machine = no image or bundle to be behind (a resume uses the current one). Guarded: a resume may
+        // already be building.
+        await this.store.updateSuspended(rec.id, { imageDigest: null, bundleId: null });
+        await this.emit(rec, "machine_dropped");
+        this.log.info("machine_dropped", { podId: rec.id });
+        dropped.push(rec.id);
+        continue;
+      }
+      // Clear the mark only when the machine is known to be there. ponytail: if the box cannot answer, the mark
+      // stays and this pod is not tried again; its resume still works (it adopts the machine).
+      const info = await prov.getPod(rec.id).catch(() => null);
+      const cur = await this.store.get(rec.id);
+      if (info && info.status !== "gone" && cur && !cur.updatingSince) await this.store.update(rec.id, { machineDroppedAt: null });
+    }
+    return dropped;
+  }
+
+  /** When this pod was last suspended (ms), or null when the log cannot say (no such event, or the pod ran
+   * after it). Then the suspend is recorded now, so the clock starts late, never early. */
+  private async suspendedSince(rec: PodRecord): Promise<number | null> {
+    const last = (await this.store.listEvents(rec.id))
+      .filter((e) => e.type === "suspended" || e.type === "sleeping" || e.type === "running")
+      .pop();
+    if (last && last.type !== "running") return Date.parse(last.at);
+    await this.emit(rec, "suspended", { reason: "reconciled" });
+    return null;
+  }
+
+  /** Take a suspended pod for ONE machine build; null when it is not suspended or something else has it. */
+  private claimRebuild(id: string): Promise<PodRecord | null> {
+    const now = new Date().toISOString();
+    return this.store.updateSuspended(id, {
+      status: "waking", // counts against the RAM budgets from now on
+      updatingSince: now,
+      maintenanceKind: "resume",
+      lastActiveAt: now,
+      ...this.opStartPatch("resume", "recreate"),
+    });
+  }
+
+  /** Build the machine of a claimed pod on its kept home. Never rejects. */
+  private async rebuildMachine(rec: PodRecord): Promise<void> {
+    const id = rec.id;
+    const prov = this.providerFor(rec.provider);
+    try {
+      // Not swallowed: a pod without its secrets must not look healthy.
+      const secrets = this.config.secretVault ? await this.config.secretVault.retrieveAll(id) : undefined;
+      const info = await prov.rebuildPod!({
+        ...(await this.createInput(rec, secrets)),
+        resources: resolveResources(rec.size, rec.diskGb),
+        relentlessHold: rec.relentlessHold,
+        // What the owner changed after launch; the rest of the spec comes from the environment.
+        specPatch: {
+          lifecycle: rec.lifecycle,
+          previewPublic: rec.previewPublic,
+          previewAppAuth: rec.previewAppAuth,
+          relentless: relentlessSpec(rec),
+        },
+        onStage: (stage) => {
+          const key = stepForProviderStage(stage);
+          if (key) void this.opStep(id, key, "active");
+        },
+      });
+      if (rec.keepAwake) await prov.setKeepAwake(id, true).catch(() => undefined);
+      const status = await this.liveStatus(id, info.status, prov);
+      await this.opDrain(id);
+      const cur = await this.store.get(id);
+      if (!cur || cur.status === "destroying") {
+        // Deleted while it was being built.
+        await prov.sleep(id).catch(() => undefined);
+        await prov.dropMachine?.(id).catch(() => undefined);
+        return;
+      }
+      await this.store.update(id, {
+        status,
+        machineDroppedAt: null,
+        nonpaymentSuspendedAt: null,
+        updatingSince: null,
+        updateStage: null,
+        maintenanceKind: null,
+        machineId: info.machineId ?? rec.machineId,
+        // Set = the old machine was still there and was started again, with the image it had.
+        imageDigest: rec.imageDigest ?? info.imageDigest ?? null,
+        configHash: null, // the build delivered the current layer; reconcile records it
+        sessionUrl: null, // the old agent session is dead
+      });
+      await this.opFinish(id, "ok");
+      await this.emit(rec, "machine_rebuilt");
+      if (status === "running") {
+        await this.emit(rec, "running", { reason: "resumed" });
+        void this.bundleNewPod(id);
+      }
+    } catch (e) {
+      await this.rebuildFailed(rec, e, "failed");
+    }
+  }
+
+  /** The build failed: the pod is suspended as before, its home is untouched, and Resume works again. */
+  private async rebuildFailed(rec: PodRecord, e: unknown, outcome: OperationOutcome): Promise<void> {
+    const error = (e as Error)?.message ?? String(e);
+    this.log.error("machine_rebuild_failed", { podId: rec.id, err: e });
+    await this.opDrain(rec.id);
+    const cur = await this.store.get(rec.id).catch(() => null);
+    // Deleted meanwhile, or a newer resume owns the pod.
+    if (!cur || cur.status === "destroying" || cur.operation?.id !== rec.operation?.id || !cur.updatingSince) return;
+    await this.opFinish(rec.id, outcome, error);
+    await this.store
+      .update(rec.id, {
+        status: "suspended",
+        machineDroppedAt: rec.machineDroppedAt ?? new Date().toISOString(),
+        updatingSince: null,
+        updateStage: null,
+        maintenanceKind: null,
+      })
+      .catch((err) => this.log.error("machine_rebuild_fail_write_failed", { podId: rec.id, err }));
+    await this.emit(rec, "resume_failed", { error });
+    await this.config.onResumeFailed?.(rec).catch(() => undefined);
   }
 
   async setKeepAwake(ownerId: string, id: string, keepAwake: boolean): Promise<PodRecord> {
@@ -1971,12 +2163,13 @@ export class PodService {
     try {
       // A resize recreates the machine exactly like an update does, so it shares the ceiling —
       // gating only updates would let a wave of resizes saturate the box unnoticed.
-      const info = await this.box(rec.provider).gate.run(`resize:${id}`, () =>
+      // No machine to resize: the next resume builds it (and grows the disk) at the size recorded here.
+      const resizeMachine = () =>
         this.providerFor(rec.provider).resize(id, resources, (stage) => {
           const key = stepForProviderStage(stage);
           if (key) void this.opStep(id, key, "active");
-        }),
-      );
+        });
+      const info = rec.machineDroppedAt ? { status: rec.status } : await this.box(rec.provider).gate.run(`resize:${id}`, resizeMachine);
       await this.opDrain(id);
       const updated = await this.store.update(id, {
         size,
@@ -3329,6 +3522,14 @@ export class PodService {
       // each one woke the same pod again — every few seconds on 2026-12-01 (rolling-lion-fa6b).
       const tried = this.hungRecovery.get(rec.id);
       if (tried && (tried.busy || now - tried.at < HUNG_RETRY_MS)) continue;
+      if (rec.maintenanceKind === "resume") {
+        // The process that was building the machine is gone. Its half-made machine is stopped, not deleted: the
+        // next resume adopts it and finishes the job.
+        await this.providerFor(rec.provider).sleep(rec.id).catch(() => undefined);
+        await this.rebuildFailed(rec, new Error("the machine build stopped answering"), "interrupted");
+        stuck.push(rec.id);
+        continue;
+      }
       const attempt = (tried?.n ?? 0) + 1;
       const mark = { at: now, n: attempt, busy: true };
       this.hungRecovery.set(rec.id, mark);
@@ -4824,7 +5025,7 @@ export class PodService {
     const base = (p: (typeof owned)[number]) => ({
       id: p.id,
       status: p.status,
-      updating: Boolean(p.updatingSince),
+      updating: Boolean(p.updatingSince) && p.maintenanceKind !== "resume",
       agentIdleMs: null as number | null, // overridden below when a running pod's health reports it
     });
     // A worker POOL, not a batched barrier.
@@ -5400,6 +5601,7 @@ export class PodService {
 
   /** Flag the row "updating" (the render source of truth) + emit update_started. */
   private async markUpdateStarted(rec: PodRecord, id: string, image: string): Promise<void> {
+    this.refuseWithoutMachine(rec);
     await this.store.update(id, {
       updatingSince: new Date().toISOString(),
       maintenanceKind: "update",
@@ -5635,8 +5837,9 @@ export class PodService {
     // Only if no update started or finished SINCE: a month-old failure was shown again after a later
     // update succeeded (ogo.co.il growth, 2026-10-13). A resize ends it too (the resize progress view reads
     // this, and showed a night-update failure after a resize, 2026-11-30); a dismissed one stays gone.
-    const marks = new Set(["update_failed", "updated", "update_started", "resize_started", "resized"]);
+    const marks = new Set(["update_failed", "updated", "update_started", "resize_started", "resized", "resume_failed", "machine_rebuilt"]);
     const last = [...events].reverse().find((e) => marks.has(e.type));
+    if (last?.type === "resume_failed") return { active: false, stage: null, startedAt: null, error: RESUME_FAILED_MSG };
     const lastFailed = last?.type === "update_failed" && !last.dismissedAt ? last : undefined;
     return {
       active: false,
@@ -6228,6 +6431,9 @@ export class PodService {
     // A pod being deleted is destroy()'s to own: its teardown force-stops the VM, and a reconcile
     // reading that as "suspended" (or worse, "crashed" → restart) resurrected a deleted pod.
     if (record.status === "destroying") return record;
+    // Podway removed this suspended pod's machine (or is building it again): the provider answers "gone",
+    // which is true of the machine and false of the pod.
+    if (record.machineDroppedAt && (record.status === "suspended" || record.updatingSince)) return record;
     const prov = this.providerFor(record.provider);
     const info = await prov.getPod(id);
     const status = await this.liveStatus(id, info.status, prov);
@@ -6572,7 +6778,7 @@ export class PodService {
     for (const r of await this.store.list()) {
       if (woken.length >= maxPerSweep) break;
       if (r.keepAwake) continue;
-      if (r.status !== "suspended" || r.updatingSince) continue;
+      if (r.status !== "suspended" || r.updatingSince || r.machineDroppedAt) continue;
       if (now - Date.parse(r.lastActiveAt) < dormantMs) continue;
       try {
         await this.providerFor(r.provider).wake(r.id);

@@ -75,6 +75,8 @@ function sample(id: string, ownerId: string, over: Partial<PodRecord> = {}): Pod
     provisionError: null,
     walkthroughSeenAt: null,
     position: null,
+    // The machine of a suspended pod was removed (migration 0099).
+    machineDroppedAt: "2026-01-02T03:04:05.000Z",
     // Attribution source (migration 0053) — a real value to exercise the round-trip.
     ref: "hn",
     createdAt: "2026-01-01T00:00:00.000Z",
@@ -129,6 +131,18 @@ function runContract(name: string, setup: () => Promise<StoreCtx>) {
       expect(updated.previewPublic).toBe(true);
       expect(updated.lastActiveAt).toBe("2026-02-02T00:00:00.000Z");
       expect((await ctx.store.get("p1"))?.status).toBe("suspended");
+    });
+
+    it("updateSuspended patches only a suspended pod with no operation in flight, and only one caller wins", async () => {
+      await ctx.seedOwner("owner-a");
+      await ctx.store.create(sample("p1", "owner-a"));
+      expect(await ctx.store.updateSuspended("p1", { status: "waking" })).toBeNull(); // running
+      await ctx.store.update("p1", { status: "suspended", updatingSince: "2026-02-02T00:00:00.000Z" });
+      expect(await ctx.store.updateSuspended("p1", { status: "waking" })).toBeNull(); // resizing
+      await ctx.store.update("p1", { updatingSince: null });
+      const both = await Promise.all([1, 2].map(() => ctx.store.updateSuspended("p1", { status: "waking" })));
+      expect(both.filter(Boolean)).toHaveLength(1);
+      expect((await ctx.store.get("p1"))?.status).toBe("waking");
     });
 
     it("delete removes the record", async () => {

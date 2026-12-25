@@ -63,7 +63,15 @@ export default function PodUpdating({
   /** Out-of-memory kills in the last 24 h: steps can be slow, so the screen says so. */
   oomLast24h?: number;
 }) {
-  const verb = kind === "resize" ? "Resizing" : kind === "queued" ? "Queued" : "Updating";
+  // A live seconds tick so the elapsed counter moves even between the parent's poll cycles.
+  const [tick, setTick] = useState(0);
+  useEffect(() => {
+    const t = setInterval(() => setTick((n) => n + 1), 1000);
+    return () => clearInterval(t);
+  }, []);
+  void tick;
+
+  const verb = kind === "resume" ? "Resuming" : kind === "resize" ? "Resizing" : kind === "queued" ? "Queued" : "Updating";
   // Active stage = the emitted key; unknown/null → treat as the first (we've only just started).
   const activeIdx = Math.max(0, STAGES.findIndex((s) => s.key === stage));
   const pct = Math.min(100, Math.round(((activeIdx + 0.5) / STAGES.length) * 100));
@@ -107,8 +115,9 @@ export default function PodUpdating({
   }
 
   // RESUMING a suspended pod: nothing to step through — the machine starts, then its agent answers. Same
-  // full-page takeover so the set-up wizard never flashes in between (podway ops, 2026-11-23).
-  if (kind === "resume") {
+  // full-page takeover so the set-up wizard never flashes in between (podway ops, 2026-11-23). A pod whose
+  // machine was removed has real steps (its operation), shown by the step list below.
+  if (kind === "resume" && operation?.kind !== "resume") {
     return (
       <div className="mx-auto w-full max-w-xl px-4 py-8" data-testid="pod-resuming">
         <PhaseHeader title={name || slug} label="Resuming" tone="warning" />
@@ -128,18 +137,12 @@ export default function PodUpdating({
     );
   }
 
-  // A live seconds tick so the elapsed counter moves even between the parent's poll cycles.
-  const [tick, setTick] = useState(0);
-  useEffect(() => {
-    const t = setInterval(() => setTick((n) => n + 1), 1000);
-    return () => clearInterval(t);
-  }, []);
-  void tick;
-
   const opKind = operation?.kind ?? (kind === "resize" ? "resize" : "update");
   const intro =
     opKind === "quick"
       ? "Updating Podway's code on this pod. Your apps keep running"
+      : opKind === "resume"
+        ? "Building a new machine for this pod. Your files are kept"
       : opKind === "resize"
         ? "Resizing this pod. Your workspace stays exactly as it is"
         : "Updating to a new pod image. Your workspace stays exactly as it is";

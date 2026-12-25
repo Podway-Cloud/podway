@@ -694,6 +694,13 @@
       "when": 1792000026000,
       "tag": "0098_user_signup_bot_check",
       "breakpoints": true
+    },
+    {
+      "idx": 99,
+      "version": "7",
+      "when": 1792000027000,
+      "tag": "0099_pod_machine_dropped_at",
+      "breakpoints": true
     }
   ]
 }

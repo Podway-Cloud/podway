@@ -62,3 +62,9 @@ export const AI_ADMIN_PLAN_LINE = "Needs your own paid plan: Claude Pro or Max, 
 
 /** Reveal or Copy of a stored secret could not reach us (the server's own refusals bring their own text). */
 export const REVEAL_FAILED = "We couldn't load it. Check your connection and try again.";
+
+/** Whether the suspend dialog says that 3 days suspended removes programs outside the home folder. The same
+ * switch as the gateway's sweep, set on web once it is on for every pod (docs/plans/suspend-archive.md). */
+export function suspendDropsMachine(env: Record<string, string | undefined>, oss: boolean): boolean {
+  return env.PODWAY_DROP_SUSPENDED === "1" && !oss;
+}

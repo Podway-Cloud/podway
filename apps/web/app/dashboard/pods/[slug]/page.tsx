@@ -23,6 +23,7 @@ import DashboardPage from "@/components/dashboard-page";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { deriveSetupStep } from "@/lib/pod-onboarding";
 import { recordAttributedUserEvent } from "@/lib/landing-experiment-store";
+import { suspendDropsMachine } from "@/lib/pod-copy";
 import { editionOss, requireUser } from "@/lib/session";
 import { mintBridgeToken, BRIDGE_TOKEN_PARAM } from "@podway/auth/bridge-token";
 
@@ -394,6 +395,7 @@ export default async function PodCockpitPage({ params }: { params: Promise<{ slu
         updateStageInitial={pod.updateStage}
         operationInitial={pod.operation ?? null}
         maintenanceKindInitial={pod.maintenanceKind}
+        machineDropped={Boolean(pod.machineDroppedAt)}
         status={pod.status}
         size={pod.size}
         diskGb={pod.diskGb}
@@ -418,6 +420,7 @@ export default async function PodCockpitPage({ params }: { params: Promise<{ slu
         walkthroughSeen={walkthroughSeen}
         activityEvents={activityEvents}
         oss={editionOss()}
+        suspendDropsMachine={suspendDropsMachine(process.env, editionOss())}
         customDomainsAvailable={customDomainsProvisioned()}
         cpus={pod.cpus}
         memoryMb={pod.memoryMb}

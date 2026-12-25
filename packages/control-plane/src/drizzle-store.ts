@@ -44,6 +44,7 @@ function toRecord(row: Row): PodRecord {
     badge: row.badge ?? null,
     bundleId: row.bundleId ?? null,
     nonpaymentSuspendedAt: row.nonpaymentSuspendedAt ? row.nonpaymentSuspendedAt.toISOString() : null,
+    machineDroppedAt: row.machineDroppedAt ? row.machineDroppedAt.toISOString() : null,
     claudeLoginExpiresAt: row.claudeLoginExpiresAt ? row.claudeLoginExpiresAt.toISOString() : null,
     updatingSince: row.updatingSince ? row.updatingSince.toISOString() : null,
     updateQueuedSince: row.updateQueuedSince ? row.updateQueuedSince.toISOString() : null,
@@ -108,6 +109,7 @@ export class DrizzlePodStore implements PodStore {
       badge: record.badge ?? null,
       bundleId: record.bundleId ?? null,
       nonpaymentSuspendedAt: record.nonpaymentSuspendedAt ? new Date(record.nonpaymentSuspendedAt) : null,
+      machineDroppedAt: record.machineDroppedAt ? new Date(record.machineDroppedAt) : null,
       claudeLoginExpiresAt: record.claudeLoginExpiresAt ? new Date(record.claudeLoginExpiresAt) : null,
       updatingSince: record.updatingSince ? new Date(record.updatingSince) : null,
       updateQueuedSince: record.updateQueuedSince ? new Date(record.updateQueuedSince) : null,
@@ -160,6 +162,31 @@ export class DrizzlePodStore implements PodStore {
   }
 
   async update(id: string, patch: Partial<PodRecord>): Promise<PodRecord> {
+    const set = this.toSet(patch);
+    // Defense-in-depth: an empty SET (a patch where every field was unmapped, like the agentAuth bug
+    // below, or the 2026-08-13 resize one) must be a NO-OP, not a Drizzle "No values to set" crash. A
+    // caller that changes nothing just gets the current record back.
+    if (Object.keys(set).length === 0) {
+      const cur = await this.get(id);
+      if (!cur) throw new Error(`pod record ${id} not found`);
+      return cur;
+    }
+    await this.db.update(pods).set(set).where(eq(pods.id, id));
+    const updated = await this.get(id);
+    if (!updated) throw new Error(`pod record ${id} not found`);
+    return updated;
+  }
+
+  async updateSuspended(id: string, patch: Partial<PodRecord>): Promise<PodRecord | null> {
+    const rows = await this.db
+      .update(pods)
+      .set(this.toSet(patch))
+      .where(and(eq(pods.id, id), eq(pods.status, "suspended"), isNull(pods.updatingSince)))
+      .returning();
+    return rows[0] ? toRecord(rows[0]) : null;
+  }
+
+  private toSet(patch: Partial<PodRecord>): Partial<Row> {
     const set: Partial<Row> = {};
     if (patch.ownerId !== undefined) set.ownerId = patch.ownerId;
     if (patch.environmentName !== undefined) set.environmentName = patch.environmentName;
@@ -191,6 +218,8 @@ export class DrizzlePodStore implements PodStore {
       set.nonpaymentSuspendedAt = patch.nonpaymentSuspendedAt
         ? new Date(patch.nonpaymentSuspendedAt)
         : null;
+    if (patch.machineDroppedAt !== undefined)
+      set.machineDroppedAt = patch.machineDroppedAt ? new Date(patch.machineDroppedAt) : null;
     if (patch.claudeLoginExpiresAt !== undefined)
       set.claudeLoginExpiresAt = patch.claudeLoginExpiresAt ? new Date(patch.claudeLoginExpiresAt) : null;
     if (patch.updatingSince !== undefined)
@@ -227,19 +256,7 @@ export class DrizzlePodStore implements PodStore {
     if (patch.ref !== undefined) set.ref = patch.ref;
     if (patch.createdAt !== undefined) set.createdAt = new Date(patch.createdAt);
     if (patch.lastActiveAt !== undefined) set.lastActiveAt = new Date(patch.lastActiveAt);
-
-    // Defense-in-depth: an empty SET (a patch where every field was unmapped, like the agentAuth bug
-    // above, or the 2026-08-13 resize one) must be a NO-OP, not a Drizzle "No values to set" crash. A
-    // caller that changes nothing just gets the current record back.
-    if (Object.keys(set).length === 0) {
-      const cur = await this.get(id);
-      if (!cur) throw new Error(`pod record ${id} not found`);
-      return cur;
-    }
-    await this.db.update(pods).set(set).where(eq(pods.id, id));
-    const updated = await this.get(id);
-    if (!updated) throw new Error(`pod record ${id} not found`);
-    return updated;
+    return set;
   }
 
   async delete(id: string): Promise<void> {

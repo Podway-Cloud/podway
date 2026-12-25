@@ -443,6 +443,7 @@ export class IncusProvider implements SandboxProvider {
     const cpus = input.resources?.cpus ?? this.config.cpus;
     const memoryGb = input.resources?.memoryGb ?? this.config.memoryGb;
     const diskGb = input.resources?.diskGb ?? this.config.homeVolumeGb;
+    const stage = (s: string) => { try { input.onStage?.(s); } catch { /* progress is best-effort */ } };
 
     // Idempotency: instance name == pod id. A retry ADOPTS the existing instance
     // (Incus names are unique) rather than building a second — then falls through
@@ -491,6 +492,7 @@ export class IncusProvider implements SandboxProvider {
     // 2026-07-21: the pod-spec never landed, so init.sh skipped the kickoff, so
     // the login→REPL respawn was disabled and the session wedged at "Press
     // Enter"). So: start → wait for the guest → push → reload the agent.
+    stage("starting");
     if (inst.status !== "Running") await this.incus.setState(input.id, "start");
 
     // Configure once, idempotently (the marker survives a provision retry that
@@ -508,6 +510,8 @@ export class IncusProvider implements SandboxProvider {
         githubRepo: input.githubRepo,
         agents: input.agents,
         agentAuth: input.agentAuth,
+        relentlessHold: input.relentlessHold,
+        specPatch: input.specPatch,
       });
       // Incus's files API does NOT create parent dirs — a push to a missing dir
       // 404s (e.g. /etc/podway/claude/). Create the unique parents first.
@@ -531,6 +535,7 @@ export class IncusProvider implements SandboxProvider {
       // Reload the agent so it processes the now-present spec: init.sh writes
       // ~/.podway-kickoff and main.ts re-reads the spec, which is what switches
       // on authedRespawn + the greeter (the login→REPL handoff).
+      stage("restarting agent");
       await this.incus.exec(input.id, ["systemctl", "restart", "podway-agent"]);
       await this.incus.patchInstance(input.id, {
         config: { "user.podway.configured": "true" },
@@ -728,6 +733,66 @@ export class IncusProvider implements SandboxProvider {
     // Volume last — it holds the user's work.
     if (await this.incus.getVolume(this.config.pool, this.homeVolume(id))) {
       await this.incus.deleteVolume(this.config.pool, this.homeVolume(id));
+    }
+  }
+
+  /** Suspend-archive step 1: see SandboxProvider.dropMachine. NEVER touches a volume. An Incus custom volume
+   * outlives its instance, so the user's data is safe exactly when the home IS a custom volume: both are
+   * checked here, right before the delete. */
+  async dropMachine(id: string): Promise<boolean> {
+    const inst = await this.incus.getInstance(id);
+    if (!inst) return Boolean(await this.incus.getVolume(this.config.pool, this.homeVolume(id)));
+    const refuse = (why: string) => {
+      log.warn("machine_drop_refused", { podId: id, why });
+      return false;
+    };
+    if (inst.status !== "Stopped") return refuse(`the machine is ${inst.status}`);
+    const home = inst.devices?.home;
+    if (home?.type !== "disk" || home.source !== this.homeVolume(id) || home.pool !== this.config.pool)
+      return refuse("the home is not on its own volume");
+    if (!(await this.incus.getVolume(this.config.pool, this.homeVolume(id)))) return refuse("no home volume");
+    // An extra disk (added by hand) would not be attached to the rebuilt machine.
+    const extra = Object.entries(inst.devices).filter(([k, d]) => k !== "home" && d.type === "disk" && d.path !== "/");
+    if (extra.length) return refuse(`extra disk ${extra.map(([k]) => k).join(", ")}`);
+    // A copy left by an interrupted update: someone has to look first.
+    if (await this.incus.getInstance(`${id}-prev`)) return refuse("an update left a second machine");
+    // Incus itself refuses to delete a running instance, so a resume that starts it now wins.
+    await this.incus.deleteInstance(id);
+    log.info("machine_dropped", { podId: id });
+    return true;
+  }
+
+  async rebuildPod(input: CreatePodInput): Promise<PodInfo> {
+    const { id } = input;
+    try { input.onStage?.("recreating"); } catch { /* progress is best-effort */ }
+    // createPod makes an EMPTY home when there is none; a resume must never do that.
+    const home = async () => {
+      const v = await this.incus.getVolume(this.config.pool, this.homeVolume(id));
+      if (!v) throw new ProviderError(`home volume of ${id} not found; no machine was built`, "not_found");
+      return v;
+    };
+    const vol = await home();
+    await this.protectHome(id, "resume");
+    // A resize while there was no machine only changed the record: grow the disk now (grow-only).
+    if (input.resources) {
+      const wantGb = input.resources.diskGb + swapReserveGb(input.resources.memoryGb);
+      if (wantGb > (Number.parseInt(vol.config?.size ?? "", 10) || 0))
+        await this.incus.resizeVolume(this.config.pool, this.homeVolume(id), wantGb);
+    }
+    for (let retry = false; ; retry = true) {
+      const leftover = await this.incus.getInstance(id);
+      try {
+        return await this.createPod(input);
+      } catch (e) {
+        log.error("pod_rebuild_failed", { podId: id, err: e });
+        // Back to "suspended, no machine", so the next resume starts clean. Through dropMachine, so its checks
+        // (stopped, home on its own volume) hold here too.
+        await this.stopForMaintenance(id, "resume").catch(() => undefined);
+        await this.dropMachine(id).catch((err) => log.warn("pod_rebuild_cleanup_failed", { podId: id, err: String(err) }));
+        // A machine that was already there (a delete still in flight, a crashed build) gets one fresh build.
+        if (!leftover || retry) throw e;
+        await home(); // the pod may have been deleted meanwhile
+      }
     }
   }
 

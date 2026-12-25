@@ -373,6 +373,49 @@ the UI must keep showing it across refreshes), delegate teardown to the provider
   a `destroying` row and re-reads the row right before writing a transition, so Delete always wins
   (QA 2026-11-23: Delete 3 s after Resume came back `suspended`, for good)
 
+### Requirement: A long-suspended pod gives up its machine and gets a new one on resume
+
+The gateway MAY remove the machine of pods suspended for 3 days or more, keeping their home volume. This
+SHALL be off unless `PODWAY_DROP_SUSPENDED=1`, and always off on self-host (`PODWAY_EDITION=oss`, provider
+`local`). A run every 10 minutes takes one pod at a time and at most 3 per run.
+`PODWAY_DROP_SUSPENDED_ONLY` (pod ids, comma-separated) limits it to those pods; set but empty means no pod.
+`PODWAY_DROP_SUSPENDED_DAYS` changes the 3 days only together with that list.
+
+The age counts from the pod's latest `suspended` event. When the log has none, or the pod ran after it, the
+sweep SHALL record a `suspended` event now, so the 3 days start late and never early. Pods that are updating,
+resizing or resuming, and pods whose environment no longer resolves, SHALL be skipped.
+
+`pods.machine_dropped_at` SHALL be set BEFORE the delete (compare-and-swap: only while `suspended` with no
+operation in flight) and means "the machine may be missing". While it is set, reconcile SHALL leave the pod
+as it is, a resize SHALL record the new size only, and an image update SHALL be refused.
+
+#### Scenario: Off by default
+
+- **WHEN** `PODWAY_DROP_SUSPENDED` is not `1`
+- **THEN** no machine is ever removed
+
+#### Scenario: A missing machine is not a lost pod
+
+- **WHEN** reconcile runs on a suspended pod whose machine was removed
+- **THEN** its status stays `suspended`, never `gone` or `error`
+
+#### Scenario: Resume builds a machine
+
+- **WHEN** the owner resumes such a pod
+- **THEN** the RAM and capacity checks run as for any resume, the pod reads `waking` with a `resume` operation
+  (set up a new machine, boot, wait for the agent), and it becomes `running` on the current image
+
+#### Scenario: A failed or interrupted build can be retried
+
+- **WHEN** the build fails, or the process running it dies
+- **THEN** the pod is `suspended` again with its home untouched, a `resume_failed` event is recorded, and
+  Resume works again
+
+#### Scenario: Two resumes, or a resume during the removal
+
+- **WHEN** two resumes arrive together, or a resume arrives while the sweep is deleting the machine
+- **THEN** one machine is built and the pod ends `running`
+
 ### Requirement: Resize a pod's compute tier
 
 `resizePod` SHALL be owner-scoped and allowed only from a settled state (`running` or `suspended`).

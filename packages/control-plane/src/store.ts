@@ -11,6 +11,9 @@ export interface PodStore {
   /** All records — for system-wide operations like the idle policy. */
   list(): Promise<PodRecord[]>;
   update(id: string, patch: Partial<PodRecord>): Promise<PodRecord>;
+  /** Atomically patch a pod ONLY while it is suspended with no operation in flight; null = it was not
+   * (compare-and-swap, so of two resumes, or a resume and the machine sweep, exactly one wins). */
+  updateSuspended(id: string, patch: Partial<PodRecord>): Promise<PodRecord | null>;
   delete(id: string): Promise<void>;
   /** Atomically claim up to `limit` unleased "provisioning" pods for the caller:
    * set their lease to `leaseUntil` and bump `provisionAttempts`, returning the
@@ -70,6 +73,10 @@ export class InMemoryPodStore implements PodStore {
     const next = { ...r, ...patch, id: r.id };
     this.records.set(id, next);
     return { ...next };
+  }
+  async updateSuspended(id: string, patch: Partial<PodRecord>): Promise<PodRecord | null> {
+    const r = this.records.get(id);
+    return r?.status === "suspended" && !r.updatingSince ? this.update(id, patch) : null;
   }
   async delete(id: string): Promise<void> {
     this.records.delete(id);

@@ -118,7 +118,7 @@ export async function planMove(deps: MoveDeps, podId: string, target: MoveTarget
   if (rec.updatingSince || rec.maintenanceKind) throw new MoveError(`${podId} is in maintenance (${rec.maintenanceKind ?? rec.updateStage})`);
   if (rec.status !== "running" && rec.status !== "suspended") throw new MoveError(`${podId} is ${rec.status}`);
   const src = await query<Inst>(deps, `/1.0/instances/${podId}`);
-  if (!src) throw new MoveError(`no instance ${podId} on box 1`);
+  if (!src) throw new MoveError(`no instance ${podId} on box 1${rec.machineDroppedAt ? " (suspended, its machine was removed): resume it first" : ""}`);
   const volumes = volumesOf(src);
   const datasets = [
     `${POOL}/virtual-machines/${podId}`,

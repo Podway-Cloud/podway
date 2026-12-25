@@ -308,6 +308,7 @@ export async function scriptPodHealth(
     claudeAuthUrlOnRelogin?: string;
     /** The fake teardown fails, so Delete's error path can be driven. */
     destroyFails?: boolean;
+    rebuildFails?: boolean;
   } | null,
 ): Promise<void> {
   const { readFileSync, writeFileSync } = await import("node:fs");
@@ -418,6 +419,22 @@ export async function setPodDiskGb(slug: string, gb: number): Promise<void> {
   await c.connect();
   try {
     await c.query(`UPDATE pods SET disk_gb = $2 WHERE id = $1`, [slug, gb]);
+  } finally {
+    await c.end();
+  }
+}
+
+/** As if the sweep had removed this suspended pod's machine (suspend-archive step 1). */
+export async function dropPodMachine(slug: string): Promise<void> {
+  const { Client } = await import("pg");
+  const { readFileSync } = await import("node:fs");
+  const path = await import("node:path");
+  const state = JSON.parse(readFileSync(path.join(process.cwd(), ".e2e-state.json"), "utf8")) as { dbUrl?: string };
+  if (!state.dbUrl) throw new Error("e2e state has no dbUrl — is global-setup current?");
+  const c = new Client({ connectionString: state.dbUrl });
+  await c.connect();
+  try {
+    await c.query(`UPDATE pods SET machine_dropped_at = now() WHERE id = $1`, [slug]);
   } finally {
     await c.end();
   }

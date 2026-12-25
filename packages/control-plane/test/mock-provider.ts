@@ -62,6 +62,30 @@ export class MockProvider implements SandboxProvider {
   /** Optional provider capabilities a test switches on (box-health gate, frozen-pod restart). */
   hostHealth?: () => Promise<{ availMb: number | null; loadPerCore?: number | null }>;
   forceRestart?: (id: string) => Promise<void>;
+  /** Suspend-archive step 1. The home is what must survive; `machinesDropped` records every delete. */
+  machinesDropped: string[] = [];
+  refuseDrop = false;
+  failDrop?: string;
+  rebuilt: CreatePodInput[] = [];
+  /** Awaited in the middle of a rebuild / a delete, to interleave another action. */
+  onRebuild?: () => Promise<void>;
+  onDrop?: () => Promise<void>;
+  async dropMachine(id: string): Promise<boolean> {
+    await this.onDrop?.();
+    if (this.failDrop) throw new Error(this.failDrop);
+    if (this.refuseDrop || this.pods.get(id)?.status !== "suspended") return false;
+    this.machinesDropped.push(id);
+    this.pods.delete(id);
+    return true;
+  }
+  async rebuildPod(input: CreatePodInput): Promise<PodInfo> {
+    this.rebuilt.push(input);
+    input.onStage?.("recreating");
+    await this.onRebuild?.();
+    const info = await this.createPod(input);
+    input.onStage?.("waiting for agent");
+    return info;
+  }
     async getPod(id: string): Promise<PodInfo> {
     return this.pods.get(id) ?? { id, status: "gone", region: this.region, endpoint: null, keepAwake: false };
   }

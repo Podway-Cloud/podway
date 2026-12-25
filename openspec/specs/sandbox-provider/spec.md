@@ -287,6 +287,32 @@ session).
 - **THEN** the keep-awake flag SHALL be persisted on the pod and reflected in its `PodInfo`, so
   nothing auto-suspends it (the idle policy was deleted on 2026-09-04)
 
+### Requirement: A suspended pod's machine can be removed and built again on its home
+
+A provider MAY implement `dropMachine(id)` and `rebuildPod(input)` (the Incus provider does; `LocalProvider`
+does not, so self-host never removes a machine). `dropMachine` SHALL delete only the instance and its root
+disk, never a volume. Right before the delete it SHALL check that the instance is `Stopped`, that its home
+device is the pod's own custom volume, that this volume exists, that no other disk is attached and that no
+`<pod>-prev` instance is left; if any check fails it SHALL change nothing and return `false`. `rebuildPod`
+SHALL refuse when the home volume is missing (it SHALL NOT create an empty one), snapshot the home, grow it
+to the pod's recorded size, and create the machine from the current image with the same init files as a new
+pod (spec, secrets, `.claude` layer) plus the settings the owner changed after launch.
+
+#### Scenario: Only the machine goes
+
+- **WHEN** `dropMachine` runs on a stopped pod with its home on its own volume
+- **THEN** the instance is deleted, the home volume stays, and the result is `true`
+
+#### Scenario: A failed check changes nothing
+
+- **WHEN** the instance is not `Stopped`, or the home volume is missing, or the home is not on its own volume
+- **THEN** nothing is deleted and the result is `false`
+
+#### Scenario: A failed rebuild keeps the home
+
+- **WHEN** building the machine fails
+- **THEN** the half-made instance is removed, the home volume stays, and a later `rebuildPod` starts clean
+
 ### Requirement: Resize reserved compute and grow the home volume
 
 `resize` SHALL change a pod's reserved CPU/RAM and (grow-only) disk. It SHALL apply the change

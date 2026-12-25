@@ -115,7 +115,12 @@ export type PodEventType =
   // Resize is a restart too, so it brackets like an update — the timeline reads
   // both as maintenance windows rather than inventing a suspend that never happened.
   | "resize_started"
-  | "resize_failed";
+  | "resize_failed"
+  // A long-suspended pod's machine was removed, its home volume kept / a resume built it again / that
+  // build failed and the pod is suspended as before. meta: { error } on the last (logs only).
+  | "machine_dropped"
+  | "machine_rebuilt"
+  | "resume_failed";
 
 export interface PodEvent {
   id: string;
@@ -221,6 +226,10 @@ export interface PodRecord {
   /** ISO time this pod was auto-suspended by the non-payment safety net (null otherwise). Set so the
    * dunning sweep resumes exactly the pods it suspended and never touches a manual/owner suspend. */
   nonpaymentSuspendedAt: string | null;
+  /** ISO time Podway removed this suspended pod's machine, keeping its home volume (suspend-archive step 1).
+   * Written BEFORE the delete, so it means "the machine may be missing": a resume rebuilds it (or adopts one
+   * that is still there) and reconcile leaves the pod alone. Null = the pod has its machine. */
+  machineDroppedAt?: string | null;
   /** The Claude login's hard expiry (ISO), as reconcile last read it from /healthz (login-expiry-reminders). */
   claudeLoginExpiresAt?: string | null;
   updatingSince: string | null;
@@ -237,7 +246,7 @@ export interface PodRecord {
   /** Which maintenance is in flight: an update or a resize. Both restart the pod and
    * share updatingSince/updateStage, so this is what lets a surface say the right
    * word instead of calling every restart an "update". */
-  maintenanceKind: "update" | "resize" | "move" | null;
+  maintenanceKind: "update" | "resize" | "move" | "resume" | null;
   updateStage: string | null;
   /** The open (or last) update/resize/quick-update operation: an ordered, forward-only step log that the
    * progress screen renders (honest-pod-progress). Optional so older rows/fixtures need no change. */

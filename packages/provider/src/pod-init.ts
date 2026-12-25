@@ -110,6 +110,8 @@ export async function buildInitFiles(
     relentlessAutopick?: boolean;
     /** Pod-level auth-mode override; falls back to the env's default when absent. */
     agentAuth?: ResolvedPod["agentAuth"];
+    /** Laid over the built spec last (CreatePodInput.specPatch). */
+    specPatch?: Record<string, unknown>;
   },
 ): Promise<GuestFile[]> {
   const files: GuestFile[] = [];
@@ -239,7 +241,7 @@ export async function buildInitFiles(
 
   files.push({
     guest_path: "/etc/podway/pod-spec.json",
-    raw_value: b64(JSON.stringify(spec, null, 2)),
+    raw_value: b64(JSON.stringify({ ...spec, ...input.specPatch }, null, 2)),
   });
   return files.sort((a, b) => a.guest_path.localeCompare(b.guest_path));
 }

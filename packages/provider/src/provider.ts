@@ -27,6 +27,13 @@ export interface SandboxProvider {
   resize(id: string, resources: PodResources, onStage?: (stage: string) => void): Promise<PodInfo>;
   snapshot(id: string): Promise<{ snapshotId: string }>;
   destroy(id: string): Promise<void>;
+  /** Delete ONLY a stopped pod's machine and its root disk; the home volume stays (suspend-archive step 1).
+   * Resolves true when the pod has no machine afterwards, false when a safety check refused and nothing was
+   * changed. Optional: a provider without it (LocalProvider, self-host) keeps suspended pods whole. */
+  dropMachine?(id: string): Promise<boolean>;
+  /** Build a machine from the current image on the pod's EXISTING home volume (after dropMachine). Never
+   * creates a home: a missing one is an error. A failed build removes the half-made machine, keeps the home. */
+  rebuildPod?(input: CreatePodInput): Promise<PodInfo>;
   endpoint(id: string): Promise<string>;
   /** `http://[ip]:<port>` for a running pod — the preview proxy target. */
   podAddress(id: string, port: number): Promise<string>;

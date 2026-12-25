@@ -223,7 +223,7 @@ export default async function AdminPodPage({ params }: { params: Promise<{ id: s
     ...(pod.updatingSince
       ? [
           {
-            label: pod.maintenanceKind === "resize" ? "Resizing" : "Updating",
+            label: pod.maintenanceKind === "resize" ? "Resizing" : pod.maintenanceKind === "resume" ? "Resuming" : "Updating",
             // Elapsed ticks on the client so the number moves between server
             // refreshes — a frozen counter is how an operator concludes a page is
             // dead when the update is merely slow.

@@ -63,6 +63,12 @@ export interface CreatePodInput {
   /** Compute tier resolved from the pod's size (@podway/shared POD_TIERS). When
    * omitted the provider falls back to its configured defaults (legacy path). */
   resources?: PodResources;
+  /** The relentless hold switch: decides whether the relentless rule + skill are in the `.claude` layer. */
+  relentlessHold?: boolean;
+  /** Pod-spec fields the owner changed after launch (DB values), laid over the env's defaults. */
+  specPatch?: Record<string, unknown>;
+  /** Progress of a build, same stage names as updateImage. */
+  onStage?: UpdateStage;
 }
 
 export interface ExecResult {

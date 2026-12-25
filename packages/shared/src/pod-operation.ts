@@ -5,7 +5,7 @@
  * Pure: no I/O, so the server and the browser share it.
  */
 
-export type OperationKind = "update" | "resize" | "quick";
+export type OperationKind = "update" | "resize" | "quick" | "resume";
 export type StepState = "active" | "done" | "skipped" | "failed";
 export type OperationOutcome = "ok" | "failed" | "rolled_back" | "interrupted";
 
@@ -60,6 +60,8 @@ export const OPERATION_STEPS: Record<OperationKind, StepDef[]> = {
     { key: "switch", label: "Download and switch the code", usualSec: 15, capSec: 180 },
     { key: "agent", label: "Check the agent", usualSec: 10, capSec: 90 },
   ],
+  // Resume of a pod whose machine was removed while it was suspended (suspend-archive step 1).
+  resume: [{ key: "recreate", label: "Set up a new machine", usualSec: 20, capSec: 180 }, BOOT, AGENT],
 };
 
 /** The provider's raw update stages (incus provider.ts `stage(...)`) → this model's step. Unknown → null. */

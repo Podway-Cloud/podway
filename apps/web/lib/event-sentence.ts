@@ -72,6 +72,12 @@ export function eventSentence(e: TimelineEventLike): string {
       return `Resized${m.size ? ` to ${String(m.size)}` : ""}`;
     case "resize_failed":
       return `Resize failed${m.error ? ` — ${String(m.error)}` : ""}`;
+    case "machine_dropped":
+      return "Suspended for 3 days — its machine was removed, its files are kept";
+    case "machine_rebuilt":
+      return "Resumed on a new machine";
+    case "resume_failed":
+      return "The pod did not start — its files are safe, click Resume to try again";
     case "error":
       return `Something went wrong${m.error ? ` — ${String(m.error)}` : ""}`;
     case "agent_added":

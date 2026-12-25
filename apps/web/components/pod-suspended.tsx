@@ -58,6 +58,7 @@ export default function PodSuspended({
   onDelete,
   deleting,
   error,
+  machineDropped = false,
 }: {
   name: string | null;
   slug: string;
@@ -73,6 +74,8 @@ export default function PodSuspended({
   onDelete: () => void;
   deleting: boolean;
   error: string | null;
+  /** Its machine was removed after 3 days: the resume builds a new one. */
+  machineDropped?: boolean;
 }) {
   // All time-relative text is client-only (computed after mount) so SSR and the client agree.
   const [t, setT] = useState<{ when: string; at: string; last: string } | null>(null);
@@ -126,7 +129,7 @@ export default function PodSuspended({
         {resuming ? "Resuming…" : "Resume pod"}
         {!resuming && (
           <span className="ml-1.5 font-mono text-[11.5px] font-normal opacity-75">
-            ~ back in a few seconds
+            {machineDropped ? "~ back in a few minutes" : "~ back in a few seconds"}
           </span>
         )}
       </Button>
@@ -146,6 +149,7 @@ export default function PodSuspended({
           <span className="font-medium text-foreground">Your workspace is safe.</span> Everything in{" "}
           <code className="font-mono text-[11.5px]">~/work</code> persists. While suspended the pod uses
           no compute and frees its slot; Resume brings it back with a fresh agent session.
+          {machineDropped && " Programs installed outside your home folder were removed after 3 days."}
           {suspends > 1 && ` Suspended ${suspends} times since launch.`}
         </span>
       </div>

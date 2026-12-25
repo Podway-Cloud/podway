@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { login, launchPod, setPodDiskGb, scriptPodHealth } from "./helpers";
+import { login, launchPod, setPodDiskGb, dropPodMachine, scriptPodHealth } from "./helpers";
 
 test.describe("pod launch + lifecycle", () => {
   test("launch routes to a pod that appears on the dashboard", async ({ page }) => {
@@ -115,6 +115,42 @@ test.describe("pod launch + lifecycle", () => {
       await expect(page.getByRole("alert").filter({ hasText: /couldn.t delete pod/i })).toBeVisible({ timeout: 30_000 });
       // The pod now reads "Removing…" (never back to suspended), and Delete can be tried again.
       await expect(page.getByRole("button", { name: /^delete$/i }).first()).toBeEnabled();
+    } finally {
+      await scriptPodHealth(slug, null);
+    }
+  });
+
+  test("a pod suspended for 3 days resumes on a new machine: real steps, a failure can be retried", async ({ page }) => {
+    test.setTimeout(240_000);
+    await login(page, "approved");
+    const slug = await launchPod(page);
+    await page.goto(`/dashboard/pods/${slug}?tab=admin`);
+    await page.getByRole("button", { name: /^suspend$/i }).first().click();
+    const dialog = page.locator("[role=alertdialog]");
+    // The sentence follows the web switch: off here unless the run sets it.
+    await expect(dialog).toContainText("your files and data are kept.");
+    await expect(dialog.getByText(/After 3 days, programs installed outside your home folder are removed\./)).toHaveCount(
+      process.env.PODWAY_DROP_SUSPENDED === "1" ? 1 : 0,
+    );
+    await dialog.getByRole("button", { name: /^suspend$/i }).click();
+    await expect(page.getByRole("button", { name: /^resume pod/i })).toBeVisible({ timeout: 75_000 });
+    await dropPodMachine(slug);
+    await scriptPodHealth(slug, { rebuildFails: true });
+    try {
+      await page.reload();
+      await expect(page.getByText(/back in a few minutes/)).toBeVisible();
+      const resume = async () => {
+        await page.getByRole("button", { name: /^resume pod/i }).click();
+        await dialog.getByRole("button", { name: /^resume$/i }).click();
+        await expect(page.getByTestId("operation-steps").locator("li")).toHaveText([/Set up a new machine/, /Boot the pod/, /Wait for the agent/], { timeout: 30_000 });
+        await expect(page.getByText(/Your files are kept/)).toBeVisible();
+        await page.screenshot({ path: `${process.env.PODWAY_UX_SHOTS ?? "/tmp/ux"}/resume-new-machine.png` });
+      };
+      await resume();
+      await expect(page.getByRole("alert").filter({ hasText: /Your files are safe\. Click Resume to try again/ })).toBeVisible({ timeout: 60_000 });
+      await scriptPodHealth(slug, null);
+      await resume();
+      await expect(page.getByRole("button", { name: /^suspend$/i }).first()).toBeEnabled({ timeout: 60_000 }); // the live cockpit
     } finally {
       await scriptPodHealth(slug, null);
     }

@@ -118,6 +118,14 @@ export class FakeProvider implements SandboxProvider {
     this.applyDelta(input.id, info);
     return info;
   }
+  /** e2e: a resume that builds a new machine (suspend-archive step 1), at the pace of `resizeDelayMs`. */
+  async rebuildPod(input: CreatePodInput): Promise<PodInfo> {
+    input.onStage?.("recreating");
+    if (this.resizeDelayMs > 0) await new Promise((r) => setTimeout(r, this.resizeDelayMs));
+    if (this.scripted(input.id).rebuildFails) throw new Error("scripted rebuild failure");
+    input.onStage?.("waiting for agent");
+    return this.mut(input.id, "running");
+  }
   async getPod(id: string): Promise<PodInfo> {
     return (
       this.pods.get(id) ?? {
@@ -375,6 +383,7 @@ export class FakeProvider implements SandboxProvider {
     claudeAuthUrlOnRelogin?: string;
     /** Teardown fails (every attempt) — e2e for the Delete error path. */
     destroyFails?: boolean;
+    rebuildFails?: boolean;
   } {
     const f = this.stateFile;
     if (!f) return {};
@@ -407,6 +416,7 @@ export class FakeProvider implements SandboxProvider {
           connected?: boolean;
           claudeAuthUrlOnRelogin?: string;
           destroyFails?: boolean;
+          rebuildFails?: boolean;
         }
       >;
       return all[id] ?? {};

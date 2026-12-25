@@ -150,6 +150,8 @@ export function classifyEvent(type: PodEventType | string, meta?: Record<string,
       return { severity: "info", title: "Podway emailed you about an update problem", ...base };
     case "resize_failed":
       return { severity: "critical", title: "A pod resize failed", unplanned: true, restartCausing: false };
+    case "resume_failed":
+      return { severity: "warn", title: "The pod did not start — Resume it again", unplanned: true, restartCausing: false };
     // Custom-domain uptime (domain-uptime.ts): the owner's site failed 2 outside checks in a row. A banner until
     // `uptime_up` supersedes it (updateFailureSuperseded); warn, not critical — Podway emails the owner itself.
     case "uptime_down":
@@ -279,5 +281,5 @@ export function updateFailureMessage(meta?: Record<string, unknown> | null): str
 export function updateFailureSuperseded(e: { type: string; at: string }, events: { type: string; at: string }[]): boolean {
   const later = (type: string) => events.some((x) => x.type === type && Date.parse(x.at) > Date.parse(e.at));
   // A failed update is over once a later update succeeded; a site that was down, once it answers again.
-  return (e.type === "update_failed" && later("updated")) || (e.type === "uptime_down" && later("uptime_up"));
+  return (e.type === "update_failed" && later("updated")) || (e.type === "uptime_down" && later("uptime_up")) || (e.type === "resume_failed" && later("machine_rebuilt"));
 }

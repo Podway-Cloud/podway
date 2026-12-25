@@ -209,7 +209,11 @@ export interface PodCockpitProps {
   operationInitial?: import("@podway/shared/pod-operation").PodOperation | null;
   /** Which maintenance the row says is in flight, if any. Seeded durably so the
    * right word survives a refresh mid-operation. */
-  maintenanceKindInitial: "update" | "resize" | "move" | null;
+  maintenanceKindInitial: "update" | "resize" | "move" | "resume" | null;
+  /** The suspended pod's machine was removed: a resume builds a new one (suspend-archive step 1). */
+  machineDropped?: boolean;
+  /** The machine sweep is on: the suspend dialog says what 3 days suspended removes. */
+  suspendDropsMachine?: boolean;
   status: string;
   size: PodSize;
   diskGb: number;
@@ -316,6 +320,8 @@ export default function PodCockpit(props: PodCockpitProps) {
     queueAhead = null,
     updateStageInitial,
     operationInitial = null,
+    machineDropped = false,
+    suspendDropsMachine = false,
     maintenanceKindInitial,
     status,
     size,
@@ -611,7 +617,7 @@ export default function PodCockpit(props: PodCockpitProps) {
     setLifecycleBusy(null);
   }, [status]);
   const [updateStage, setUpdateStage] = useState<string | null>(updateStageInitial);
-  const [maintenanceKind, setMaintenanceKind] = useState<"update" | "resize" | "move" | null>(
+  const [maintenanceKind, setMaintenanceKind] = useState<"update" | "resize" | "move" | "resume" | null>(
     maintenanceKindInitial,
   );
   // One transient concept, two kinds, read from the row rather than parsed out of a
@@ -948,16 +954,25 @@ export default function PodCockpit(props: PodCockpitProps) {
     refetchInterval: 3000,
     queryFn: () => podUpdateProgress(slug),
   });
+  // A resume that builds a new machine starts on the server: the row says so on the next refresh.
+  useEffect(() => {
+    if (!updatingSince || maintenanceKindInitial !== "resume") return;
+    setMaintenanceKind("resume");
+    setUpdateStartedAt(Date.parse(updatingSince));
+    setUpdating(true);
+  }, [updatingSince, maintenanceKindInitial]);
   useEffect(() => {
     if (!updating || !updateProg) return;
     setUpdateStage(updateProg.stage);
     if (updateProg.startedAt) setUpdateStartedAt(Date.parse(updateProg.startedAt));
     if (!updateProg.active) {
       setUpdating(false);
-      if (updateProg.error) setActionError(`Couldn't update: ${updateProg.error}`);
-      else router.refresh();
+      const resume = maintenanceKind === "resume";
+      if (updateProg.error) setActionError(resume ? updateProg.error : `Couldn't update: ${updateProg.error}`);
+      if (!updateProg.error || resume) router.refresh(); // a failed resume is suspended again
+      queryClient.setQueryData(qk.updateProgress(slug), null); // the next operation must not read this answer
     }
-  }, [updateProg, updating, router]);
+  }, [updateProg, updating, router, maintenanceKind, queryClient, slug]);
   useEffect(() => {
     if (!updating) return;
     const secs = setInterval(() => forceTick((n) => n + 1), 1000); // elapsed counter
@@ -1261,7 +1276,7 @@ export default function PodCockpit(props: PodCockpitProps) {
         slug={slug}
         environmentName={environmentName}
         agentsLabel={agentsLabel}
-        kind={transientKind === "resizing" ? "resize" : "update"}
+        kind={maintenanceKind === "resume" ? "resume" : transientKind === "resizing" ? "resize" : "update"}
         stage={updateStage}
         elapsedSec={updateElapsed}
         operation={updateProg?.operation ?? operationInitial}
@@ -1376,7 +1391,7 @@ export default function PodCockpit(props: PodCockpitProps) {
   // set-up wizard flashed (Name it / Build / Ready + Delete pod) — deriveSetupStep reads a not-yet-running
   // app pod as "creating" (podway ops lifecycle test, 2026-11-23). The 3.5 s refresh above brings the
   // cockpit back the moment it runs.
-  if (status === "waking" && !updating) {
+  if (status === "waking") {
     return (
       <PodUpdating
         key="resume"
@@ -1420,6 +1435,7 @@ export default function PodCockpit(props: PodCockpitProps) {
           });
         }}
         resuming={pending && !removing}
+        machineDropped={machineDropped}
         onDelete={askDelete}
         deleting={removing}
         error={actionError}
@@ -2391,7 +2407,7 @@ export default function PodCockpit(props: PodCockpitProps) {
                     onClick={() =>
                       setConfirm({
                         title: "Suspend this pod?",
-                        message: "Pauses the pod to free compute; your files and data are kept.",
+                        message: `Pauses the pod to free compute; your files and data are kept.${suspendDropsMachine ? " After 3 days, programs installed outside your home folder are removed." : ""}`,
                         warning: "All running tasks will be interrupted.",
                         confirmLabel: "Suspend",
                         run: () => {

@@ -262,6 +262,9 @@ export const pods = pgTable(
     // suspend). Non-null means "suspended for non-payment" so the dunning sweep can auto-resume
     // exactly these when the account pays, and never touches a pod the owner suspended by hand.
     nonpaymentSuspendedAt: timestamp("nonpayment_suspended_at"),
+    // Set when Podway removed a long-suspended pod's machine and kept its home volume (suspend-archive
+    // step 1). Non-null = a resume rebuilds the machine; "no instance" is expected, not "gone".
+    machineDroppedAt: timestamp("machine_dropped_at"),
     /** The pod's Claude login hard expiry, as last read from /healthz by reconcile
      * (login-expiry-reminders). Null = unknown / not a subscription login. */
     claudeLoginExpiresAt: timestamp("claude_login_expires_at"),
@@ -330,7 +333,7 @@ export const pods = pgTable(
      * This replaces encoding the kind as a `resize:` prefix on updateStage, which
      * worked but made a string a contract between the control plane and the cockpit.
      */
-    maintenanceKind: text("maintenance_kind").$type<"update" | "resize" | "move">(),
+    maintenanceKind: text("maintenance_kind").$type<"update" | "resize" | "move" | "resume">(),
     /** The open (or last) update/resize/quick-update operation as an ordered, forward-only step log
      * (honest-pod-progress, 2026-11-04). One slot per pod = one open operation per pod. Nullable and
      * additive; `updatingSince`/`updateStage`/`maintenanceKind` stay in sync for older surfaces. */

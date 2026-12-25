@@ -9,6 +9,7 @@ import {
   incusSizeBytes,
   type IncusConfig,
 } from "../src/incus/provider.js";
+import { buildInitFiles } from "../src/pod-init.js";
 import { loadIncusConfig } from "../src/incus/config.js";
 import type { IncusApi, IncusInstance } from "../src/incus/http-client.js";
 
@@ -118,6 +119,7 @@ function fakeIncus() {
       i.status = action === "start" ? "Running" : "Stopped";
     },
     async deleteInstance(name: string) {
+      if (instances.get(name)?.status === "Running") throw new Error("The instance is currently running, stop it first");
       calls.push(`delete-instance:${name}`);
       instances.delete(name);
     },
@@ -208,6 +210,126 @@ function mkProvider(f: ReturnType<typeof fakeIncus>): IncusProvider {
   (prov as unknown as { agentReady: () => Promise<boolean> }).agentReady = async () => true;
   return prov;
 }
+
+// suspend-archive step 1. The home volume is the user's data: nothing here may ever delete it.
+describe("a suspended pod's machine is removed and built again", () => {
+  const suspended = async () => {
+    const f = fakeIncus();
+    const p = mkProvider(f);
+    await p.createPod({ ...input("pod-a"), resources: { cpus: 2, memoryGb: 4, diskGb: 20 } });
+    await p.sleep("pod-a");
+    f.calls.length = 0;
+    return { f, p };
+  };
+  const deleted = (f: ReturnType<typeof fakeIncus>) => f.calls.filter((c) => c.startsWith("delete-"));
+
+  it("dropMachine deletes the instance only; the home volume stays", async () => {
+    const { f, p } = await suspended();
+    expect(await p.dropMachine("pod-a")).toBe(true);
+    expect(deleted(f)).toEqual(["delete-instance:pod-a"]);
+    expect(f.volumes.has("pod-a-home")).toBe(true);
+    expect(await p.dropMachine("pod-a")).toBe(true); // already gone: same answer, nothing deleted
+    expect(deleted(f)).toHaveLength(1);
+  });
+
+  it("a machine that is not stopped is never touched", async () => {
+    const { f, p } = await suspended();
+    for (const status of ["Running", "Frozen", "Error"]) {
+      f.instances.get("pod-a")!.status = status;
+      expect(await p.dropMachine("pod-a")).toBe(false);
+    }
+    expect(deleted(f)).toEqual([]);
+  });
+
+  it("no home volume, or a home that is not on its own volume → nothing is deleted", async () => {
+    const { f, p } = await suspended();
+    f.volumes.delete("pod-a-home");
+    expect(await p.dropMachine("pod-a")).toBe(false);
+    f.volumes.add("pod-a-home");
+    const inst = f.instances.get("pod-a")!;
+    const home = inst.devices.home!;
+    inst.devices = { root: inst.devices.root! }; // the data would be on the root disk
+    expect(await p.dropMachine("pod-a")).toBe(false);
+    inst.devices = { home: { ...home, source: "other-home" } };
+    expect(await p.dropMachine("pod-a")).toBe(false);
+    expect(deleted(f)).toEqual([]);
+  });
+
+  it("an extra disk, or a second machine left by an update → nothing is deleted", async () => {
+    const { f, p } = await suspended();
+    const inst = f.instances.get("pod-a")!;
+    const devices = inst.devices;
+    inst.devices = { ...devices, data: { type: "disk", pool: "podbay", source: "x", path: "/data" } };
+    expect(await p.dropMachine("pod-a")).toBe(false);
+    inst.devices = devices;
+    f.instances.set("pod-a-prev", { ...inst, name: "pod-a-prev" });
+    expect(await p.dropMachine("pod-a")).toBe(false);
+    expect(deleted(f)).toEqual([]);
+  });
+
+  it("rebuildPod builds a machine on the SAME home, snapshots it first, grows it, and restores the spec and secrets", async () => {
+    const { f, p } = await suspended();
+    await p.dropMachine("pod-a");
+    f.calls.length = 0;
+    const stages: string[] = [];
+    const info = await p.rebuildPod({
+      ...input("pod-a"),
+      secrets: { MY_KEY: "v" },
+      resources: { cpus: 4, memoryGb: 8, diskGb: 40 },
+      onStage: (s) => void stages.push(s),
+    });
+    expect(info.status).toBe("running");
+    expect(f.instances.get("pod-a")!.devices.home!.source).toBe("pod-a-home");
+    expect(f.calls.some((c) => c.startsWith("create-volume:"))).toBe(false);
+    expect(f.calls.findIndex((c) => c.startsWith("snap:pod-a-home:"))).toBeLessThan(f.calls.findIndex((c) => c.startsWith("create:pod-a:")));
+    expect(f.volumeSizes.get("pod-a-home")).toBeGreaterThanOrEqual(40);
+    const pushed = f.calls.filter((c) => c.startsWith("push:"));
+    expect(pushed).toContain("push:/etc/podway/pod-spec.json");
+    expect(pushed.some((c) => c.includes("secrets"))).toBe(true);
+    expect(stages[0]).toBe("recreating");
+    expect(stages).toEqual(["recreating", "starting", "restarting agent"]);
+  });
+
+  it("rebuildPod never makes an empty home: a missing volume is an error", async () => {
+    const { f, p } = await suspended();
+    await p.dropMachine("pod-a");
+    f.volumes.delete("pod-a-home");
+    await expect(p.rebuildPod(input("pod-a"))).rejects.toThrow(/home volume/);
+    expect(f.volumes.size).toBe(0);
+    expect(f.instances.size).toBe(0);
+  });
+
+  it("a failed rebuild removes the half-made machine, keeps the home, and the next one works", async () => {
+    const { f, p } = await suspended();
+    await p.dropMachine("pod-a");
+    const push = f.api.pushFile;
+    f.api.pushFile = async () => { throw new Error("push failed"); };
+    await expect(p.rebuildPod(input("pod-a"))).rejects.toThrow();
+    expect(f.instances.has("pod-a")).toBe(false);
+    expect(f.volumes.has("pod-a-home")).toBe(true);
+    expect(f.calls.some((c) => c.startsWith("delete-volume"))).toBe(false);
+    f.api.pushFile = push;
+    expect((await p.rebuildPod(input("pod-a"))).status).toBe("running");
+  });
+
+  it("a machine that vanishes while it is being started (a delete in flight) gets one fresh build", async () => {
+    const { f, p } = await suspended();
+    const setState = f.api.setState.bind(f.api);
+    let first = true;
+    f.api.setState = (async (name: string, action: "start" | "stop") => {
+      if (first) { first = false; f.instances.delete(name); }
+      return setState(name, action);
+    }) as typeof f.api.setState;
+    expect((await p.rebuildPod(input("pod-a"))).status).toBe("running");
+    expect(f.volumes.has("pod-a-home")).toBe(true);
+  });
+
+  it("the rebuilt spec carries what the owner changed after launch", async () => {
+    const files = await buildInitFiles({ id: "a", owner: "u", resolved: RESOLVED, specPatch: { previewPublic: true, lifecycle: "always-on" } });
+    const spec = JSON.parse(Buffer.from(files.find((x) => x.guest_path.endsWith("pod-spec.json"))!.raw_value, "base64").toString());
+    expect(spec).toMatchObject({ previewPublic: true, lifecycle: "always-on" });
+  });
+});
 
 describe("IncusProvider", () => {
   it("creates volume + instance, pushes init files, starts", async () => {
