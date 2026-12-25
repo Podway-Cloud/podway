@@ -125,6 +125,12 @@ export const FREE_POD_OFFERS: Record<string, FreePodOffer> = {
       "creator-mervin",
       "creator-tonyteachestech",
       "creator-kunaal",
+      // 5 YouTubers (owner, 2026-12-25; GTM outreach): same deal.
+      "creator-bartslodyczka",
+      "creator-lukebyrne",
+      "creator-meticsmedia",
+      "creator-atharva",
+      "creator-fazt",
     ].map((k) => [k, { ramGb: 4, cap: 1, label: "Free pod · Podway creator" }]),
   ),
 };
