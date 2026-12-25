@@ -322,6 +322,7 @@ an id, and in none of these SHALL it delete anything. It is cloud only: on self-
 bearer token SHALL suspend or resume that one pod, of any owner, through the same `adminSleep` / `adminWake`
 path as the backoffice buttons (owner, 2026-11-22: pausing idle customer pods to free memory). It SHALL answer
 401 / 503 / 404 / 400 like the delete route and act on nothing in those cases. Cloud only: 404 on self-host.
+An admin resume SHALL NOT be refused by the owner's account memory budget; the server's own limit still applies.
 
 #### Scenario: Deleting a scratch pod from a script
 - **WHEN** an operator posts `{ "id": "icy-hare-19dc" }` with the admin token

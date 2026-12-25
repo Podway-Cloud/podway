@@ -547,6 +547,35 @@ describe("night update throttle (2026-12-01 box overload)", () => {
       expect(await svc.opsAlertOnce(id, "health:disk-low")).toBe(true);
     });
 
+    // 2026-12-25: a user had turned pod-agent off; one restart every 2 h added up to 71 of them.
+    it("stops after 3 restarts in a row that did not help, also after a gateway restart, until it answers", async () => {
+      const id = await frozenPod(svcWith());
+      const restarts: string[] = [];
+      provider.forceRestart = async (pid: string) => void restarts.push(pid);
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const reasons: (string | undefined)[] = [];
+      const onPodFrozen = async (_: unknown, i: { reason?: string }) => void reasons.push(i.reason);
+      // One freeze per round, each seen by a new gateway process (its memory of restarts is gone).
+      const freeze = async (rounds: number) => {
+        for (let i = 0; i < rounds; i++) {
+          const svc = svcWith({ onPodFrozen });
+          await svc.reconcile(id);
+          vi.setSystemTime(Date.now() + 11 * 60_000);
+          await svc.reconcile(id);
+          await new Promise((r) => setTimeout(r, 20));
+          vi.setSystemTime(Date.now() + 3 * 3600_000);
+        }
+      };
+      await freeze(5);
+      expect(restarts).toHaveLength(3);
+      expect(reasons.filter((r) => /3 restarts in a row did not help/.test(r ?? ""))).toHaveLength(2); // rounds 4 + 5
+      provider.agentReady = async () => true;
+      await svcWith().reconcile(id); // it answers: "running" is recorded
+      provider.agentReady = async () => false;
+      await freeze(1);
+      expect(restarts).toHaveLength(4);
+    });
+
     it("many pods frozen at once = the box, not the guests: nothing is restarted", async () => {
       const svc = svcWith();
       const ids = [await frozenPod(svc), await frozenPod(svc), await frozenPod(svc)];

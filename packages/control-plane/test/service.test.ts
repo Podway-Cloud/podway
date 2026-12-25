@@ -520,6 +520,15 @@ describe("provider routing", () => {
 // Backoffice v2 (B1): admin acts on ANY pod, but through the owner-scoped path so
 // events stay attributed to the real owner, not the admin.
 describe("admin-scoped pod control (backoffice)", () => {
+  it("an admin resume is not stopped by the owner's memory budget; the owner's own resume is", async () => {
+    const parked = await svc.launchPod("owner-a", ENV, { ramCap: Infinity });
+    await svc.provisionPending();
+    await svc.adminSleep(parked.id);
+    for (let i = 0; i < 40; i++) await svc.launchPod("owner-a", ENV, { ramCap: Infinity });
+    await expect(svc.wake("owner-a", parked.id)).rejects.toMatchObject({ code: "capacity_limit" });
+    expect((await svc.adminWake(parked.id)).status).not.toBe("suspended");
+  });
+
   it("wakes/sleeps/updates/destroys a pod the admin does not own", async () => {
     const rec = await svc.launchPod("owner-a", ENV);
     await svc.provisionPending();

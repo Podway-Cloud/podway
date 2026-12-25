@@ -192,6 +192,8 @@ const HUNG_RETRY_MS = 60_000;
 const HUNG_WAKE_ATTEMPTS = 3;
 /** A frozen pod is force-restarted at most once per this window. */
 const FROZEN_RESTART_EVERY_MS = 2 * 3600_000;
+/** This many forced restarts in a row without an answer: another one does not help. */
+const FROZEN_MAX_RESTARTS = 3;
 /** This many pods frozen at once = the box (incusd) is sick, not the guests: leave it to the box watchdog. */
 const FROZEN_BOX_SUSPECT = 3;
 /** Consecutive dashboard-probe failures before a pod is skipped rather than waited on. */
@@ -1368,7 +1370,8 @@ export class PodService {
   /** ADMIN-SCOPED: wake any pod. */
   async adminWake(id: string): Promise<PodRecord> {
     const rec = await this.ownedByAnyone(id);
-    const out = await this.wake(rec.ownerId, id);
+    // An operator's choice: the account budget does not apply (the box's own limit still does).
+    const out = await this.wake(rec.ownerId, id, { ramCap: Infinity });
     await this.markAdminAction(rec, "resume");
     return out;
   }
@@ -6657,6 +6660,7 @@ export class PodService {
     const since = this.unresponsiveSince.get(rec.id);
     this.unresponsiveSince.delete(rec.id);
     this.frozenNotRestarted.delete(rec.id);
+    this.frozenGivenUp.delete(rec.id);
     if (this.unresponsiveAlerted.delete(rec.id) && live === "running") {
       await this.emit(rec, "pod_responsive_again", {}).catch(() => undefined);
       const minutes = since === undefined ? 0 : Math.round((now - since) / 60_000);
@@ -6668,6 +6672,19 @@ export class PodService {
   /** pod id → when Podway last force-restarted it (frozen-pod recovery). In-memory: a gateway restart re-arms it. */
   private readonly frozenRestartAt = new Map<string, number>();
   private readonly frozenRestarting = new Set<string>();
+  /** Pods whose restarts did not help (restartsHelp): left alone until they answer or stop. */
+  private readonly frozenGivenUp = new Set<string>();
+  /** False once FROZEN_MAX_RESTARTS forced restarts in a row brought no answer. From the event log, so a gateway
+   * restart does not start over. 2026-12-25: a user had turned pod-agent off; Podway restarted the pod 71 times. */
+  private async restartsHelp(rec: PodRecord): Promise<boolean> {
+    const events = await this.store.listEvents(rec.id).catch(() => [] as PodEvent[]);
+    let inARow = 0;
+    for (const e of events) {
+      if (e.type === "pod_auto_restarted") inARow++;
+      else if (e.type === "running" || e.type === "pod_responsive_again") inARow = 0;
+    }
+    return inARow < FROZEN_MAX_RESTARTS;
+  }
   /**
    * Frozen 10 min (VM running, agent silent): ONE forced restart, on a healthy box only, inside the global
    * recreate ceiling, at most once per pod per 2 h. Many pods frozen at once means the box itself is sick (an
@@ -6685,7 +6702,15 @@ export class PodService {
       if (last < since) await this.tellNotRestarted(rec, "it froze again less than 2 h after Podway restarted it");
       return;
     }
-    const frozen = [...this.unresponsiveSince.values()].filter((t) => now - t >= UNRESPONSIVE_MS).length;
+    if (this.frozenGivenUp.has(rec.id)) return;
+    if (!(await this.restartsHelp(rec))) {
+      this.frozenGivenUp.add(rec.id);
+      this.log.warn("frozen_restart_given_up", { podId: rec.id });
+      await this.tellNotRestarted(rec, `${FROZEN_MAX_RESTARTS} restarts in a row did not help`);
+      return;
+    }
+    // A pod we gave up on says nothing about the box.
+    const frozen = [...this.unresponsiveSince].filter(([id, t]) => now - t >= UNRESPONSIVE_MS && !this.frozenGivenUp.has(id)).length;
     if (frozen >= FROZEN_BOX_SUSPECT) {
       this.log.warn("frozen_restart_skipped_box", { podId: rec.id, frozen });
       await this.tellNotRestarted(rec, `${frozen} pods are frozen at once, so the box itself looks sick`);

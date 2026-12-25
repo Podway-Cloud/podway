@@ -874,7 +874,9 @@ Rationale: on 2026-09-29 three frozen guests showed "resuming…" for hours with
 
 A pod frozen for 10 minutes (VM running, agent silent) SHALL be force-restarted ONCE through the provider
 (`incus restart --force`) — inside the global admission gate, only when the box-health read is healthy,
-and at most once per pod per 2 hours — and a `pod_auto_restarted` event SHALL be recorded; it is NOT
+at most once per pod per 2 hours, and at most 3 times in a row without an answer from the pod in between (counted
+from the event log; then ops is alerted once, the pod is left alone until it answers, and it no longer counts
+as a frozen pod below) — and a `pod_auto_restarted` event SHALL be recorded; it is NOT
 alerted on its own but listed in the 08:00 UTC daily digest. When 3 or more pods are frozen at once the box
 itself is sick (an incusd outage): nothing SHALL be restarted; the box watchdog owns that. Whenever Podway does
 NOT restart a frozen pod (box sick or unhealthy, or frozen again within 2 hours of its restart) ops SHALL be
