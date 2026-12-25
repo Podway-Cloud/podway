@@ -1,7 +1,8 @@
 "use client";
 
 import { useRef, useState, useTransition } from "react";
-import { Eye, EyeOff, Copy, Check, Download, X, FileUp, MoreHorizontal, Share2, Trash2 } from "lucide-react";
+import { REVEAL_FAILED } from "@/lib/pod-copy";
+import { Eye, EyeOff, Copy, Check, Download, X, FileUp, Loader2, MoreHorizontal, Share2, Trash2 } from "lucide-react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { qk } from "@/lib/query-keys";
 import {
@@ -83,6 +84,8 @@ export default function SecretsPanel({ slug }: { slug: string }) {
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   // Values fetched on an explicit reveal — kept in memory only, dropped on hide.
   const [revealed, setRevealed] = useState<Record<string, string>>({});
+  // Keys whose value is being fetched: the eye spins, so nobody presses it again and again (2026-12-25).
+  const [loading, setLoading] = useState<Record<string, boolean>>({});
   // Keys currently in "replace" (edit) mode, showing the typed-value input.
   const [editing, setEditing] = useState<Record<string, true>>({});
   // Edits started while the value was SHOWN: prefilled and kept visible (owner, 2026-10-04).
@@ -232,9 +235,15 @@ export default function SecretsPanel({ slug }: { slug: string }) {
   // Fetch and show one value in-place (server-side owner-gated + audited). A plain
   // async fetch — NOT a transition — so it never flips the panel-wide `pending` flag
   // (that made every disabled={pending} control flash on an eye/copy click).
-  const reveal = (key: string) => {
+  const fetchSecret = (key: string) => {
     setError(null);
-    void revealPodSecret(slug, key).then((r) => {
+    setLoading((l) => ({ ...l, [key]: true }));
+    return revealPodSecret(slug, key)
+      .catch(() => ({ error: REVEAL_FAILED }))
+      .finally(() => setLoading((l) => ({ ...l, [key]: false })));
+  };
+  const reveal = (key: string) => {
+    void fetchSecret(key).then((r) => {
       if ("error" in r) setError(r.error);
       else setRevealed((m) => ({ ...m, [key]: r.value }));
     });
@@ -249,8 +258,7 @@ export default function SecretsPanel({ slug }: { slug: string }) {
       window.setTimeout(() => setCopiedKey((k) => (k === key ? null : k)), 1500);
     };
     if (key in revealed) return put(revealed[key]);
-    setError(null);
-    void revealPodSecret(slug, key).then((r) => {
+    void fetchSecret(key).then((r) => {
       if ("error" in r) setError(r.error);
       else put(r.value);
     });
@@ -639,14 +647,17 @@ export default function SecretsPanel({ slug }: { slug: string }) {
                       <button
                         type="button"
                         aria-label={shown ? "Hide value" : "Show value"}
+                        disabled={loading[s.key]}
+                        aria-busy={!!loading[s.key]}
                         onClick={() => (shown ? hide(s.key) : reveal(s.key))}
                         className="flex h-full items-center px-2 text-muted-foreground transition-colors hover:text-foreground"
                       >
-                        {shown ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                        {loading[s.key] ? <Loader2 className="h-4 w-4 animate-spin" /> : shown ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                       </button>
                       <button
                         type="button"
                         aria-label="Copy value"
+                        disabled={loading[s.key]}
                         onClick={() => copy(s.key)}
                         className="flex h-full items-center pl-1 pr-2.5 text-muted-foreground transition-colors hover:text-foreground"
                       >

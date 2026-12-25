@@ -3319,6 +3319,17 @@ to the podway GTM pod, which answers directly until a conversation reaches the a
 - **WHEN** the edition is `oss`
 - **THEN** no Support item SHALL render and `supportChatSession()` SHALL return null
 
+### Requirement: A lost connection and a slow reveal say what happens
+When a page crashes with the browser's network error (a refresh whose answer broke), the error page SHALL say
+"Connection lost", check `/api/version` every 2 seconds and reload by itself once it answers, at most once a minute
+per tab (then it asks the person to reload). Other crashes keep "Something went wrong". Reveal and Copy of a stored
+secret SHALL be disabled with a spinner while the value loads, and SHALL say so when the request fails (2026-12-25:
+people pressed Reveal up to 17 times in a minute).
+
+#### Scenario: The network drops while the pod page refreshes
+- **WHEN** a page refresh fails with a network error and the connection returns
+- **THEN** the page reloads by itself, and a second such crash within a minute does not reload in a loop
+
 ### Requirement: Pages survive the browser's page translation
 
 Every page SHALL keep working while the browser translates it (Chrome and Edge replace each text node with

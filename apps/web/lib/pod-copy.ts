@@ -59,3 +59,6 @@ export function bulkResultLine(started: number, skipped: { name: string; reason:
 /** What the optional AI admin needs: the owner's OWN paid plan (Claude via Claude Code, ChatGPT via Codex).
  * One wording wherever an app pod offers it. */
 export const AI_ADMIN_PLAN_LINE = "Needs your own paid plan: Claude Pro or Max, or ChatGPT Plus, Pro or Business.";
+
+/** Reveal or Copy of a stored secret could not reach us (the server's own refusals bring their own text). */
+export const REVEAL_FAILED = "We couldn't load it. Check your connection and try again.";

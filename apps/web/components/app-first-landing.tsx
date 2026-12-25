@@ -9,7 +9,7 @@ import { getPodAppListening, recordAppOpened, revealPodSecret } from "@/lib/acti
 import { copyText } from "@/lib/clipboard";
 import { track } from "@/lib/track";
 import type { AppJob, AppJobs } from "@/lib/app-jobs";
-import { AI_ADMIN_PLAN_LINE } from "@/lib/pod-copy";
+import { AI_ADMIN_PLAN_LINE, REVEAL_FAILED } from "@/lib/pod-copy";
 
 /** A visit this much later than the first one is a "return visit" for the one gentle reminder. */
 export const RETURN_VISIT_MS = 8 * 60 * 60 * 1000;
@@ -50,11 +50,15 @@ function AppSignIn({ slug, signIn, onUsed }: { slug: string; signIn: { key: stri
   const [value, setValue] = useState<string | null>(null);
   const [shown, setShown] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const fetchValue = async (): Promise<string | null> => {
     if (value !== null) return value;
     setError(null);
-    const r = await revealPodSecret(slug, signIn.key);
+    setLoading(true); // without it people pressed Reveal up to 17 times in a minute (2026-12-25)
+    const r = await revealPodSecret(slug, signIn.key)
+      .catch(() => ({ error: REVEAL_FAILED }))
+      .finally(() => setLoading(false));
     if ("error" in r) {
       setError(r.error);
       return null;
@@ -86,17 +90,20 @@ function AppSignIn({ slug, signIn, onUsed }: { slug: string; signIn: { key: stri
         <Button
           variant="outline"
           size="sm"
+          disabled={loading}
+          aria-busy={loading}
           onClick={async () => {
             if (shown) return setShown(false);
             if ((await fetchValue()) !== null) setShown(true);
           }}
         >
-          {shown ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}
+          {loading ? <Loader2 className="size-3.5 animate-spin" /> : shown ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}
           {shown ? "Hide" : "Reveal"}
         </Button>
         <Button
           variant="outline"
           size="sm"
+          disabled={loading}
           onClick={async () => {
             const v = await fetchValue();
             if (v === null || !(await copyText(v))) return; // no lying "copied" state on failure
