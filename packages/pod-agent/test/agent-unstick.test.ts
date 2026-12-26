@@ -77,11 +77,27 @@ function run(
   return { s, actions };
 }
 
+// Captured on podway dev, 2026-12-26: the owner had an open question and was emailed "Claude is stuck".
+const QUESTION_2_1_353 = `──────────────────────────────────────────────────
+  Ask  Night update   Archive   Submit
+
+  Switch night updates on for everyone?
+  ❯ 1. Yes, everyone
+       Only idle pods.
+    2. Keep it off
+       Pods keep old versions until users click Update.
+    3. Type something else
+
+  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel
+──────────────────────────────────────────────────`;
+
 describe("readScreen", () => {
   it("knows the Remote Control menu", () => expect(readScreen(RC_MENU)).toBe("rc-menu"));
   it("knows the claude 2.1.332 Remote Control menu (Esc to close, no QR code)", () =>
     expect(readScreen(RC_MENU_2_1_332, "dialog open")).toBe("rc-menu"));
   it("never calls a question unknown", () => expect(readScreen(QUESTION, "input needed")).toBe("question"));
+  it("knows a question of Claude 2.1.353 (lower-case hint, several questions in tabs)", () =>
+    expect(readScreen(QUESTION_2_1_353, "dialog open")).toBe("question"));
   it("flags an unrecognized selection screen", () => expect(readScreen(UNKNOWN)).toBe("unknown"));
   it("flags a dialog the CLI reports but we can't read", () => expect(readScreen("❯ ", "dialog open")).toBe("unknown"));
   it("leaves the other known gates to menuWatchdog", () =>

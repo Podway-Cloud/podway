@@ -579,7 +579,7 @@ export default function PodCockpit(props: PodCockpitProps) {
   // use, so the page shows the SAME activity state (Working / Idle / Waiting) and matching colours
   // instead of a bare "Running". react-query: cached (navigating pod→cockpit paints instantly),
   // polled 10s, paused while the tab is hidden.
-  const { data: live = null, isSuccess: liveLoaded } = useQuery({
+  const { data: live = null, isSuccess: liveLoaded, dataUpdatedAt: liveAt } = useQuery({
     queryKey: qk.liveSignals(),
     enabled: status === "running",
     refetchInterval: 10_000,
@@ -1052,7 +1052,8 @@ export default function PodCockpit(props: PodCockpitProps) {
     };
   }, [needsLink, slug, isCodex]);
   // The owner left this step open and the pod ended the login: say the link expired instead of offering a dead
-  // one. A minute of slack, because the live poll can still show the state from before the login started.
+  // one. Only a status READ a minute after the link counts: the poll stops while this tab is hidden, and it is hidden
+  // whenever the owner is on Claude's page. Going by the clock called good links expired (5 people, 23-26 Dec 2026).
   const linkSince = useRef(0);
   useEffect(() => {
     linkSince.current = Date.now();
@@ -1060,7 +1061,7 @@ export default function PodCockpit(props: PodCockpitProps) {
   // Read on every render (one a second while onboarding): an unchanged poll hands back the same `live` object.
   const connecting = live?.agents?.find((x) => x.id === (isCodex ? "codex" : "claude-code"));
   const linkDead =
-    phase === "login" && !!shownAuthUrl && Date.now() - linkSince.current > 60_000 &&
+    phase === "login" && !!shownAuthUrl && liveAt - linkSince.current > 60_000 &&
     connecting?.connected === false && connecting.authState?.state === "needs-login";
   useEffect(() => {
     if (linkDead) setCodeRejected("expired");

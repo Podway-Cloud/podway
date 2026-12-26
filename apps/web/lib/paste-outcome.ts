@@ -26,7 +26,7 @@ export function trackPaste(outcome: "ok" | PasteFail, agent: "claude" | "codex",
 export function pasteFailMessage(fail: PasteFail, agent: "claude" | "codex"): string {
   const what = agent === "codex" ? "link" : "code";
   const who = agent === "codex" ? "ChatGPT" : "Claude";
-  if (fail === "expired") return `That ${what} expired. Get a new link and sign in again.`;
+  if (fail === "expired") return "That link expired. Get a new link and sign in again."; // also shown when no code was pasted
   if (fail === "timeout") return "That didn’t connect. Get a new link and try again.";
   return `${who} did not accept that ${what}. Get a new link and sign in again.`;
 }

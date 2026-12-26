@@ -108,7 +108,7 @@ test.describe("paste feedback: a result within 30 s", () => {
     await shoot(page, "paste-1-rejected");
   });
 
-  test("sign-in wizard: the login ends while the code is on its way → 'That code expired' + Get a new link", async ({ page }) => {
+  test("sign-in wizard: the login ends while the code is on its way → 'That link expired' + Get a new link", async ({ page }) => {
     test.setTimeout(120_000);
     await trackPastes(page);
     await login(page, "approved");
@@ -124,7 +124,7 @@ test.describe("paste feedback: a result within 30 s", () => {
     await expect(page.getByText(/Signing in/i)).toBeVisible({ timeout: 10_000 });
     await scriptPodHealth(slug, { claudeAuthState: { state: "needs-login", reason: "login-exited" } });
     const result = page.locator('[data-testid="paste-result"][data-outcome="expired"]');
-    await expect(result).toContainText("That code expired. Get a new link and sign in again.", { timeout: 20_000 });
+    await expect(result).toContainText("That link expired. Get a new link and sign in again.", { timeout: 20_000 });
     await expect(page.getByRole("button", { name: "Get a new link" })).toBeVisible();
     await expect.poll(() => pastes(page)).toEqual(["paste_rejected:expired"]);
     await shoot(page, "paste-3-expired");

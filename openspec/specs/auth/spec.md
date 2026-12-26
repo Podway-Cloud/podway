@@ -25,12 +25,14 @@ Podway SHALL NOT store passwords (cloud). Cloud auth counts as configured when a
 
 ### Requirement: The sign-in bot check is a signal and never blocks
 
-On cloud, when both `TURNSTILE_SITE_KEY` and `TURNSTILE_SECRET_KEY` are set, the sign-in page SHALL run an invisible
+On cloud, when both `TURNSTILE_SITE_KEY` and `TURNSTILE_SECRET_KEY` are set, the sign-in page SHALL run a
 Cloudflare Turnstile check and send its single-use token as `x-captcha-response` with a GitHub/Google sign-in. The
-check SHALL never refuse, visibly change or noticeably delay a sign-in (owner, 2026-12-23: as a hard gate it cut the
-share of people who got in from 65-87% to 42-54% a day). A click waits at most 1 second for a token, and not at all
-once the script or widget has failed; a blocked script, a widget error or a challenge that wants a click all let the
-sign-in go on without a token, and Turnstile's errors SHALL NOT surface as page errors.
+check SHALL never refuse a sign-in (owner, 2026-12-23: as a hard gate it cut the
+share of people who got in from 65-87% to 42-54% a day). It takes no space on the page until Cloudflare wants a click;
+then its checkbox SHALL be visible, and the visitor may ignore it (owner, 2026-12-26: hidden and with a 1-second wait,
+78 of 88 sign-ins had no token). A click waits at most 3 seconds for a token, and not at all
+once the script or widget has failed; a blocked script, a widget error or an unanswered checkbox all let the
+sign-in go on without a token (event `signin_bot_check_miss` with the reason, no personal data), and Turnstile's errors SHALL NOT surface as page errors.
 
 The server SHALL ask Cloudflare's siteverify about a token (timeout 1 second) and settle on one outcome: `passed`,
 `failed` (Cloudflare rejected the token), `missing` (no token arrived) or `unknown` (siteverify was slow, down or
@@ -45,7 +47,7 @@ checked. Without both keys, and always on self-host, nothing loads, nothing is c
 - **THEN** the sign-in goes to GitHub without waiting, and a new account keeps `missing`
 
 #### Scenario: The token is late
-- **WHEN** no token is ready one second after the click
+- **WHEN** no token is ready three seconds after the click
 - **THEN** the sign-in goes on without it
 
 #### Scenario: Cloudflare rejects the token

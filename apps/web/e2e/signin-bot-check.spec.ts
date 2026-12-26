@@ -2,7 +2,7 @@ import { test, expect, type Page } from "@playwright/test";
 import { waitForHydrated } from "./helpers";
 
 // The sign-in bot check (Turnstile) is a signal only (owner, 2026-12-23): whatever happens to Cloudflare's script,
-// "Continue with GitHub" goes to GitHub, at most about a second later, with no page error. The real /signin page and
+// "Continue with GitHub" goes to GitHub, at most about three seconds later, with no page error. The real /signin page and
 // the real auth endpoint; Cloudflare's script and github.com are stubbed.
 
 const SCRIPT = "https://challenges.cloudflare.com/turnstile/**";
@@ -57,13 +57,29 @@ test.describe("sign-in goes on whatever the bot check does", () => {
     expect(r.errors).toEqual([]);
   });
 
-  test("the token never comes: the click waits about a second, then goes on", async ({ page }) => {
+  test("the token never comes: the click waits about three seconds, then goes on", async ({ page }) => {
     await page.route(SCRIPT, (r) => r.fulfill(stub("")));
     const r = await clickThrough(page);
     expect(r.token).toBeUndefined();
     expect(r.errors).toEqual([]);
-    expect(r.ms).toBeGreaterThan(900);
-    expect(r.ms).toBeLessThan(3000);
+    expect(r.ms).toBeGreaterThan(2800);
+    expect(r.ms).toBeLessThan(5000);
+  });
+
+  test("Cloudflare wants a click: its box is visible, and ticking it sends a token", async ({ page }) => {
+    await page.route(SCRIPT, (r) =>
+      r.fulfill(
+        stub(`opts["before-interactive-callback"](); const b = document.createElement("button"); b.type = "button"; b.textContent = "Verify you are human";
+          b.style.cssText = "width:300px;height:65px"; b.onclick = () => opts.callback("tok-2"); el.appendChild(b)`),
+      ),
+    );
+    await page.route("https://github.com/**", (r) => r.fulfill({ contentType: "text/html", body: "<h1>fake github</h1>" }));
+    await page.goto("/signin");
+    await waitForHydrated(page.getByRole("button", { name: "Continue with GitHub" }));
+    await page.getByRole("button", { name: "Verify you are human" }).click();
+    const started = page.waitForRequest("**/api/auth/sign-in/social");
+    await page.getByRole("button", { name: "Continue with GitHub" }).click();
+    expect((await started).headers()["x-captcha-response"]).toBe("tok-2");
   });
 
   test("a ready token goes with the sign-in at once", async ({ page }) => {

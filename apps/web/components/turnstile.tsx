@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef } from "react";
+import { track } from "@/lib/track";
 
 type TurnstileApi = {
   render: (el: HTMLElement, opts: Record<string, unknown>) => string;
@@ -16,23 +17,24 @@ declare global {
 const HOST = "https://challenges.cloudflare.com/";
 const SCRIPT = `${HOST}turnstile/v0/api.js?render=explicit`;
 /**
- * The longest a sign-in click waits for a token. A quarter of visitors click within 2 s of the page opening
- * (PostHog, Dec 2026), when the check may still be running; one second lets most of those finish and still feels
- * like a normal button. A check that already failed is not waited for at all.
+ * The longest a sign-in click waits for a token. One second was too short: 78 of 88 sign-ins had none (23-26 Dec
+ * 2026). A check that already failed is not waited for at all.
  */
-const WAIT_MS = 1000;
+const WAIT_MS = 3000;
 
 /**
  * Cloudflare Turnstile behind the GitHub/Google buttons, as a signal only (owner, 2026-12-23): it never blocks or
  * changes the sign-in. `getToken()` resolves with a single-use token if there is one within WAIT_MS, else
- * undefined, and never rejects; the server notes the outcome on a new account. `slot` stays invisible, so a
- * challenge that wants a click just counts as missing. No site key ⇒ inert: nothing loads.
+ * undefined, and never rejects; the server notes the outcome on a new account. `slot` is empty until Cloudflare wants
+ * a click; then its checkbox shows there, and the visitor may ignore it. No site key ⇒ inert: nothing loads.
  */
 export function useTurnstile(siteKey: string | undefined) {
   const slot = useRef<HTMLDivElement>(null);
   const widget = useRef<string | null>(null);
   const token = useRef<string | null>(null);
   const failed = useRef(false);
+  /** Why there is no token yet: sent with a sign-in that has none, so the misses can be explained. */
+  const why = useRef("loading");
   const waiters = useRef<((t: string | undefined) => void)[]>([]);
 
   useEffect(() => {
@@ -46,6 +48,7 @@ export function useTurnstile(siteKey: string | undefined) {
     };
     const mount = () => {
       if (cancelled || widget.current) return;
+      why.current = "running";
       try {
         // Throws when a blocker answered with an empty script (no window.turnstile).
         widget.current = window.turnstile!.render(el, {
@@ -55,11 +58,14 @@ export function useTurnstile(siteKey: string | undefined) {
           callback: (t: string) => settle(t),
           "expired-callback": () => (token.current = null),
           // Without a handler that returns true, Turnstile THROWS its errors (the "Script error." reports).
-          "error-callback": () => {
+          "before-interactive-callback": () => (why.current = "wants a click"),
+          "error-callback": (code?: string) => {
+            why.current = `error ${String(code).slice(0, 12)}`;
             settle(undefined);
             return true;
           },
           "unsupported-callback": () => {
+            why.current = "unsupported browser";
             settle(undefined);
             return true;
           },
@@ -82,6 +88,7 @@ export function useTurnstile(siteKey: string | undefined) {
     let s: HTMLScriptElement | null = null;
     const blocked = () => {
       s?.remove(); // so a later visit to this page tries again
+      why.current = "script blocked";
       if (!cancelled) settle(undefined);
     };
     if (window.turnstile) mount();
@@ -130,6 +137,7 @@ export function useTurnstile(siteKey: string | undefined) {
         /* the token we have is still good */
       }
     }
+    else track("signin_bot_check_miss", { why: why.current });
     return t;
   }
 

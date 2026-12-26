@@ -192,8 +192,8 @@ function CloudForm({ next, hasGoogle, passkey, setupNote, authError, turnstileSi
       </div>
       {passkey && <PasskeyButton next={next} disabled={Boolean(busy)} />}
 
-      {/* The bot check's mount point: never visible or focusable, so it can't change the sign-in. */}
-      {turnstileSiteKey && <div ref={turnstile.slot} className="absolute h-0 w-0 overflow-hidden" aria-hidden inert data-testid="turnstile" />}
+      {/* The bot check's mount point: takes no space until Cloudflare wants a click, then shows its checkbox. */}
+      {turnstileSiteKey && <div ref={turnstile.slot} className="flex justify-center" data-testid="turnstile" />}
       <p className={styles.error} aria-live="polite">{error}</p>
 
       <p className={styles.footnote}>

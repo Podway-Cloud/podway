@@ -228,15 +228,17 @@ export type Screen =
 export function parseQuestionScreen(pane: string): Screen {
   const lines = pane.split("\n").map((l) => l.replace(/\s+$/, ""));
   const text = lines.join("\n");
-  if (/Review your answers/.test(text) && /Submit answers/.test(text)) {
+  if (/Review your answers/i.test(text) && /Submit answers/i.test(text)) {
     const answers = lines.filter((l) => /^\s*→\s/.test(l)).map((l) => l.replace(/^\s*→\s*/, ""));
     if (!answers.length) return { kind: "review", pickable: false, why: "no answers listed" };
     if (!answers.every((a) => /\(recommended\)$/i.test(a))) return { kind: "review", pickable: false, why: "an answer is not the recommended one" };
     if (RISKY.test(text)) return { kind: "review", pickable: false, why: "mentions a gated action" };
-    if (!/❯\s*1\.\s*Submit answers/.test(text)) return { kind: "review", pickable: false, why: "Submit is not highlighted" };
+    if (!/❯\s*1\.\s*Submit answers/i.test(text)) return { kind: "review", pickable: false, why: "Submit is not highlighted" };
     return { kind: "review", pickable: true, why: "all recommended" };
   }
-  const hint = lines.findIndex((l) => /Enter to select/.test(l));
+  // Any case: newer Claude writes "enter to select". Missing it called every question an unknown screen, and
+  // Podway emailed owners "Claude is stuck" about once a day per busy pod (2026-12-26).
+  const hint = lines.findIndex((l) => /enter to select/i.test(l));
   if (hint < 0) return { kind: "other" };
   const first = lines.findIndex((l) => /^\s*(?:❯\s*)?1\.\s/.test(l));
   if (first < 0) return { kind: "question", pickable: false, why: "no options found" };

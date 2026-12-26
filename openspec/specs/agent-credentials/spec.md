@@ -842,7 +842,7 @@ After the owner pastes a Claude code (or a Codex link) on the set-up page or in 
 screen SHALL show one result within 30 s: signed in (the flow moves on), a specific failure, or a timeout.
 - **rejected**: a new link arrived, or the pod counted a rejected code — "Claude did not accept that code.
   Get a new link and sign in again." (Codex: "ChatGPT did not accept that link.")
-- **expired**: the login ended while the code was on its way — "That code expired. Get a new link and sign
+- **expired**: the login ended while the code was on its way — "That link expired. Get a new link and sign
   in again."
 - **timeout**: no answer in 30 s — "That didn't connect. Get a new link and try again."
 A failure shown with the paste box SHALL carry one "Get a new link" button, which starts a fresh login.

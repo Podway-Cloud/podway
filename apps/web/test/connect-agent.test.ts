@@ -53,7 +53,7 @@ describe("ConnectAgent (Claude)", () => {
   it("says so when a code was rejected, expired or never answered, with one next step", () => {
     const retry = { onRetryLink: () => {} };
     expect(claude({ linkOpened: true, rejected: "pod", ...retry })).toContain("Claude did not accept that code");
-    expect(claude({ linkOpened: true, rejected: "expired", ...retry })).toContain("That code expired");
+    expect(claude({ linkOpened: true, rejected: "expired", ...retry })).toContain("That link expired");
     const timeout = claude({ linkOpened: true, rejected: "timeout", ...retry });
     expect(timeout).toContain("That didn’t connect");
     expect(timeout).toContain("Get a new link");

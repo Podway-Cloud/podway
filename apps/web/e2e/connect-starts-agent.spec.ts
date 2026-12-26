@@ -25,6 +25,29 @@ test("set-up page: opening Connect starts the login; a login that ended offers a
   await expect(link(page)).toHaveAttribute("href", CLAUDE2, { timeout: 30_000 });
 });
 
+test("set-up page: a good link is not called expired while the owner is on Claude's page", async ({ page }) => {
+  test.setTimeout(240_000);
+  await login(page, "approved");
+  const slug = await launchPod(page, "nextjs-starter", { name: "NO-SESSION hidden tab" });
+  await scriptPodHealth(slug, { connected: false });
+  await page.waitForResponse("**/api/pods/live-signals"); // the page now holds "not connected"
+  await page.waitForTimeout(500);
+  const hide = (state: string) =>
+    page.evaluate((s) => {
+      Object.defineProperty(document, "visibilityState", { value: s, configurable: true });
+      document.dispatchEvent(new Event("visibilitychange", { bubbles: true }));
+    }, state);
+  await hide("hidden"); // the poll stops, like behind Claude's tab
+  await scriptPodHealth(slug, { connected: false, claudeAuthUrlOnRelogin: CLAUDE });
+  await expect(link(page)).toHaveAttribute("href", CLAUDE, { timeout: 90_000 }); // the ask before the link was scripted must time out first
+  await page.waitForTimeout(65_000);
+  await expect(page.getByTestId("paste-result")).toHaveCount(0);
+  await hide("visible");
+  await page.waitForTimeout(3_000);
+  await expect(page.getByTestId("paste-result")).toHaveCount(0);
+  await expect(link(page)).toHaveAttribute("href", CLAUDE);
+});
+
 test("cockpit: the pod reads as not connected, and Sign in starts the login at once", async ({ page }) => {
   test.setTimeout(180_000);
   await login(page, "approved");
