@@ -378,7 +378,9 @@ signals (one place: `RISK_WEIGHTS` / `RISK_THRESHOLD` in `lib/free-pod-risk.ts`)
 or email local part is letters then 2–4 digits) +2, relay/private mail incl. proton.me +2, GitHub login younger
 than 90 days +2, GitHub 0 followers +1, ≥ 2 sign-ups from the same hashed network in 24 h (session IPs, compared
 as peppered hashes) +2, ≥ 5 no-card sign-ups in the last hour +1, the farm's favourite apps (uptime-kuma,
-open-webui) +1, the sign-in bot check `failed` or `missing` at sign-up (auth spec) +3 (`passed`, `unknown` and
+open-webui) +1, a wave on one app (≥ 3 other accounts under a day old, not from an offer link, made or were held for
+a pod of the same app in the last 2 hours; not the plain workspaces byo-project, public-project, nextjs-starter) +5,
+the sign-in bot check `failed` or `missing` at sign-up (auth spec) +3 (`passed`, `unknown` and
 not checked add nothing, nor does a stored outcome while the check is switched off or while
 `PODWAY_BOT_CHECK_SCORES` is not `1`: it is only counted at first, owner 2026-12-23). So a failed or missing check
 alone never holds a pod; with one 2-point signal, or two 1-point ones, it does. The admin page and the alert name the
@@ -400,6 +402,10 @@ accounts held, 20 of 426 other no-card sign-ups (4.7%) would have been.
 #### Scenario: A real-like account
 - **WHEN** "Jane Doe" on gmail.com with a 5-year-old GitHub login and followers creates the same pod
 - **THEN** it is created
+
+#### Scenario: One app gets a wave of new accounts
+- **WHEN** three new accounts made a Stirling PDF pod in the last 2 hours and a fourth new account asks for one
+- **THEN** the fourth pod is held for an admin, whatever its network, browser or name
 
 #### Scenario: The bot check did not finish
 - **WHEN** `PODWAY_BOT_CHECK_SCORES=1` and an account with no other signal has the outcome `missing`

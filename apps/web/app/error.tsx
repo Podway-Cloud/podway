@@ -68,7 +68,8 @@ export default function GlobalError({
     return () => window.clearInterval(timer);
   }, [lost]);
 
-  const deploySkew = /server action|failed to find|was not found|deployment/i.test(
+  // "Loading chunk 123 failed": the page's old JS file is gone after a deploy. reset() asks for the same file again.
+  const deploySkew = /server action|failed to find|was not found|deployment|loading (css )?chunk|dynamically imported module/i.test(
     error?.message ?? "",
   );
 

@@ -84,6 +84,7 @@ describe("freePodHold + admin decision", () => {
     const db = await import("@podway/db");
     const app = db.createAppDb();
     await app.delete(db.freePodHolds);
+    await app.delete(db.podEvents);
     await app.delete(db.user);
     await app.insert(db.user).values([
       { id: "farm", ...FARM },
@@ -143,6 +144,36 @@ describe("freePodHold + admin decision", () => {
     // 7 sign-ups in the last hour (farm, real, s1-s4, tovivi): the burst fires too.
     expect(row!.signals).toEqual({ generatedName: 2, noFollowers: 1, sameNetwork: 2, signupBurst: 1 });
   }, 60_000);
+
+  it("holds the 4th new account on one app within 2 hours, and keeps holding while the wave goes on", async () => {
+    const { db, app, risk } = await setup();
+    const add = async (id: string, env: string, minsAgo: number, extra: Record<string, unknown> = {}) => {
+      await app.insert(db.user).values({ id, ...REAL, email: `${id}@gmail.com`, createdAt: new Date(NOW - (minsAgo + 1) * 60_000), ...extra });
+      await app.insert(db.podEvents).values({ id, podId: `pod-${id}`, ownerId: id, type: "created", at: new Date(NOW - minsAgo * 60_000), meta: { environmentName: env } });
+    };
+    const launch = (id: string, env: string) => risk.freePodHold({ id, email: `${id}@gmail.com` }, env, {}, "198.51.100.77");
+    await app.insert(db.user).values(["w4", "w5"].map((id) => ({ id, ...REAL, email: `${id}@gmail.com` })));
+    await add("w1", "stirling-pdf", 100);
+    await add("w2", "stirling-pdf", 50);
+    // None of these count: another app, too long ago, an old account, a creator's viewer.
+    await add("n1", "n8n", 10);
+    await add("n2", "stirling-pdf", 130);
+    await add("n3", "stirling-pdf", 10, { createdAt: new Date(NOW - 3 * DAY) });
+    await add("n4", "stirling-pdf", 10, { freeOffer: "creator-x" });
+    expect(await launch("w4", "stirling-pdf")).toBeNull();
+    await add("w3", "stirling-pdf", 5);
+    expect(await launch("w4", "n8n")).toBeNull();
+    expect(await launch("w4", "stirling-pdf")).toBe("held");
+    expect((await risk.openFreePodHold("w4"))!.signals).toMatchObject({ sameAppWave: 5 });
+    expect(notifyOps.mock.calls[0]![0]).toContain("many new accounts made this app in the last 2 hours +5");
+    await app.delete(db.podEvents).where(db.eq(db.podEvents.id, "w1")); // the first one left the window: the hold counts
+    expect(await launch("w5", "stirling-pdf")).toBe("held");
+  }, 60_000);
+
+  it("many new accounts on a plain workspace are no wave", async () => {
+    const { riskScore } = await import("@/lib/free-pod-risk");
+    expect(riskScore({ ...REAL, environmentName: "byo-project", networkSignups: 1, recentSignups: 1, sameAppAccounts: 9, now: NOW }).held).toBe(false);
+  });
 
   it("admin approve creates the held pod once; afterwards the account is not scored again", async () => {
     const { db, app, risk, admin } = await setup();

@@ -1,7 +1,7 @@
 import "server-only";
 
 import { notifyOps, turnstileSiteKey } from "@podway/auth";
-import { createAppDb, freePodHolds, user as userTable, session, billingAccounts, and, eq, gt, inArray } from "@podway/db";
+import { createAppDb, freePodHolds, podEvents, user as userTable, session, billingAccounts, and, eq, gt, inArray, isNull, ne, sql } from "@podway/db";
 import { createLogger } from "@podway/shared/log";
 import { networkHash, RELAY_EMAIL_DOMAINS } from "./free-pod-network";
 
@@ -39,6 +39,12 @@ export const RISK_WEIGHTS = {
    */
   botCheckFailed: 3,
   botCheckMissing: 3,
+  /**
+   * ≥ 3 other new accounts made (or were held for) a pod of the same app in the last 2 hours. Holds alone (owner,
+   * 2026-12-26: 7 accounts, 6 Stirling PDF pods in an hour, each from a new network and browser, so nothing else
+   * fired). Back-test 13-26 Dec: 39 of 355 new-account pods, 28 of them on the bot-farm days.
+   */
+  sameAppWave: 5,
 } as const;
 export const RISK_THRESHOLD = 5;
 
@@ -55,6 +61,7 @@ const SIGNAL_TEXT: Record<RiskSignal, string> = {
   favoriteApp: "an app the bot farm likes",
   botCheckFailed: "failed the bot check at sign-up",
   botCheckMissing: "bot check did not finish at sign-up",
+  sameAppWave: "many new accounts made this app in the last 2 hours",
 };
 
 export function explainSignals(signals: Record<string, number>): string {
@@ -65,6 +72,10 @@ const GENERATED_NAME = /^[a-z]+\d{2,4}$/;
 const PRIVATE_MAIL = [...RELAY_EMAIL_DOMAINS, "proton.me", "protonmail.com", "protonmail.ch", "pm.me", "tuta.io", "tutanota.com", "tutanota.de", "tutamail.com", "aliasvault.net"];
 const FAVORITE_APPS = new Set(["uptime-kuma", "open-webui"]);
 const DAY = 24 * 60 * 60 * 1000;
+const WAVE_MS = 2 * 60 * 60 * 1000;
+const WAVE_ACCOUNTS = 3;
+/** The plain workspaces: what most real people pick first, so many at once says nothing. */
+const NOT_AN_APP = new Set(["byo-project", "public-project", "nextjs-starter"]);
 
 export interface RiskInput {
   name: string;
@@ -76,6 +87,8 @@ export interface RiskInput {
   networkSignups: number;
   /** No-card sign-ups in the last hour. */
   recentSignups: number;
+  /** Other accounts under a day old with a pod (or a hold) of this app in the last 2 h. */
+  sameAppAccounts?: number;
   /** user.signupBotCheck; null = not checked, "unknown" = Cloudflare could not say. Neither counts. */
   botCheck?: string | null;
   now?: number;
@@ -95,6 +108,7 @@ export function riskScore(i: RiskInput): { score: number; signals: Partial<Recor
     favoriteApp: FAVORITE_APPS.has(i.environmentName),
     botCheckFailed: i.botCheck === "failed",
     botCheckMissing: i.botCheck === "missing",
+    sameAppWave: (i.sameAppAccounts ?? 0) >= WAVE_ACCOUNTS && !NOT_AN_APP.has(i.environmentName),
   };
   const signals: Partial<Record<RiskSignal, number>> = {};
   for (const k of Object.keys(fired) as RiskSignal[]) if (fired[k]) signals[k] = RISK_WEIGHTS[k];
@@ -146,6 +160,19 @@ export async function freePodHold(
     .from(userTable)
     .leftJoin(billingAccounts, eq(billingAccounts.ownerId, userTable.id))
     .where(gt(userTable.createdAt, new Date(now - 60 * 60 * 1000)));
+  // Accounts from an offer link (a creator's video) are not part of a wave.
+  const waveSince = new Date(now - WAVE_MS);
+  const fresh = and(ne(userTable.id, u.id), gt(userTable.createdAt, new Date(now - DAY)), isNull(userTable.freeOffer));
+  const made = await db
+    .selectDistinct({ id: podEvents.ownerId })
+    .from(podEvents)
+    .innerJoin(userTable, eq(userTable.id, podEvents.ownerId))
+    .where(and(eq(podEvents.type, "created"), gt(podEvents.at, waveSince), sql`${podEvents.meta}->>'environmentName' = ${environmentName}`, fresh));
+  const waiting = await db
+    .selectDistinct({ id: freePodHolds.userId })
+    .from(freePodHolds)
+    .innerJoin(userTable, eq(userTable.id, freePodHolds.userId))
+    .where(and(eq(freePodHolds.environmentName, environmentName), gt(freePodHolds.createdAt, waveSince), fresh));
   const risk = riskScore({
     name: me?.name ?? "",
     email: u.email,
@@ -154,6 +181,7 @@ export async function freePodHold(
     environmentName,
     networkSignups,
     recentSignups: hourUsers.filter((h) => !h.hasCard).length,
+    sameAppAccounts: new Set([...made, ...waiting].map((r) => r.id)).size,
     // Only counted, not scored, until PODWAY_BOT_CHECK_SCORES=1 (owner, 2026-12-23: 3 days of numbers first; the share
     // of real people whose check goes "missing" is unknown). Switching the check off (no keys) also drops it.
     botCheck: process.env.PODWAY_BOT_CHECK_SCORES === "1" && turnstileSiteKey() ? me?.botCheck : null,
