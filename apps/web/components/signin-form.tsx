@@ -3,7 +3,6 @@
 import { useState, type FormEvent } from "react";
 import { KeyRound } from "lucide-react";
 import { authClient } from "@/lib/auth-client";
-import { useTurnstile } from "@/components/turnstile";
 import { track, markSigninStart, passkeyFailure } from "@/lib/track";
 import styles from "@/app/signin/signin.module.css";
 
@@ -26,7 +25,6 @@ export default function SignInForm({
   passkey = false,
   setupNote,
   authError,
-  turnstileSiteKey,
 }: {
   next: string;
   /** Cloud: better-auth's error code when a social sign-in came back refused or cancelled (`?error=`). */
@@ -41,15 +39,13 @@ export default function SignInForm({
   hasGoogle?: boolean;
   /** Passkey sign-in is enabled on this install (isPasskeyEnabled): offer "Sign in with a passkey". */
   passkey?: boolean;
-  /** Cloud: Cloudflare Turnstile's public site key (turnstileSiteKey); unset ⇒ no bot check. */
-  turnstileSiteKey?: string;
   /** Cloud: one line naming the app the visitor is setting up (from `next`), e.g. "free during early access". */
   setupNote?: string;
 }) {
   if (oss) {
     return <OwnerForm next={next} setup={!ownerExists} ownerEmail={ownerEmail} passkey={passkey && ownerExists} />;
   }
-  return <CloudForm next={next} hasGoogle={hasGoogle} passkey={passkey} setupNote={setupNote} authError={authError} turnstileSiteKey={turnstileSiteKey} />;
+  return <CloudForm next={next} hasGoogle={hasGoogle} passkey={passkey} setupNote={setupNote} authError={authError} />;
 }
 
 /** GitHub octocat mark (inherits the button's text colour). */
@@ -122,8 +118,7 @@ function PasskeyButton({ next, disabled }: { next: string; disabled?: boolean })
 }
 
 /** Cloud: social sign-in — GitHub, plus Google when it's configured. */
-function CloudForm({ next, hasGoogle, passkey, setupNote, authError, turnstileSiteKey }: { next: string; hasGoogle: boolean; passkey: boolean; setupNote?: string; authError?: string; turnstileSiteKey?: string }) {
-  const turnstile = useTurnstile(turnstileSiteKey);
+function CloudForm({ next, hasGoogle, passkey, setupNote, authError }: { next: string; hasGoogle: boolean; passkey: boolean; setupNote?: string; authError?: string }) {
   const [busy, setBusy] = useState<null | "github" | "google">(null);
   const [error, setError] = useState<string | null>(
     authError === "account_not_linked"
@@ -143,12 +138,10 @@ function CloudForm({ next, hasGoogle, passkey, setupNote, authError, turnstileSi
     try {
       // A refused or cancelled sign-in comes back here with `?error=` (sign_in_result + a message), not to
       // better-auth's bare error page.
-      const token = await turnstile.getToken();
       const result = await authClient.signIn.social({
         provider,
         callbackURL: next,
         errorCallbackURL: `/signin?next=${encodeURIComponent(next)}`,
-        ...(token ? { fetchOptions: { headers: { "x-captcha-response": token } } } : {}),
       });
       if (result.error) {
         setError(`${label(provider)} sign-in could not start. Please try again.`);
@@ -192,8 +185,6 @@ function CloudForm({ next, hasGoogle, passkey, setupNote, authError, turnstileSi
       </div>
       {passkey && <PasskeyButton next={next} disabled={Boolean(busy)} />}
 
-      {/* The bot check's mount point: takes no space until Cloudflare wants a click, then shows its checkbox. */}
-      {turnstileSiteKey && <div ref={turnstile.slot} className="flex justify-center" data-testid="turnstile" />}
       <p className={styles.error} aria-live="polite">{error}</p>
 
       <p className={styles.footnote}>

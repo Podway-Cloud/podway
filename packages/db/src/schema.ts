@@ -57,8 +57,7 @@ export const user = pgTable("user", {
   /** GitHub /user public_repos and followers at the same lookup; both 0 = no public activity, no free pod. */
   githubPublicRepos: integer("github_public_repos"),
   githubFollowers: integer("github_followers"),
-  /** The Turnstile outcome at sign-up: passed | failed | missing | unknown (@podway/auth TurnstileOutcome). A risk
-   * signal only, it never blocks. Null = not checked (check off, self-host, or an older account). */
+  /** Unused: the sign-in bot check was removed on 2026-12-27. Kept so old web code still runs; drop it later. */
   signupBotCheck: text("signup_bot_check"),
   /** "Update idle pods automatically at night": the owner's IANA timezone when ON, null = off. */
   nightUpdateTz: text("night_update_tz"),

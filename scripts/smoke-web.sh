@@ -50,9 +50,6 @@ if printf '%s' "$body" | grep -qi 'INVALID_ORIGIN'; then
   bad "social sign-in returned INVALID_ORIGIN"
 elif printf '%s' "$body" | grep -q 'INVALID_ERROR_CALLBACK_URL'; then
   pass "social sign-in passes the origin + callback check (no OAuth state written)"
-elif printf '%s' "$body" | grep -q 'MISSING_RESPONSE'; then
-  # Turnstile is a signal, never a gate (2026-12-23): a sign-in without a token must go through.
-  bad "social sign-in refuses a call with no Turnstile token (the bot check must never block sign-in)"
 else
   bad "social sign-in gave an unexpected answer: $(printf '%s' "$body" | head -c 120)"
 fi

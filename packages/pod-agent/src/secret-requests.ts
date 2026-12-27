@@ -1,5 +1,5 @@
-import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
-import { dirname } from "node:path";
+import { readFileSync } from "node:fs";
+import { writeFileOwned } from "./owned-fs.js";
 
 /**
  * Secrets the agent has ASKED the owner for, from inside the pod.
@@ -50,25 +50,22 @@ export function readRequests(path: string): SecretRequest[] {
  * timestamp rather than stacking. Throws on a key the vault could never accept, so the
  * agent finds out immediately instead of the dashboard silently dropping it.
  */
-export function addRequest(path: string, key: string, description: string, now: string): SecretRequest[] {
+export function addRequest(path: string, key: string, description: string, now: string, uid?: number, gid?: number): SecretRequest[] {
   if (!KEY_RE.test(key)) throw new Error(`invalid key '${key}': must be UPPER_SNAKE_CASE`);
   const next = [
     ...readRequests(path).filter((r) => r.key !== key),
     { key, description: description.slice(0, 300), at: now },
   ];
-  try {
-    mkdirSync(dirname(path), { recursive: true });
-  } catch {
-    /* best-effort */
-  }
-  writeFileSync(path, JSON.stringify(next, null, 2));
+  writeFileOwned(path, JSON.stringify(next, null, 2), uid, gid);
   return next;
 }
 
 /** Drop a request once it is satisfied (or withdrawn). */
-export function removeRequest(path: string, key: string): SecretRequest[] {
-  const next = readRequests(path).filter((r) => r.key !== key);
-  writeFileSync(path, JSON.stringify(next, null, 2));
+export function removeRequest(path: string, key: string, uid?: number, gid?: number): SecretRequest[] {
+  const all = readRequests(path);
+  const next = all.filter((r) => r.key !== key);
+  // The web app calls this for EVERY secret saved, asked for or not: nothing to drop = write nothing.
+  if (next.length !== all.length) writeFileOwned(path, JSON.stringify(next, null, 2), uid, gid);
   return next;
 }
 

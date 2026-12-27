@@ -284,6 +284,8 @@ The catalog SHALL group environments by `kind`: **Workspaces** (`kind: workspace
 environments, e.g. bring-your-own-repo) and **Apps** (`kind: app` — a self-hosted OSS app Podway
 deploys and keeps updated for the user, e.g. Baserow) SHALL each be their own tab; **Playbooks**
 (`kind: playbook` — guided, outcome-driven) are hidden from the catalog for now (owner call).
+An app nobody can sign in to on a fresh pod (e.g. Outline: it has no password accounts and needs outside login keys)
+SHALL NOT be offered (`HIDDEN_APPS`) until the pod page guides that setup; existing pods keep running.
 **Workspaces is the default (active) tab.** Workspace and app cards are rendered with a visually
 distinct treatment so they don't read as consumer playbooks. The former `kind: engine` is the
 deprecated name for `workspace` and SHALL be accepted and normalized to `workspace` on read, so

@@ -1,14 +1,11 @@
 import { betterAuth } from "better-auth";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
 import { passkey, getAuthenticatorName } from "@better-auth/passkey";
-import { createAuthMiddleware, getOAuthState } from "better-auth/api";
 import { createNeonDb, createAppDb, schema, eq } from "@podway/db";
 import { notifySignup, sendNewAccountEmail } from "./notify.js";
-import { verifyTurnstile, type TurnstileOutcome } from "./turnstile.js";
 
 export * from "./notify.js";
 export * from "./bridge-token.js";
-export type { TurnstileOutcome } from "./turnstile.js";
 
 /**
  * Shared better-auth configuration + session helpers, used by both apps/web and
@@ -33,9 +30,6 @@ export interface AuthEnv {
   /** "oss" ⇒ the self-host edition: email+password login (no GitHub OAuth). */
   PODWAY_EDITION?: string;
   /** "1" restores the cloud sign-up approval queue (default: open sign-up). */
-  /** Cloudflare Turnstile (bot defense, 2026-12-20). Both set ⇒ a new account keeps the check's outcome. */
-  TURNSTILE_SITE_KEY?: string;
-  TURNSTILE_SECRET_KEY?: string;
 }
 
 export type Auth = ReturnType<typeof createAuth>;
@@ -92,22 +86,7 @@ export function isPasskeyEnabled(env: AuthEnv = process.env as AuthEnv): boolean
   }
 }
 
-/**
- * Cloudflare Turnstile on sign-in: a signal, never a gate (see turnstile.ts). The browser sends its token as
- * `x-captcha-response` when it has one. Cloud only, and inert until both keys are set. Returns the public site key
- * the sign-in page renders the widget with, or null when off.
- */
-export function turnstileSiteKey(env: AuthEnv = process.env as AuthEnv): string | null {
-  if (isOssEdition(env) || !env.TURNSTILE_SITE_KEY || !env.TURNSTILE_SECRET_KEY) return null;
-  return env.TURNSTILE_SITE_KEY;
-}
-
-export interface AuthOptions {
-  /** Told the bot check's outcome each time a social sign-in starts (analytics). */
-  onTurnstile?: (outcome: TurnstileOutcome) => void;
-}
-
-export function createAuth(env: AuthEnv, { onTurnstile }: AuthOptions = {}) {
+export function createAuth(env: AuthEnv) {
   const testLogin = isTestLoginEnabled(env);
   const oss = isOssEdition(env);
   if (!testLogin && !isAuthConfigured(env)) {
@@ -174,25 +153,9 @@ export function createAuth(env: AuthEnv, { onTurnstile }: AuthOptions = {}) {
         }),
       ]
     : [];
-  const turnstileOn = turnstileSiteKey(env) !== null;
   return betterAuth({
     database: drizzleAdapter(db, { provider: "pg", schema }),
     plugins: passkeyPlugins,
-    // The bot check's outcome rides in better-auth's OAuth state (stored server-side; the browser holds only its
-    // id), so it survives the trip to GitHub/Google and user.create.after below finds it. It replaces whatever the
-    // caller put in additionalData.turnstile. Nothing here refuses a sign-in.
-    ...(turnstileOn
-      ? {
-          hooks: {
-            before: createAuthMiddleware(async (ctx) => {
-              if (ctx.path !== "/sign-in/social") return;
-              const turnstile = await verifyTurnstile(env.TURNSTILE_SECRET_KEY as string, ctx.headers?.get("x-captcha-response"));
-              onTurnstile?.(turnstile);
-              return { context: { body: { ...ctx.body, additionalData: { ...ctx.body?.additionalData, turnstile } } } };
-            }),
-          },
-        }
-      : {}),
     secret: env.BETTER_AUTH_SECRET,
     baseURL: env.BETTER_AUTH_URL,
     ...(trustedOrigins ? { trustedOrigins } : {}),
@@ -289,15 +252,6 @@ export function createAuth(env: AuthEnv, { onTurnstile }: AuthOptions = {}) {
             // Sign-up is open (owner, 2026-11-02: no approval step anywhere). No ops mailbox to notify
             // on a self-host install — the "signup" is just the owner.
             if (oss) return;
-            if (turnstileOn) {
-              try {
-                // No outcome in the state (e.g. a direct id-token sign-in) = no token was ever checked.
-                const outcome = ((await getOAuthState())?.turnstile as TurnstileOutcome | undefined) ?? "missing";
-                await db.update(schema.user).set({ signupBotCheck: outcome }).where(eq(schema.user.id, created.id));
-              } catch (err) {
-                console.warn("[auth] signup_bot_check not saved", created.id, String(err));
-              }
-            }
             await notifySignup({ name: created.name, email: created.email });
             // Best-effort "new account" email to the operator; it no-ops if Gmail isn't configured.
             const adminEmail =

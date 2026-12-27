@@ -1,6 +1,6 @@
 import "server-only";
 
-import { notifyOps, turnstileSiteKey } from "@podway/auth";
+import { notifyOps } from "@podway/auth";
 import { createAppDb, freePodHolds, podEvents, user as userTable, session, billingAccounts, and, eq, gt, inArray, isNull, ne, sql } from "@podway/db";
 import { createLogger } from "@podway/shared/log";
 import { networkHash, RELAY_EMAIL_DOMAINS } from "./free-pod-network";
@@ -32,14 +32,6 @@ export const RISK_WEIGHTS = {
   /** The farm's favourite apps. */
   favoriteApp: 1,
   /**
-   * The sign-in bot check (Turnstile) at sign-up failed, or the browser never sent a token. Never a hold on its
-   * own: ad blockers and slow networks do this to real people. 3 = it holds with any one 2-point signal, or with two
-   * 1-point ones, but not with a single 1-point one: a sign-up wave or a popular app says nothing about the person.
-   * 13-18 Dec prod launches: at 3, 25 of 65 would be held if the check were missing for everyone; at 4, 45 of 65.
-   */
-  botCheckFailed: 3,
-  botCheckMissing: 3,
-  /**
    * ≥ 3 other new accounts made (or were held for) a pod of the same app in the last 2 hours. Holds alone (owner,
    * 2026-12-26: 7 accounts, 6 Stirling PDF pods in an hour, each from a new network and browser, so nothing else
    * fired). Back-test 13-26 Dec: 39 of 355 new-account pods, 28 of them on the bot-farm days.
@@ -59,8 +51,6 @@ const SIGNAL_TEXT: Record<RiskSignal, string> = {
   sameNetwork: "another sign-up from the same network that day",
   signupBurst: "5 or more sign-ups that hour",
   favoriteApp: "an app the bot farm likes",
-  botCheckFailed: "failed the bot check at sign-up",
-  botCheckMissing: "bot check did not finish at sign-up",
   sameAppWave: "many new accounts made this app in the last 2 hours",
 };
 
@@ -89,8 +79,6 @@ export interface RiskInput {
   recentSignups: number;
   /** Other accounts under a day old with a pod (or a hold) of this app in the last 2 h. */
   sameAppAccounts?: number;
-  /** user.signupBotCheck; null = not checked, "unknown" = Cloudflare could not say. Neither counts. */
-  botCheck?: string | null;
   now?: number;
 }
 
@@ -106,8 +94,6 @@ export function riskScore(i: RiskInput): { score: number; signals: Partial<Recor
     sameNetwork: i.networkSignups >= 2,
     signupBurst: i.recentSignups >= 5,
     favoriteApp: FAVORITE_APPS.has(i.environmentName),
-    botCheckFailed: i.botCheck === "failed",
-    botCheckMissing: i.botCheck === "missing",
     sameAppWave: (i.sameAppAccounts ?? 0) >= WAVE_ACCOUNTS && !NOT_AN_APP.has(i.environmentName),
   };
   const signals: Partial<Record<RiskSignal, number>> = {};
@@ -137,7 +123,7 @@ export async function freePodHold(
   if (holds.some((h) => h.status === "held")) return "held";
 
   const [me] = await db
-    .select({ name: userTable.name, githubCreatedAt: userTable.githubCreatedAt, githubFollowers: userTable.githubFollowers, botCheck: userTable.signupBotCheck })
+    .select({ name: userTable.name, githubCreatedAt: userTable.githubCreatedAt, githubFollowers: userTable.githubFollowers })
     .from(userTable)
     .where(eq(userTable.id, u.id));
   const now = Date.now();
@@ -182,9 +168,6 @@ export async function freePodHold(
     networkSignups,
     recentSignups: hourUsers.filter((h) => !h.hasCard).length,
     sameAppAccounts: new Set([...made, ...waiting].map((r) => r.id)).size,
-    // Only counted, not scored, until PODWAY_BOT_CHECK_SCORES=1 (owner, 2026-12-23: 3 days of numbers first; the share
-    // of real people whose check goes "missing" is unknown). Switching the check off (no keys) also drops it.
-    botCheck: process.env.PODWAY_BOT_CHECK_SCORES === "1" && turnstileSiteKey() ? me?.botCheck : null,
     now,
   });
   log.info("free_pod_risk", { userId: u.id, score: risk.score, signals: risk.signals, held: risk.held });

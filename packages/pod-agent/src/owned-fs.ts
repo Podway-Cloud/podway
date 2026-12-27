@@ -1,4 +1,4 @@
-import { chownSync, lchownSync, lstatSync, mkdirSync, readdirSync } from "node:fs";
+import { chownSync, lchownSync, lstatSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 // The pod-agent runs as ROOT but everything under ~/.podway belongs to the pod user: a plain
@@ -17,6 +17,23 @@ export function mkdirOwned(dir: string, uid?: number, gid?: number): void {
     }
     if (d === first || d === path.dirname(d)) break;
   }
+}
+
+/** Give one file we wrote as root to the pod user. Best-effort; no uid (not root) = no-op. */
+export function chownFile(file: string, uid?: number, gid?: number): void {
+  if (uid === undefined) return;
+  try {
+    lchownSync(file, uid, gid ?? uid);
+  } catch {
+    /* best-effort */
+  }
+}
+
+/** writeFileSync, then hand the file (and any directory it had to create) to the pod user. */
+export function writeFileOwned(file: string, data: string, uid?: number, gid?: number): void {
+  mkdirOwned(path.dirname(file), uid, gid);
+  writeFileSync(file, data);
+  chownFile(file, uid, gid);
 }
 
 /**

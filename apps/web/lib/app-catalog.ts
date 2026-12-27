@@ -14,6 +14,9 @@ export const HIDDEN_APPS = new Set([
   // Baked in 0.8.164, but its first-boot smoke failed (22 Dec 2026): the first Redis call timed out and setup
   // tries the owner sign-up once. Hidden until setup retries it and a scratch-pod smoke passes.
   "formbricks",
+  // Nobody can sign in on a new pod: Outline has no password accounts, it needs Google, Slack or OIDC keys first.
+  // One person lost 1.5 h on it (26 Dec 2026). Hidden until the pod page guides that setup.
+  "outline",
 ]);
 
 /** Catalog wording that differs from an env's manifest title (create-wizard-v1). The manifest title stays

@@ -379,11 +379,7 @@ or email local part is letters then 2–4 digits) +2, relay/private mail incl. p
 than 90 days +2, GitHub 0 followers +1, ≥ 2 sign-ups from the same hashed network in 24 h (session IPs, compared
 as peppered hashes) +2, ≥ 5 no-card sign-ups in the last hour +1, the farm's favourite apps (uptime-kuma,
 open-webui) +1, a wave on one app (≥ 3 other accounts under a day old, not from an offer link, made or were held for
-a pod of the same app in the last 2 hours; not the plain workspaces byo-project, public-project, nextjs-starter) +5,
-the sign-in bot check `failed` or `missing` at sign-up (auth spec) +3 (`passed`, `unknown` and
-not checked add nothing, nor does a stored outcome while the check is switched off or while
-`PODWAY_BOT_CHECK_SCORES` is not `1`: it is only counted at first, owner 2026-12-23). So a failed or missing check
-alone never holds a pod; with one 2-point signal, or two 1-point ones, it does. The admin page and the alert name the
+a pod of the same app in the last 2 hours; not the plain workspaces byo-project, public-project, nextjs-starter) +5. The admin page and the alert name the
 signals in plain words. At the threshold (5) the pod SHALL NOT be created: the request (env, name, size, agents,
 lifecycle, ref — never secrets, an API key or a repo token) is stored as a hold (`free_pod_holds`), the launch
 returns "We're checking new accounts by hand right now. Your pod will start once we've had a look — usually
@@ -406,10 +402,6 @@ accounts held, 20 of 426 other no-card sign-ups (4.7%) would have been.
 #### Scenario: One app gets a wave of new accounts
 - **WHEN** three new accounts made a Stirling PDF pod in the last 2 hours and a fourth new account asks for one
 - **THEN** the fourth pod is held for an admin, whatever its network, browser or name
-
-#### Scenario: The bot check did not finish
-- **WHEN** `PODWAY_BOT_CHECK_SCORES=1` and an account with no other signal has the outcome `missing`
-- **THEN** its free pod is created; if its name also looks generated, the pod is held
 
 #### Scenario: Admin approves
 - **WHEN** an admin approves the hold

@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { closeSync, existsSync, openSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { mkdirOwned } from "./owned-fs.js";
+import { chownFile, mkdirOwned, writeFileOwned } from "./owned-fs.js";
 
 /**
  * Supervision for the pod's long-running NON-agent processes: the dev server and the
@@ -340,9 +340,11 @@ export function respawnStartupProcess(p: StartupProcess, deps: RespawnDeps): num
     deps.openLog ??
     ((f: string) => {
       mkdirOwned(dirname(f), deps.uid, deps.gid);
-      return openSync(f, "a");
+      const log = openSync(f, "a");
+      chownFile(f, deps.uid, deps.gid);
+      return log;
     });
-  const writePid = deps.writePidfile ?? ((f: string, pid: number) => writeFileSync(f, `${pid}\n`));
+  const writePid = deps.writePidfile ?? ((f: string, pid: number) => writeFileOwned(f, `${pid}\n`, deps.uid, deps.gid));
   const doSpawn = deps.spawnFn ?? spawn;
   const fd = openLog(p.logfile);
   try {

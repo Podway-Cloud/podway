@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
-import { mkdtempSync, writeFileSync, mkdirSync, symlinkSync } from "node:fs";
+import { existsSync, mkdtempSync, writeFileSync, mkdirSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -16,6 +16,8 @@ vi.mock("node:fs", async (orig) => {
 
 const { runSchedulerTick } = await import("../src/scheduler.js");
 const { mkdirOwned, healOwnership } = await import("../src/owned-fs.js");
+const { addRequest, removeRequest } = await import("../src/secret-requests.js");
+const { respawnStartupProcess } = await import("../src/startup-supervisor.js");
 
 beforeEach(() => void (chowned.length = 0));
 
@@ -74,5 +76,20 @@ describe("~/.podway ownership (emailprices.com, 2026-11-23)", () => {
     expect(chowned).toEqual(expect.arrayContaining([ops, path.join(ops, "jobs"), path.join(ops, "jobs", "runs"), path.join(ops, "jobs", "current"), path.join(ops, "latest")]));
     expect(chowned.some((p) => p.startsWith(path.join(ops, "trash")))).toBe(false);
     expect(n).toBe(chowned.length);
+  });
+
+  it("saving a secret nobody asked for writes no request file; a real request belongs to the pod user", () => {
+    const f = path.join(home(), ".podway", "secret-requests.json");
+    removeRequest(f, "LEFT_ALONE", 1000, 1000);
+    expect(existsSync(f)).toBe(false);
+    addRequest(f, "A_KEY", "why", "t", 1000, 1000);
+    expect(chowned).toContain(f);
+  });
+
+  it("a started process's log and pid file belong to the pod user", () => {
+    const dir = path.join(home(), ".podway", "startup");
+    const p = { slug: "x", command: "true", cwd: "/", pidfile: path.join(dir, "x.pid"), logfile: path.join(dir, "x.log") };
+    respawnStartupProcess(p as never, { uid: 1000, gid: 1000, home: "/", spawnFn: (() => ({ pid: 4242, unref() {}, on() {} })) as never });
+    expect(chowned).toEqual(expect.arrayContaining([dir, p.logfile, p.pidfile]));
   });
 });

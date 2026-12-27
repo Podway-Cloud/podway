@@ -1583,7 +1583,7 @@ export class AgentServer {
               res.writeHead(400, { "Content-Type": "application/json" });
               return res.end(JSON.stringify({ ok: false, error: "key required" }));
             }
-            const requests = addRequest(path, key, typeof description === "string" ? description : "", new Date().toISOString());
+            const requests = addRequest(path, key, typeof description === "string" ? description : "", new Date().toISOString(), this.tmuxUid, this.tmuxGid);
             res.writeHead(200, { "Content-Type": "application/json" });
             res.end(JSON.stringify({ ok: true, requests }));
           } catch (e) {
@@ -1598,7 +1598,7 @@ export class AgentServer {
         const path = SECRET_REQUESTS_PATH;
         const key = decodeURIComponent((req.url ?? "").slice("/secret-request/".length));
         try {
-          removeRequest(path, key);
+          removeRequest(path, key, this.tmuxUid, this.tmuxGid);
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ ok: true }));
         } catch {

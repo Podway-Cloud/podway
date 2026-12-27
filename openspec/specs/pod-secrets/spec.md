@@ -32,7 +32,9 @@ and the self-host `LocalProvider` each call the pod-agent's remove endpoint; a p
 endpoint reports an honest "needs updating" error rather than silently succeeding.
 
 Requests SHALL be stored on the pod's PERSISTENT home volume (`~/.podway/secret-requests.json`), so an
-ask survives an update-recreate (under `/etc/podway` it was wiped and the request silently vanished).
+ask survives an update-recreate (under `/etc/podway` it was wiped and the request silently vanished). The
+pod-agent runs as root, so every file it writes under `~/.podway` (this one, startup logs and pid files) SHALL belong
+to the pod user, and saving a secret nobody asked for SHALL NOT create the file.
 Saving a requested key SHALL remove its request on the pod (best-effort), so a later Clear does not
 resurrect an old ask. The panel SHALL show EVERY open request: a key with no row yet appears in the
 "The agent is asking for these" callout; a key that already has a row (e.g. declared but unset) marks

@@ -23,36 +23,15 @@ Podway SHALL NOT store passwords (cloud). Cloud auth counts as configured when a
 - **WHEN** a previously-linked GitHub account signs in again
 - **THEN** the same Podway user SHALL be resolved (no duplicate user), with a new session
 
-### Requirement: The sign-in bot check is a signal and never blocks
+### Requirement: Sign-in has no third-party bot check
 
-On cloud, when both `TURNSTILE_SITE_KEY` and `TURNSTILE_SECRET_KEY` are set, the sign-in page SHALL run a
-Cloudflare Turnstile check and send its single-use token as `x-captcha-response` with a GitHub/Google sign-in. The
-check SHALL never refuse a sign-in (owner, 2026-12-23: as a hard gate it cut the
-share of people who got in from 65-87% to 42-54% a day). It takes no space on the page until Cloudflare wants a click;
-then its checkbox SHALL be visible, and the visitor may ignore it (owner, 2026-12-26: hidden and with a 1-second wait,
-78 of 88 sign-ins had no token). A click waits at most 3 seconds for a token, and not at all
-once the script or widget has failed; a blocked script, a widget error or an unanswered checkbox all let the
-sign-in go on without a token (event `signin_bot_check_miss` with the reason, no personal data), and Turnstile's errors SHALL NOT surface as page errors.
+The sign-in page SHALL NOT load or call a bot check, and a "Continue with GitHub/Google" click SHALL go straight to the
+provider. (Cloudflare Turnstile ran 20-26 Dec 2026 and was removed: it slowed real people and passed the accounts it
+was meant to stop.) New accounts that look risky are handled by the free-pod risk score (billing spec).
 
-The server SHALL ask Cloudflare's siteverify about a token (timeout 1 second) and settle on one outcome: `passed`,
-`failed` (Cloudflare rejected the token), `missing` (no token arrived) or `unknown` (siteverify was slow, down or
-refused our key). The outcome travels in better-auth's server-side OAuth state, where the caller cannot set it, and
-SHALL be stored on a NEW account (`user.signup_bot_check`, nullable); an existing account is not touched. Its only
-use is the free-pod risk score (billing spec). Each social sign-in start sends one `signin_bot_check` analytics event
-with the outcome and no personal data. Passkey and email+password sign-ins create no cloud account and are not
-checked. Without both keys, and always on self-host, nothing loads, nothing is checked and nothing is stored.
-
-#### Scenario: The check cannot run
-- **WHEN** a visitor's browser blocks the Turnstile script, or the widget errors, and they press "Continue with GitHub"
-- **THEN** the sign-in goes to GitHub without waiting, and a new account keeps `missing`
-
-#### Scenario: The token is late
-- **WHEN** no token is ready three seconds after the click
-- **THEN** the sign-in goes on without it
-
-#### Scenario: Cloudflare rejects the token
-- **WHEN** siteverify answers that the token is invalid
-- **THEN** the sign-in still completes, and the new account keeps `failed`
+#### Scenario: Continue with GitHub
+- **WHEN** a visitor clicks "Continue with GitHub"
+- **THEN** the browser goes to GitHub, with no request to a bot-check service
 
 #### Scenario: Cloudflare does not answer
 - **WHEN** siteverify fails or has not answered after one second

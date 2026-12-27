@@ -6,7 +6,7 @@ export default function CookiesPage() {
   return (
     <LegalDoc
       title="Cookie Policy"
-      updated="December 23, 2026"
+      updated="December 27, 2026"
       intro="What cookies Podway uses, why, and how to control them."
     >
       <h2>What cookies are</h2>
@@ -31,11 +31,6 @@ export default function CookiesPage() {
           <strong>Free-pod cookie</strong> (<code>podway_device</code>) — a random number, set when you
           create a free pod and kept for 30 days. It lets us give one free pod per person. It is not used
           for analytics or ads.
-        </li>
-        <li>
-          <strong>Cloudflare Turnstile</strong> — the bot check on the sign-in page. Cloudflare may
-          store a short-lived token in your browser to tell people from bots; it is not used for ads.
-          If it is blocked, sign-in still works.
         </li>
       </ul>
 
