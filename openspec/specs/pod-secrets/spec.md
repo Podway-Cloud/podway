@@ -200,3 +200,20 @@ next update.
 - **WHEN** there is no key list and no secrets file
 - **THEN** `podway secrets env` SHALL print nothing and succeed, as before
 
+### Requirement: Keys from the Secrets tab reach the app
+
+On an app pod, "Restart app" SHALL give the app's container every key set in the Secrets tab, in both
+editions and for every app, without a change to the app's own `compose.yaml`
+(`packages/control-plane/src/app-secrets.ts`). It writes `~/.podway/app-keys.env` (0600) and a generated
+`~/work/compose.override.yaml` that names it as `env_file`, for the app's service and the services on the
+same image. A value the app's `compose.yaml` sets itself SHALL win. `PODWAY_*` keys and `ADMIN_PASSWORD`
+SHALL NOT be passed. An override file that Podway did not generate SHALL NOT be changed. Containers are
+recreated only when a key changed; values with a line break are skipped.
+
+#### Scenario: A key added later
+- **WHEN** the owner adds `OPENAI_API_KEY` in the Secrets tab of a Postiz pod and chooses Restart app
+- **THEN** the Postiz container SHALL have `OPENAI_API_KEY` in its environment, also after a pod restart
+
+#### Scenario: A key removed
+- **WHEN** the owner clears that key and chooses Restart app
+- **THEN** the container SHALL no longer have it

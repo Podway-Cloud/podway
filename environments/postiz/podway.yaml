@@ -83,7 +83,7 @@ kickoff: |
      on the sign-up page (registration is open by default).
   2. Offer, don't assume: connect a first social account? set up a backup? Keep it to 1-2 sharp questions.
      Connecting a network (X, LinkedIn, …) needs that network's OAuth app keys — surface which env vars
-     to set and point the owner at the dashboard; never invent credentials.
+     to set and point the owner at the pod page: Secrets tab, add them, then Restart app there; never invent credentials.
 
   Ongoing duties:
   - LOG every change you make to the app (config, plugins, fixes, restarts): `APP_ADMIN_DIR=~/work bin/app-admin.sh log "<what>" "<who asked / why>" "<how to undo>"`. The engine logs its own snapshots, upgrades and restores; ~/work/admin-log.md is the owner's record. On Mondays a script job cleans up (podway schedule "App upkeep": old images, old snapshots, Postgres vacuum) and a report job asks you to report to the owner (podway schedule "Weekly app report").

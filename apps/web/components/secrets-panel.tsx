@@ -52,7 +52,14 @@ type Request = { key: string; description: string; at: string };
 
 const KEY_RE = /^[A-Z][A-Z0-9_]*$/;
 
-export default function SecretsPanel({ slug }: { slug: string }) {
+export default function SecretsPanel({
+  slug,
+  appRestart,
+}: {
+  slug: string;
+  /** App pods only: an app reads its keys when it starts, so a new key needs "Restart app". */
+  appRestart?: { run: () => void; busy: boolean; done: boolean; disabled: boolean };
+}) {
   const queryClient = useQueryClient();
   // Secrets + requests via react-query: cached (re-opening Secrets is instant), bounded retry (a
   // rejected fetch shows an error, never sticks on "Loading…"), and one query for both.
@@ -383,6 +390,18 @@ export default function SecretsPanel({ slug }: { slug: string }) {
         )}
       </div>
 
+      {appRestart && secrets && (
+        <div className="flex items-center justify-between gap-3">
+          <p className="text-sm text-muted-foreground">
+            {appRestart.done
+              ? "App restarted. Give it a minute to come back."
+              : "Added or changed a key? Restart the app so it can use it."}
+          </p>
+          <Button pending={appRestart.busy} pendingLabel="Restarting…" size="sm" variant="outline" disabled={appRestart.disabled || appRestart.busy} onClick={appRestart.run}>
+            Restart app
+          </Button>
+        </div>
+      )}
       {error && (
         <p className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive">
           {error}

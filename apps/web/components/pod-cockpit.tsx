@@ -692,6 +692,24 @@ export default function PodCockpit(props: PodCockpitProps) {
   const shownAuthUrl = isCodex && authUrl && isAuthUrl(authUrl) ? null : authUrl;
   const { confirm: confirmDelete, dialog: deleteDialog } = useConfirm();
   const { confirm: confirmRestart, dialog: restartDialog } = useConfirm();
+  /** Restart app (Admin tab) and the same button on the Secrets tab, where it also gives the app its new keys. */
+  const restartApp = async () => {
+    const ok = await confirmRestart({
+      title: "Restart the app?",
+      message: "The app stops and starts again. Your data is kept.",
+      warning: "Anyone using the app right now is cut off until it is back.",
+      confirmLabel: "Restart app",
+    });
+    if (!ok) return;
+    setRestartingApp(true);
+    setAppRestarted(false);
+    setActionError(null);
+    track("app_restarted", { pod_id: slug, environment: environmentName });
+    const r = await restartPodApp(slug);
+    setRestartingApp(false);
+    if (r?.error) setActionError(`Couldn't restart the app: ${r.error}`);
+    else setAppRestarted(true);
+  };
   const [restartingApp, setRestartingApp] = useState(false);
   const [appRestarted, setAppRestarted] = useState(false);
   // An app's first open can sit on a blank page for 15-30 s (Uptime Kuma, podway ops 2026-11-23): say so
@@ -2103,7 +2121,14 @@ export default function PodCockpit(props: PodCockpitProps) {
         <TabsContent value="secrets" className="min-h-[20rem]">
           <Card className="border-0 bg-transparent py-0 shadow-none">
             <CardContent className="px-0">
-              <SecretsPanel slug={slug} />
+              <SecretsPanel
+                slug={slug}
+                appRestart={
+                  appPod
+                    ? { run: restartApp, busy: restartingApp, done: appRestarted, disabled: pending || updating || status !== "running" }
+                    : undefined
+                }
+              />
             </CardContent>
           </Card>
         </TabsContent>
@@ -2333,27 +2358,10 @@ export default function PodCockpit(props: PodCockpitProps) {
                     variant="outline"
                     size="sm"
                     disabled={pending || updating || restartingApp || status !== "running"}
-                    onClick={async () => {
-                      const ok = await confirmRestart({
-                        title: "Restart the app?",
-                        message: "The app stops and starts again. Your data is kept.",
-                        warning: "Anyone using the app right now is cut off until it is back.",
-                        confirmLabel: "Restart app",
-                      });
-                      if (!ok) return;
-                      setRestartingApp(true);
-                      setAppRestarted(false);
-                      setActionError(null);
-                      track("app_restarted", { pod_id: slug, environment: environmentName });
-                      const r = await restartPodApp(slug);
-                      setRestartingApp(false);
-                      if (r?.error) setActionError(`Couldn't restart the app: ${r.error}`);
-                      else setAppRestarted(true);
-                    }}
+                    onClick={restartApp}
                   >
                     Restart app
                   </Button>
-                  {restartDialog}
                 </SettingRow>
               )}
               <SettingRow label="Terminal" desc="Raw web terminal — the backup / power surface">
@@ -2454,6 +2462,7 @@ export default function PodCockpit(props: PodCockpitProps) {
 
       {confirmDialog}
       {deleteDialog}
+      {restartDialog}
 
       <AlertDialog open={resizeOpen} onOpenChange={setResizeOpen}>
         <AlertDialogContent>

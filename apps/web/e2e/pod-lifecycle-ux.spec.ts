@@ -116,6 +116,16 @@ test.describe("pod lifecycle UX (podway ops, 2026-11-23)", () => {
     await page.getByRole("alertdialog").getByRole("button", { name: "Restart app", exact: true }).click();
     await expect(page.getByText("App restarted. Give it a minute to come back.")).toBeVisible({ timeout: 30_000 });
     expect(await sql(`SELECT 1 FROM pod_events WHERE pod_id = $1 AND type = 'app_restarted'`, [slug])).toHaveLength(1);
+
+    // The Secrets tab has the same button: an app reads a new key only when it starts.
+    await page.goto(`/dashboard/pods/${slug}?tab=secrets`);
+    await skipTour(page);
+    await expect(page.getByText("Added or changed a key? Restart the app so it can use it.")).toBeVisible({ timeout: 30_000 });
+    await page.screenshot({ path: `${SHOTS}/podux-secrets-restart.png` });
+    await page.getByRole("button", { name: "Restart app", exact: true }).click();
+    await page.getByRole("alertdialog").getByRole("button", { name: "Restart app", exact: true }).click();
+    await expect(page.getByText("App restarted. Give it a minute to come back.")).toBeVisible({ timeout: 30_000 });
+    expect(await sql(`SELECT 1 FROM pod_events WHERE pod_id = $1 AND type = 'app_restarted'`, [slug])).toHaveLength(2);
   });
 
   test("a workspace pod has no Restart app", async ({ page }) => {

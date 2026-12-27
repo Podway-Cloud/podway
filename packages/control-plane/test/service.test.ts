@@ -1155,7 +1155,7 @@ describe("restartAppForOwner (cockpit Admin → Restart app)", () => {
     await svc.restartAppForOwner("u", rec.id);
     const script = provider.execCalls.at(-1)?.at(-1) ?? "";
     expect(provider.execCalls.at(-1)?.slice(0, 4)).toEqual(["su", "-", "dev", "-c"]);
-    expect(script).toContain("app-admin.sh restart");
+    expect(script).toContain("docker compose up -d --no-deps $svcs"); // new keys need new containers
     expect(script).toContain('docker compose restart "$APP_SERVICE"');
     const ev = (await svc.adminPodEvents(rec.id)).filter((e) => e.type === "app_restarted");
     expect(ev).toHaveLength(1);

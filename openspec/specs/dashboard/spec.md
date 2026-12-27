@@ -3278,8 +3278,9 @@ From the podway ops pod's live lifecycle test (2026-11-23):
   that billing resumes at its monthly price, and self-host neither. The Resize dialog SHALL mark the pod's
   current size "Current · free" for the free pod and "Current" otherwise.
 - **Restart app.** An app pod (env `kind: app`, either edition) SHALL offer "Restart app" in the Admin tab:
-  an outline button confirmed through `useConfirm`. It runs the app engine's `restart` when the pod's
-  `app-admin.sh` has one, else `docker compose restart <APP_SERVICE>` of the app's compose project, through
+  an outline button confirmed through `useConfirm`. The Secrets tab SHALL offer the same button (an app
+  reads its keys when it starts). It first gives the app its keys (pod-secrets "Keys from the Secrets tab reach the app"), then runs
+  `docker compose restart <APP_SERVICE>` of the app's compose project, or `up -d` when the keys changed, through
   the provider `exec` channel doctor and app watch already use (cloud Incus and self-host Docker both
   implement it; no pod-agent route, no image). It is owner-scoped, needs a running pod, records an
   `app_restarted` event (meta `by: "owner"`), and a failure shows the output's last lines. A workspace pod

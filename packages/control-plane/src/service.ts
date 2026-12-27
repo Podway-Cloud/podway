@@ -17,6 +17,7 @@ import {
   type MetricsSnapshot,
   type BoxStats,
 } from "@podway/shared";
+import { SYNC_APP_KEYS } from "./app-secrets.js";
 import type { FetchMemory } from "./fetch-memory.js";
 import {
   AgentMessages,
@@ -3788,9 +3789,9 @@ export class PodService {
     return !/^setup=/m.test(r?.stdout ?? "");
   }
 
-  /** OWNER-SCOPED "Restart app" (cockpit Admin tab): restart a hung app without touching the pod. Uses the
-   * app engine's own `restart` when its app-admin.sh has one, else `docker compose restart <APP_SERVICE>`
-   * of the app's compose project. Same exec channel as doctor/app watch, so both editions run it. Data
+  /** OWNER-SCOPED "Restart app" (cockpit Admin and Secrets tabs): restart a hung app without touching the
+   * pod, and give it the keys from the Secrets tab (SYNC_APP_KEYS): `docker compose restart <APP_SERVICE>`,
+   * or `up -d` when the keys changed. Same exec channel as doctor/app watch, so both editions run it. Data
    * volumes are kept. Throws (with the output's tail) when the pod has no app or the restart fails. */
   async restartAppForOwner(ownerId: string, id: string): Promise<void> {
     const rec = await this.owned(ownerId, id);
@@ -3799,8 +3800,9 @@ export class PodService {
       "cd ~/work 2>/dev/null && [ -f app.manifest ] || { echo 'this pod has no app to restart'; exit 3; }; " +
       // A failed setup stopped the app so that no stranger becomes its admin (see APP_SETUP_GATE).
       "[ -f ~/.podway-setup-done ] || { echo 'the app is not set up yet. If its setup failed, restart the pod to try again'; exit 4; }; " +
-      "if [ -x bin/app-admin.sh ] && grep -q '^  restart)' bin/app-admin.sh; then APP_ADMIN_DIR=$HOME/work bin/app-admin.sh restart; " +
-      "else . ./app.manifest; export COMPOSE_PROJECT_NAME=\"$APP_PROJECT\"; docker compose restart \"$APP_SERVICE\"; fi 2>&1";
+      `. ./app.manifest; export COMPOSE_PROJECT_NAME="$APP_PROJECT"; ${SYNC_APP_KEYS}` +
+      // `up` gives new containers only when a key changed; otherwise this stays a plain restart.
+      '{ { [ -z "$svcs" ] || docker compose up -d --no-deps $svcs; } && { [ -n "$keys_changed" ] || docker compose restart "$APP_SERVICE"; }; } 2>&1';
     const r = await this.providerFor(rec.provider).exec(id, ["su", "-", "dev", "-c", script], { timeoutSecs: 180 });
     if (r.exitCode !== 0) {
       const tail = (r.stdout ?? "").trim().split("\n").slice(-2).join(" ").slice(0, 200);
