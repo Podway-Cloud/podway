@@ -21,6 +21,8 @@ const OSS_OWNER_EMAIL_DEFAULT = process.env.PODWAY_AUTH_EMAIL || "owner@podway.l
 export const dynamic = "force-dynamic";
 
 export const metadata: Metadata = {
+  // Every private link redirects here with its own ?next=…: Google saw dozens of duplicate pages (28 Dec).
+  robots: { index: false, follow: true },
   title: "Sign in to Podway",
   description: "Sign in with GitHub or Google to access your Podway projects.",
 };

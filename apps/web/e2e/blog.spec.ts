@@ -48,7 +48,7 @@ test("removed blog posts 301 to the post that replaced them", async ({ request }
 
 // GTM SEO audit (2026-10-25): one URL per page, the right social card per page, nothing indexable
 // that is a flow, and every post leading to the product page.
-test("SEO basics: canonical, og:url, noindex on /start, no trailing slash, post links", async ({ page, request }) => {
+test("SEO basics: canonical, og:url, noindex on /start and /signin, no trailing slash, post links", async ({ page, request }) => {
   const meta = async (path: string, sel: string, attr: string) => {
     await page.goto(path);
     return page.locator(sel).first().getAttribute(attr);
@@ -56,6 +56,7 @@ test("SEO basics: canonical, og:url, noindex on /start, no trailing slash, post 
   expect(await meta("/selfhost", 'link[rel="canonical"]', "href")).toBe("https://podway.io");
   expect(await meta("/agent-computer", 'meta[property="og:url"]', "content")).toBe("https://podway.io/agent-computer");
   expect(await meta("/start?app=uptime-kuma", 'meta[name="robots"]', "content")).toMatch(/noindex/);
+  expect(await meta("/signin?next=/dashboard", 'meta[name="robots"]', "content")).toMatch(/noindex/);
   const r = await request.get("/blog/", { maxRedirects: 0 });
   expect(r.status()).toBe(308);
   expect(r.headers()["location"]).toMatch(/\/blog$/);

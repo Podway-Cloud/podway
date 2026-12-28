@@ -277,3 +277,12 @@ let the user add one and remove one. Removing asks first and says that GitHub an
   24 hours add a passkey) and they choose "Add a passkey…"
 - **THEN** the card SHALL say to sign in again first and offer "Sign in again", which signs out and returns
   to the Sign-in settings page after the new sign-in; any other failure SHALL show its reason
+
+### Requirement: Search engines skip the sign-in page
+
+`/signin` SHALL send `noindex, follow`: private links redirect to it with a different `?next=` each, and search
+engines listed those as duplicate pages.
+
+#### Scenario: A crawler follows a private link
+- **WHEN** a crawler opens `/signin?next=/dashboard`
+- **THEN** the page SHALL carry a robots meta tag with `noindex`
