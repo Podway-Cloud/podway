@@ -3801,8 +3801,10 @@ export class PodService {
       // A failed setup stopped the app so that no stranger becomes its admin (see APP_SETUP_GATE).
       "[ -f ~/.podway-setup-done ] || { echo 'the app is not set up yet. If its setup failed, restart the pod to try again'; exit 4; }; " +
       `. ./app.manifest; export COMPOSE_PROJECT_NAME="$APP_PROJECT"; ${SYNC_APP_KEYS}` +
-      // `up` gives new containers only when a key changed; otherwise this stays a plain restart.
-      '{ { [ -z "$svcs" ] || docker compose up -d --no-deps $svcs; } && { [ -n "$keys_changed" ] || docker compose restart "$APP_SERVICE"; }; } 2>&1';
+      // Changed keys: an app with its own bin/configure.sh (OpenClaw) reads them only there; then `up` makes
+      // the new containers. A failure forgets the keys, so the next try starts over. No change = plain restart.
+      '{ if [ -n "$keys_changed" ]; then { [ ! -x bin/configure.sh ] || APP_ADMIN_DIR="$PWD" bin/configure.sh; } && docker compose up -d --no-deps $svcs || { rm -f "$keyfile"; exit 1; }; ' +
+      'else docker compose restart "$APP_SERVICE"; fi; } 2>&1';
     const r = await this.providerFor(rec.provider).exec(id, ["su", "-", "dev", "-c", script], { timeoutSecs: 180 });
     if (r.exitCode !== 0) {
       const tail = (r.stdout ?? "").trim().split("\n").slice(-2).join(" ").slice(0, 200);

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { SYNC_APP_KEYS } from "../src/app-secrets.js";
+import { PodService } from "../src/service.js";
 
 // Runs the real shell step; only `docker compose config` is faked (two services on the app's image, one not).
 let dir: string;
@@ -50,5 +51,44 @@ describe("SYNC_APP_KEYS (Secrets tab → the app's container)", () => {
     writeFileSync(override(), "services: {}\n");
     expect(run("A_KEY='1'\n")).toBe("changed= svcs=");
     expect(readFileSync(override(), "utf8")).toBe("services: {}\n");
+  });
+});
+
+describe("Restart app runs an app's own bin/configure.sh when a key changed (OpenClaw)", () => {
+  /** The exact script Restart app sends to the pod, run in a fake ~/work. Returns what ran, in order. */
+  const restart = async (secrets: string, configureExit = 0) => {
+    let script = "";
+    const self = {
+      owned: async () => ({ status: "running", provider: "x" }),
+      providerFor: () => ({ exec: async (_id: string, cmd: string[]) => ((script = cmd[4]), { exitCode: 0, stdout: "" }) }),
+      emit: async () => undefined,
+    };
+    await PodService.prototype.restartAppForOwner.call(self as never, "u", "p");
+    const work = path.join(dir, "work");
+    mkdirSync(path.join(work, "bin"), { recursive: true });
+    writeFileSync(path.join(work, "app.manifest"), "APP_PROJECT=x\nAPP_SERVICE=app\n");
+    writeFileSync(path.join(dir, ".podway-setup-done"), "");
+    writeFileSync(path.join(dir, "secrets.env"), secrets);
+    writeFileSync(path.join(work, "bin/configure.sh"), `#!/bin/sh\necho configure >> ${dir}/ran\nexit ${configureExit}\n`);
+    chmodSync(path.join(work, "bin/configure.sh"), 0o755);
+    const cfg = '{"services":{"app":{"image":"x:1"}}}';
+    writeFileSync(path.join(dir, "bin/docker"), `#!/bin/sh\n[ "$2" = config ] && { echo '${cfg}'; exit; }\necho "$2" >> ${dir}/ran\n`);
+    writeFileSync(path.join(dir, "ran"), "");
+    try {
+      execFileSync("bash", ["-c", script], { env: { ...process.env, HOME: dir, PODWAY_SECRETS_ENV: path.join(dir, "secrets.env"), PATH: `${dir}/bin:${process.env.PATH}` } });
+    } catch {
+      /* a failed configure exits 1 */
+    }
+    return readFileSync(path.join(dir, "ran"), "utf8").trim().split("\n").join(" ");
+  };
+
+  it("new key: configure, then up; no change: a plain restart", async () => {
+    expect(await restart("A_KEY='1'\n")).toBe("configure up");
+    expect(await restart("A_KEY='1'\n")).toBe("restart");
+  });
+
+  it("a failed configure is tried again on the next Restart app", async () => {
+    expect(await restart("A_KEY='1'\n", 1)).toBe("configure");
+    expect(await restart("A_KEY='1'\n")).toBe("configure up");
   });
 });

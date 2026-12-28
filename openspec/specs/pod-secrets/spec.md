@@ -208,7 +208,9 @@ editions and for every app, without a change to the app's own `compose.yaml`
 `~/work/compose.override.yaml` that names it as `env_file`, for the app's service and the services on the
 same image. A value the app's `compose.yaml` sets itself SHALL win. `PODWAY_*` keys and `ADMIN_PASSWORD`
 SHALL NOT be passed. An override file that Podway did not generate SHALL NOT be changed. Containers are
-recreated only when a key changed; values with a line break are skipped.
+recreated only when a key changed; values with a line break are skipped. An app that reads its keys in its
+own `bin/configure.sh` (OpenClaw) SHALL have that script run first, when a key changed. If a step fails, the
+next Restart app SHALL try all steps again.
 
 #### Scenario: A key added later
 - **WHEN** the owner adds `OPENAI_API_KEY` in the Secrets tab of a Postiz pod and chooses Restart app
@@ -217,3 +219,7 @@ recreated only when a key changed; values with a line break are skipped.
 #### Scenario: A key removed
 - **WHEN** the owner clears that key and chooses Restart app
 - **THEN** the container SHALL no longer have it
+
+#### Scenario: OpenClaw gets a key later
+- **WHEN** the owner adds `OPENROUTER_API_KEY` to a running OpenClaw pod and chooses Restart app
+- **THEN** OpenClaw's setup SHALL run again with the key, and its model SHALL be set
