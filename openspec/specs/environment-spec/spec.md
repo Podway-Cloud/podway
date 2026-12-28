@@ -117,11 +117,11 @@ is set), so the user's own files and git status are never altered by podway.
 
 An environment SHALL declare `kind` (default `playbook`), one of `playbook | engine | app`, which
 places it in the create-a-pod catalog: `playbook` = a guided, outcome-driven engagement (the
-**Playbooks** tab); `engine` = an open-ended coding workspace (the **Workspaces** tab); `app` = a
-self-hosted OSS app Podway deploys AND keeps updated for the user (the **Apps** tab — e.g. Baserow).
+**Playbooks** tab); `engine` = an open-ended coding workspace (the workspaces section); `app` = a
+self-hosted OSS app Podway deploys AND keeps updated for the user (the apps section — e.g. Baserow).
 An unmarked env stays a `playbook` so it remains a launchable tile.
 
-#### Scenario: Kind selects the catalog tab
+#### Scenario: Kind selects the catalog section
 
 - **WHEN** the create-a-pod catalog renders an env
 - **THEN** an `engine` env SHALL appear under Workspaces, a `playbook` under Playbooks, and an `app`

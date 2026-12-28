@@ -83,7 +83,7 @@ test("a new visitor gets the agent-computer landing at / by default, and /busine
   expect((await context.cookies()).find((c) => c.name === COOKIE)?.value).toBe("business");
 });
 
-// Signed out, the agent-computer CTA opens the public catalog (Workspaces), not the sign-in wall (2026-10-14).
+// Signed out, the agent-computer CTA opens the public catalog (workspaces first), not the sign-in wall (2026-10-14).
 test("the /agent-computer main button opens the public catalog, signed out", async ({ page }) => {
   await page.goto("/agent-computer");
   // A Link clicked before hydration is dropped under `next dev` (no request at all, then a 90 s timeout:
@@ -92,7 +92,9 @@ test("the /agent-computer main button opens the public catalog, signed out", asy
   await waitForHydrated(cta);
   await cta.click();
   await page.waitForURL(/\/start\?ref=agent-computer/);
-  await expect(page.getByRole("tab", { name: "Workspaces" })).toHaveAttribute("data-state", "active");
+  const y = async (n: string) => (await page.getByRole("heading", { name: n }).boundingBox())!.y;
+  await expect(page.getByRole("heading", { name: "Start a workspace" })).toBeVisible();
+  expect(await y("Start a workspace")).toBeLessThan(await y("Popular apps"));
 });
 
 // Hero A/B inside the agent-computer arm (owner, 2026-12-17): an ODD last hex digit of the visitor id gets

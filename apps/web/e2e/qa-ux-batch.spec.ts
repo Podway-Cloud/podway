@@ -46,8 +46,8 @@ test("F12 + F25 + F21: the landing counts and names apps from the catalog; the c
   await expect(apps.getByText("listmonk", { exact: true })).toBeVisible();
   await expect(apps.getByText("Stirling-PDF", { exact: true })).toHaveCount(0);
 
-  await page.goto("/start?tab=apps");
-  const grid = page.getByRole("tabpanel");
+  await page.goto("/start?tab=apps&all=1");
+  const grid = page.getByTestId("catalog-apps");
   const cards = grid.getByRole("link", { name: /^Launch / });
   await expect(cards.first()).toBeVisible();
   expect(await cards.count()).toBe(count);

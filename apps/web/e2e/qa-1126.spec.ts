@@ -20,7 +20,7 @@ test("A: signed in with no pods, 'Explore all N apps' opens the full catalog (N 
   const count = await exploreAllCount(page);
   await page.getByRole("link", { name: /^Explore all \d+ supported apps/ }).click();
   await page.waitForURL(/\/dashboard\/create\?/);
-  const cards = page.getByRole("tabpanel").getByRole("link", { name: /^Launch / });
+  const cards = page.getByTestId("catalog-apps").getByRole("link", { name: /^Launch / });
   await expect(cards.first()).toBeVisible();
   expect(await cards.count()).toBe(count);
   await expect(page.getByRole("heading", { name: "Start your first pod" })).toHaveCount(0);

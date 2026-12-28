@@ -92,7 +92,7 @@ test.describe("deep-link onboarding (/start)", () => {
     await login(page, "approved");
     await page.goto("/start?app=firefly-iii&ref=e2e-hidden");
     await page.waitForURL(/\/dashboard\/create/);
-    await expect(page.getByRole("tab", { name: "Apps" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Popular apps" })).toBeVisible();
   });
 
   test("a removed app's old link (n8n) falls back to the normal flow", async ({ page }) => {
@@ -104,7 +104,7 @@ test.describe("deep-link onboarding (/start)", () => {
     const authed = await page.goto("/start?app=n8n&ref=e2e-removed");
     expect(authed?.status()).toBeLessThan(400);
     await page.waitForURL(/\/dashboard\/create/);
-    await expect(page.getByRole("tab", { name: "Apps" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Popular apps" })).toBeVisible();
   });
 
   // landing-funnel-fixes: signed out, the landing's catalog link shows the catalog; a card opens the
@@ -112,7 +112,7 @@ test.describe("deep-link onboarding (/start)", () => {
   test("a landing app-catalog link shows the catalog signed out; a card opens the wizard with the ref", async ({ page }) => {
     await page.goto("/start?tab=apps&ref=e2e-app-catalog");
     await expect(page).toHaveURL(/\/start\?/);
-    await expect(page.getByRole("tab", { name: "Apps" })).toHaveAttribute("data-state", "active");
+    await expect(page.getByRole("heading", { name: "Popular apps" })).toBeVisible();
     await page.getByRole("link", { name: "Launch Uptime Kuma" }).click();
     await page.waitForURL(/\/start\?app=uptime-kuma&ref=e2e-app-catalog/);
     await expect(page.getByRole("heading", { name: "Host Uptime Kuma on Podway" })).toBeVisible();
@@ -120,7 +120,7 @@ test.describe("deep-link onboarding (/start)", () => {
     await login(page, "approved");
     await page.goto("/start?tab=apps&ref=e2e-app-catalog");
     await page.waitForURL(/\/dashboard\/create\?tab=apps&ref=e2e-app-catalog$/);
-    await expect(page.getByRole("tab", { name: "Apps" })).toHaveAttribute("data-state", "active");
+    await expect(page.getByRole("heading", { name: "Popular apps" })).toBeVisible();
   });
 
   test("authed deep link opens the wizard prefilled — app selected, name pre-generated, Create not auto-submitted", async ({

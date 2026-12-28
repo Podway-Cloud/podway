@@ -4,23 +4,22 @@ import { Skeleton } from "@/components/ui/skeleton";
 /**
  * Instant skeleton for the create-a-pod catalog. EnvGallery is an async server component that awaits
  * listEnvironments() before the grid appears; without this the prior page stayed frozen. Mirror the
- * tab row (Workspaces / Apps) + a card grid.
+ * heading + search and the popular-apps grid.
  */
 export default function Loading() {
   return (
     <DashboardPage
       title="Create a pod"
-      intro="Start an open-ended workspace for ongoing development, or launch a self-hosted app your AI admin keeps running for you."
+      intro="Pick a ready-made app, or start a workspace for your own project."
+      wide
     >
-      {/* Tab row — line tabs (Workspaces / Apps), matching env-tabs.tsx (not a pill control) */}
-      <div className="mb-1 flex gap-7 border-b border-border/60 pb-2">
-        {["w-28", "w-14"].map((w, i) => (
-          <Skeleton key={i} className={`h-5 ${w}`} />
-        ))}
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+        <Skeleton className="h-6 w-32" />
+        <Skeleton className="h-9 w-full rounded-md sm:max-w-sm" />
       </div>
       {/* Card grid */}
-      <ul className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-        {[0, 1, 2, 3].map((i) => (
+      <ul className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,320px),1fr))] gap-4">
+        {[0, 1, 2, 3, 4, 5].map((i) => (
           <li key={i} className="rounded-xl border border-border p-5">
             <Skeleton className="h-3 w-16" />
             <div className="mt-3 flex items-center gap-2.5">

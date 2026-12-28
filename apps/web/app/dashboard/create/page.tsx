@@ -19,7 +19,7 @@ export default async function EnvironmentsPage({ searchParams }: { searchParams:
   return (
     <DashboardPage
       title="Create a pod"
-      intro="Start an open-ended workspace for ongoing development, or launch a self-hosted app your AI admin keeps running for you."
+      intro={editionOss() ? "Start a workspace for your own project." : <>Pick a ready-made app, or <a href="#workspaces" className="text-foreground underline underline-offset-2">start a workspace</a> for your own project.</>}
       wide
     >
       <EnvGallery />

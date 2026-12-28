@@ -33,7 +33,7 @@ const SIZE_ONLY_ENV = "byo-project";
  * - `app` is validated against the catalog; unknown/absent falls back to the normal catalog —
  *   NEVER an error page, and NEVER a launch on its own: a pod is created only after an explicit
  *   click — the signed-out "Sign in and create" counts; the wizard then sends it once (go=1).
- * - `tab=apps` selects the Apps tab when falling back to the catalog, including after sign-in.
+ * - `tab=apps` puts the apps first on the public catalog, including after sign-in; without it, workspaces.
  * - `all=1` opens the FULL catalog for a new user too (no first-pod picker), including after sign-in.
  * - Unauthenticated → sign-in first, carrying `app`+`ref` via the sign-in flow's OWN
  *   round-tripped state: `next=/start?app=…&ref=…` becomes better-auth's `callbackURL`, which
@@ -102,7 +102,8 @@ export default async function StartPage({
             intro="Pick what to start with. You name it next, and sign in only when you create it."
             wide
           >
-            <EnvGallery publicRef={ref ?? ""} />
+            {/* No tab=apps = a link about workspaces (the /agent-computer button): those come first. */}
+            <EnvGallery publicRef={ref ?? ""} workspacesFirst={!tab} />
           </DashboardPage>
         </main>
       );

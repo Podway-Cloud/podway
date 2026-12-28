@@ -2,9 +2,10 @@
 
 import Link from "next/link";
 import Image from "next/image";
-import { ArrowUpRight, Code2, GitFork, Globe } from "lucide-react";
+import { ArrowUpRight } from "lucide-react";
+import { launchHref } from "@/lib/launch-href";
 import type { CatalogEntry } from "@/lib/environments";
-import { DARK_LOGOS, categoriesFor, formatStars, formatUpdated } from "@/lib/catalog-tags";
+import { DARK_LOGOS, formatStars, formatUpdated } from "@/lib/catalog-tags";
 // Import from the `./tiers` subpath, NOT the package root: the root barrel pulls in server-only
 // modules (node:fs) and breaks the client bundle. tiers.ts is pure/client-safe.
 import { priceForSize, DEFAULT_POD_SIZE, POD_TIERS } from "@podway/shared/tiers";
@@ -27,41 +28,24 @@ function StarGlyph({ className }: { className?: string }) {
     </svg>
   );
 }
-function TagGlyph({ className }: { className?: string }) {
-  return (
-    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" aria-hidden className={className}>
-      <path d="M2 2h5.2L14 8.8 8.8 14 2 7.2z" strokeLinejoin="round" />
-      <circle cx="4.6" cy="4.6" r="0.9" fill="currentColor" stroke="none" />
-    </svg>
-  );
-}
-
 /**
  * A single catalog card (selfh.st layout): big logo left, name + one-line description, a divider, then
- * a footer with ★ stars → GitHub, last-updated, and category. The WHOLE card is the launch target (a
+ * a footer with ★ stars → GitHub, and last-updated. The WHOLE card is the launch target (a
  * stretched-link overlay), name included; a small ↗ beside the name opens the app's site and the ★ link goes to GitHub — both lifted
  * above the overlay. Presentational + client so the grid can sort/filter without a server round-trip.
  */
 export default function AppCard({
   entry: e,
   enabled,
-  variant,
   publicRef, freeGb = null}: {
   entry: CardEntry;
   enabled: boolean;
-  variant: "workspace" | "app";
   /** Signed-out catalog (`/start?tab=apps`): the card opens the signed-out wizard, keeping the ref. */
   publicRef?: string;
   /** Free-path viewer's free GB (create-wizard-v1): no price; "Free" when the app's smallest pod fits. */
   freeGb?: number | null;
 }) {
-  const isApp = variant === "app";
-  const categories = categoriesFor(e, variant);
-  const TileIcon = e.name === "byo-project" ? GitFork : e.name === "public-project" ? Globe : Code2;
-  const href =
-    publicRef != null
-      ? `/start?app=${encodeURIComponent(e.name)}${publicRef ? `&ref=${encodeURIComponent(publicRef)}` : ""}`
-      : `/dashboard/pods/new?env=${encodeURIComponent(e.name)}`;
+  const href = launchHref(e.name, publicRef);
   const updated = e.updatedAt ? formatUpdated(e.updatedAt) : "";
   // Monthly cost of the smallest pod this app runs on (the launch floors to minSize).
   const cost = priceForSize(e.minSize ?? DEFAULT_POD_SIZE);
@@ -80,29 +64,23 @@ export default function AppCard({
       )}
       {/* HEADER: big logo left, name + one-line description right (selfh.st layout). */}
       <div className="flex items-start gap-4">
-        {isApp ? (
-          // A few brand marks are solid monochrome BLACK or dark grey (Ghost, Umami, Vaultwarden, Kroki), so they vanish
-          // on the default dark tile — give those a light tile so the logo is visible. Colored/white
-          // logos keep the dark tile (a white logo would disappear on a light one).
-          <span
-            className={
-              "grid size-14 shrink-0 place-items-center overflow-hidden rounded-2xl ring-1 ring-border " +
-              (DARK_LOGOS.has(e.logo ?? "") ? "bg-white" : "bg-white/[0.04]")
-            }
-          >
-            <Image
-              src={`/selfhost-apps/${e.logo ?? `${e.name}.svg`}`}
-              alt=""
-              width={34}
-              height={34}
-              className="size-[34px] object-contain"
-            />
-          </span>
-        ) : (
-          <span className="grid size-14 shrink-0 place-items-center rounded-2xl bg-[var(--link-accent)] text-[var(--fill-strong)]" aria-hidden>
-            <TileIcon className="size-7" />
-          </span>
-        )}
+        {/* A few brand marks are solid monochrome BLACK or dark grey (Ghost, Umami, Vaultwarden, Kroki), so they vanish */}
+        {/* on the default dark tile — give those a light tile so the logo is visible. Colored/white */}
+        {/* logos keep the dark tile (a white logo would disappear on a light one). */}
+        <span
+          className={
+            "grid size-14 shrink-0 place-items-center overflow-hidden rounded-2xl ring-1 ring-border " +
+            (DARK_LOGOS.has(e.logo ?? "") ? "bg-white" : "bg-white/[0.04]")
+          }
+        >
+          <Image
+            src={`/selfhost-apps/${e.logo ?? `${e.name}.svg`}`}
+            alt=""
+            width={34}
+            height={34}
+            className="size-[34px] object-contain"
+          />
+        </span>
         <div className="min-w-0 flex-1">
           <h3 className="text-[17px] font-semibold leading-tight">
             {e.title}
@@ -128,51 +106,41 @@ export default function AppCard({
         </div>
       </div>
 
-      {/* FOOTER: divider, then ★stars · updated · category on the left, and the monthly cost pushed
+      {/* FOOTER: divider, then ★stars · updated on the left, and the monthly cost pushed
           to the bottom-right (from the app's minSize tier). */}
-      {(e.stars != null || updated || isApp || (!isApp && categories.length > 0)) && (
-        <div className="mt-auto flex flex-wrap items-center gap-x-3 gap-y-1.5 border-t border-border/60 pt-3 text-xs text-muted-foreground">
-          {e.sourceUrl && e.stars != null && (
-            <a
-              href={e.sourceUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              onClick={(ev) => ev.stopPropagation()}
-              className="relative z-10 inline-flex items-center gap-1.5 hover:text-foreground"
-              title={`${e.stars.toLocaleString()} GitHub stars`}
-            >
-              <GithubMark className="size-3.5 shrink-0" />
-              <StarGlyph className="size-3 text-warning" />
-              {formatStars(e.stars)}
-            </a>
-          )}
-          {updated && (
-            <span className="inline-flex items-center gap-1.5" title="Last updated on GitHub">
-              <span className="size-1.5 rounded-full bg-success" aria-hidden />
-              Updated {updated}
-            </span>
-          )}
-          {/* App cards hide the category line (owner call) — the tag FILTER chips above still use them;
-              workspaces keep it. */}
-          {!isApp && categories.length > 0 && (
-            <span className="inline-flex min-w-0 items-center gap-1.5">
-              <TagGlyph className="size-3.5 shrink-0" />
-              <span className="truncate">{categories.join(" · ")}</span>
-            </span>
-          )}
-          {isApp && freeGb == null && (
-            <span
-              className="ml-auto shrink-0 font-medium text-foreground"
-              title="Runs on the smallest pod that fits this app; billed while it runs"
-            >
-              from ${cost}/mo
-            </span>
-          )}
-          {isApp && freeGb != null && POD_TIERS[e.minSize ?? DEFAULT_POD_SIZE].memoryGb <= freeGb && (
-            <span className="ml-auto shrink-0 font-medium text-success">{FREE_POD_LABEL}</span>
-          )}
-        </div>
-      )}
+      <div className="mt-auto flex flex-wrap items-center gap-x-3 gap-y-1.5 border-t border-border/60 pt-3 text-xs text-muted-foreground">
+        {e.sourceUrl && e.stars != null && (
+          <a
+            href={e.sourceUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={(ev) => ev.stopPropagation()}
+            className="relative z-10 inline-flex items-center gap-1.5 hover:text-foreground"
+            title={`${e.stars.toLocaleString()} GitHub stars`}
+          >
+            <GithubMark className="size-3.5 shrink-0" />
+            <StarGlyph className="size-3 text-warning" />
+            {formatStars(e.stars)}
+          </a>
+        )}
+        {updated && (
+          <span className="inline-flex items-center gap-1.5" title="Last updated on GitHub">
+            <span className="size-1.5 rounded-full bg-success" aria-hidden />
+            Updated {updated}
+          </span>
+        )}
+        {freeGb == null && (
+          <span
+            className="ml-auto shrink-0 font-medium text-foreground"
+            title="Runs on the smallest pod that fits this app; billed while it runs"
+          >
+            from ${cost}/mo
+          </span>
+        )}
+        {freeGb != null && POD_TIERS[e.minSize ?? DEFAULT_POD_SIZE].memoryGb <= freeGb && (
+          <span className="ml-auto shrink-0 font-medium text-success">{FREE_POD_LABEL}</span>
+        )}
+      </div>
     </div>
   );
 }

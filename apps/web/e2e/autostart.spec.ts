@@ -89,8 +89,8 @@ test.describe("autostart + first pod", () => {
     await page.getByRole("link", { name: /See all apps/ }).click();
     await page.waitForURL(/\/dashboard\/create\?all=1&tab=apps$/);
     await expect(page.getByRole("heading", { name: "Create a pod" })).toBeVisible();
-    // The app list, not the Workspaces tab (#993).
-    await expect(page.getByRole("tab", { name: "Apps" })).toHaveAttribute("aria-selected", "true");
+    // Every app, not only the popular ones (#993).
+    await expect(page.getByRole("heading", { name: "More apps" })).toBeVisible();
     await expect(page.getByRole("searchbox", { name: "Search apps" })).toBeVisible();
     expect(await podCount(USERS.firstpod.email, "byo-project")).toBe(0);
   });

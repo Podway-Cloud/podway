@@ -91,7 +91,7 @@ export default async function AgentComputerLanding({
   hero?: "close-laptop";
 }) {
   const user = suppliedUser === undefined ? await getCurrentUser() : suppliedUser;
-  // Signed out → the public catalog (Workspaces tab) and its signed-out wizard; sign-in comes at Create
+  // Signed out → the public catalog (workspaces first) and its signed-out wizard; sign-in comes at Create
   // (landing-funnel-fixes, owner 2026-10-14).
   const primaryHref = "/start?ref=agent-computer";
   const primaryLabel = "Create my free pod";

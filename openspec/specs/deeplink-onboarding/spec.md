@@ -12,7 +12,7 @@ app by slug; `ref` is an opaque attribution source. Visiting `/start`:
 
 - SHALL validate `app` against the catalog; an unknown/absent `app` SHALL fall back to the normal
   catalog rather than error or launch anything.
-- SHALL accept `tab=apps` for catalog links, preserve it through sign-in, and open the Apps tab
+- SHALL accept `tab=apps` for catalog links, preserve it through sign-in, and show the apps first
   when no valid app or size launches a prefilled wizard. Other tab values SHALL be ignored.
 - SHALL accept `all=1` ("Explore all N apps"), preserve it through sign-in, and pass it with `ref` to the
   catalog, so a signed-in user with no pods sees the FULL catalog instead of "Start your first pod".

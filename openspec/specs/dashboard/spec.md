@@ -282,17 +282,19 @@ definition and surfacing its display metadata. Each entry SHALL show a human **t
 
 The catalog SHALL group environments by `kind`: **Workspaces** (`kind: workspace` — open-ended coding
 environments, e.g. bring-your-own-repo) and **Apps** (`kind: app` — a self-hosted OSS app Podway
-deploys and keeps updated for the user, e.g. Baserow) SHALL each be their own tab; **Playbooks**
+deploys and keeps updated for the user, e.g. Baserow) SHALL each be a section of ONE page, without tabs; **Playbooks**
 (`kind: playbook` — guided, outcome-driven) are hidden from the catalog for now (owner call).
 An app nobody can sign in to on a fresh pod (e.g. Outline: it has no password accounts and needs outside login keys)
 SHALL NOT be offered (`HIDDEN_APPS`) until the pod page guides that setup; existing pods keep running.
-**Workspaces is the default (active) tab.** Workspace and app cards are rendered with a visually
+**Apps come first** (owner, 2026-12-28: most visitors who landed on the old Workspaces tab pressed "Apps"): a search
+over every app, the popular apps (`POPULAR_APPS`), and "Show N more apps" for the others; then the workspaces, one thin
+row each, with a link to them in the page's intro. The public `/start` without `tab=apps` (the /agent-computer button)
+SHALL put the workspaces first. Self-host shows only the workspaces. Workspace and app cards are rendered with a visually
 distinct treatment so they don't read as consumer playbooks. The former `kind: engine` is the
 deprecated name for `workspace` and SHALL be accepted and normalized to `workspace` on read, so
 existing env definitions keep working.
 The logged-out catalog (`/start`) SHALL paint the active theme's ground (`bg-background`), like the dashboard
-shell: under the light theme its cards once sat on the body's legacy navy, grey and with a near-invisible "Apps"
-tab (2026-11-15).
+shell: under the light theme its cards once sat on the body's legacy navy (2026-11-15).
 
 The page SHALL frame both options as ways to create a pod without promising that the agent is
 already authenticated or that an app preview is already running. Catalog cards SHALL use concise
@@ -304,20 +306,19 @@ taxonomy tags do not help the owner choose and SHALL NOT dominate the card.
 - **WHEN** the catalog is built from the environments directory
 - **THEN** each environment with a valid `podway.yaml` SHALL appear with its name and description
 
-#### Scenario: Catalog groups environments into Workspaces, Playbooks, and Apps tabs
+#### Scenario: Catalog shows apps and workspaces on one page
 
 - **WHEN** the owner opens the environments catalog
-- **THEN** the catalog SHALL present three tabs, "Workspaces", "Playbooks", and "Apps", with **Workspaces active by default**
-- **AND** an engine environment (e.g. `byo-project`) SHALL be launchable from the Workspaces tab, a playbook environment from the Playbooks tab, and an app environment (e.g. Baserow) from the Apps tab
+- **THEN** the popular apps SHALL show first and the workspaces (e.g. `byo-project`) below them, all launchable, with no tabs
 
-#### Scenario: Switching tabs needs no server
-- **WHEN** the owner clicks a catalog tab
-- **THEN** its content SHALL show at once, without a server request, and the tab SHALL be kept in the URL
-  (`?tab=apps`) so Back returns to it
+#### Scenario: Opening the other apps needs no server
+- **WHEN** the owner clicks "Show N more apps"
+- **THEN** they SHALL show at once, without a server request, and the URL SHALL keep it (`?all=1&tab=apps`) so Back
+  from a launch finds the list open at the same place
 
-#### Scenario: Searching the Apps tab
-- **WHEN** the owner types in the Apps tab's search box (signed in or on the public `/start?tab=apps`)
-- **THEN** the grid SHALL show only the apps whose name or description contains the text, and say so when none
+#### Scenario: Searching the apps
+- **WHEN** the owner types in the search box (signed in or on the public `/start?tab=apps`)
+- **THEN** the page SHALL show only the apps (popular or not) whose name or description contains the text, and say so when none
   matches (QA F21)
 
 #### Scenario: Catalog copy sets truthful expectations
@@ -337,7 +338,7 @@ taxonomy tags do not help the owner choose and SHALL NOT dominate the card.
 On cloud, a signed-in user with no pods (gone pods do not count) who opens Create a pod without an app
 in the link (`/dashboard/create`, or `/start` with no app) SHALL see "Start your first pod" instead of the
 full catalog: one recommended "Start my workspace" (the empty `byo-project` workspace), the 4 most-starred
-catalog apps, and "See all apps" (`/dashboard/create?all=1&tab=apps`), which opens the full catalog on its Apps tab. A link that
+catalog apps, and "See all apps" (`/dashboard/create?all=1&tab=apps`), which opens the full catalog with every app shown. A link that
 asks for every app (`/start?all=1`, the landing's "Explore all N apps") skips this screen. A user with a
 pod SHALL see the full catalog as before. Self-host SHALL keep its catalog. The choice is recorded as
 `first_pod_choice` (owner, 2026-11-12: the 5 sign-ups who never made a pod all landed on the full catalog).
@@ -345,7 +346,7 @@ pod SHALL see the full catalog as before. Self-host SHALL keep its catalog. The 
 #### Scenario: A new user without an app in mind
 - **WHEN** a signed-in cloud user with no pods opens `/start?tab=apps`
 - **THEN** they SHALL see "Start your first pod" with "Start my workspace" and 4 apps, and "See all apps"
-  SHALL open the full catalog with the Apps tab selected
+  SHALL open the full catalog with every app shown
 
 ### Requirement: Owner-scoped pod list
 

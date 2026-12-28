@@ -1,8 +1,10 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { Search } from "lucide-react";
+import { usePathname, useSearchParams } from "next/navigation";
+import { ChevronDown, Search } from "lucide-react";
 import AppCard, { type CardEntry } from "@/components/app-card";
+import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 
 const SCROLL_KEY = "catalog-apps-scroll-y";
@@ -27,18 +29,20 @@ function setScrollTop(c: HTMLElement | Window, y: number): void {
 }
 
 /**
- * The Apps tab grid: apps arrive already SORTED BY GITHUB STARS (desc) from the server. No tag filter
- * row (owner call). On card click we save the scroll position, and restore it on mount, so returning
- * from a launch (browser Back) lands at the same place in the grid instead of the top.
+ * The apps on Create a pod: a search over ALL of them, the popular ones, and a button that shows the rest.
+ * Opened = `?all=1&tab=apps` in the URL (the same link "See all apps" uses), so Back from a launch finds the
+ * list open; the scroll position is saved on a card click and restored on mount.
  */
-export default function AppsGrid({ apps, enabled, publicRef, freeGb = null }: { apps: CardEntry[]; enabled: boolean; publicRef?: string; freeGb?: number | null }) {
-  const ref = useRef<HTMLUListElement>(null);
-  // A plain text filter over name + description (QA F21: 40+ cards, no way to find one).
+export default function AppsGrid({ apps, popular, enabled, publicRef, freeGb = null }: { apps: CardEntry[]; popular: string[]; enabled: boolean; publicRef?: string; freeGb?: number | null }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const params = useSearchParams();
+  const pathname = usePathname();
+  const open = params.get("all") === "1" && params.get("tab") === "apps";
   const [q, setQ] = useState("");
   const needle = q.trim().toLowerCase();
-  const shown = needle
-    ? apps.filter((a) => `${a.title} ${a.name} ${a.description ?? ""}`.toLowerCase().includes(needle))
-    : apps;
+  const found = apps.filter((a) => `${a.title} ${a.name} ${a.description ?? ""}`.toLowerCase().includes(needle));
+  const top = popular.map((n) => apps.find((a) => a.name === n)).filter((a): a is CardEntry => !!a);
+  const rest = apps.filter((a) => !top.includes(a));
   useEffect(() => {
     let y: number | null = null;
     try {
@@ -58,13 +62,34 @@ export default function AppsGrid({ apps, enabled, publicRef, freeGb = null }: { 
     }
   }, []);
 
-  const saveScroll = () => {
+  const saveScroll = (e: React.MouseEvent) => {
+    if (!(e.target as HTMLElement).closest("a")) return; // a launch only, not the search or the button
     try {
       sessionStorage.setItem(SCROLL_KEY, String(getScrollTop(scrollContainer(ref.current))));
     } catch {
       /* ignore */
     }
   };
+
+  const showAll = () => {
+    const p = new URLSearchParams(params.toString());
+    p.set("all", "1");
+    p.set("tab", "apps");
+    // Not router.replace: that waits for the server to render the page again, and visitors clicked over and
+    // over (2026-12-23). replaceState updates useSearchParams at once.
+    window.history.replaceState(null, "", `${pathname}?${p}`);
+  };
+  // As many cards as hold a ~320px minimum in the REAL width (narrower than the viewport beside a side panel);
+  // min(100%, …) keeps one column inside a phone.
+  const grid = (list: CardEntry[]) => (
+    <ul className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,320px),1fr))] gap-4">
+      {list.map((a) => (
+        <li key={a.name}>
+          <AppCard entry={a} enabled={enabled} publicRef={publicRef} freeGb={freeGb} />
+        </li>
+      ))}
+    </ul>
+  );
 
   if (apps.length === 0) {
     return (
@@ -74,36 +99,39 @@ export default function AppsGrid({ apps, enabled, publicRef, freeGb = null }: { 
     );
   }
   return (
-    // Width-AWARE columns: fit as many cards as hold a ~320px minimum, dropping to fewer when the
-    // available space shrinks (the dashboard content area is narrower than the viewport when a side
-    // panel is open). `min(100%, …)` keeps a single column from overflowing on a phone. This replaces
-    // fixed sm/lg breakpoints, which ignored the real container width and kept cropping card text.
-    <div className="flex flex-col gap-4">
-      <div className="relative max-w-sm">
-        <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" aria-hidden />
-        <Input
-          type="search"
-          value={q}
-          onChange={(e) => setQ(e.target.value)}
-          placeholder={`Search ${apps.length} apps`}
-          aria-label="Search apps"
-          className="pl-9"
-        />
+    <section ref={ref} onClickCapture={saveScroll} className="flex flex-col gap-4" data-testid="catalog-apps">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h2 className="text-[17px] font-semibold">{needle ? "Apps" : "Popular apps"}</h2>
+        <div className="relative w-full sm:max-w-sm">
+          <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" aria-hidden />
+          <Input
+            type="search"
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
+            placeholder={`Search ${apps.length} apps`}
+            aria-label="Search apps"
+            className="pl-9"
+          />
+        </div>
       </div>
-      {shown.length === 0 && (
-        <p className="text-sm text-muted-foreground">No app matches “{q.trim()}”.</p>
+      {needle ? (
+        found.length ? grid(found) : <p className="text-sm text-muted-foreground">No app matches “{q.trim()}”.</p>
+      ) : (
+        <>
+          {grid(top)}
+          {rest.length > 0 &&
+            (open ? (
+              <>
+                <h2 className="mt-4 text-[17px] font-semibold">More apps</h2>
+                {grid(rest)}
+              </>
+            ) : (
+              <Button variant="outline" className="w-full sm:w-fit" onClick={showAll}>
+                Show {rest.length} more apps <ChevronDown className="size-4" />
+              </Button>
+            ))}
+        </>
       )}
-      <ul
-        ref={ref}
-        onClickCapture={saveScroll}
-        className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,320px),1fr))] gap-4"
-      >
-        {shown.map((a) => (
-          <li key={a.name}>
-            <AppCard entry={a} enabled={enabled} variant="app" publicRef={publicRef} freeGb={freeGb} />
-          </li>
-        ))}
-      </ul>
-    </div>
+    </section>
   );
 }

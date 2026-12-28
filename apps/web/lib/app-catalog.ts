@@ -19,13 +19,20 @@ export const HIDDEN_APPS = new Set([
   "outline",
 ]);
 
+/** "Popular apps" on Create a pod: the apps most people started in the 30 days to 2026-12-28.
+ * ponytail: a hand-kept list; count pod_events instead if it goes stale often. */
+export const POPULAR_APPS = ["uptime-kuma", "stirling-pdf", "open-webui", "umami", "openclaw", "gitea"];
+
 /** Catalog wording that differs from an env's manifest title (create-wizard-v1). The manifest title stays
  * (pod cards show it as the pod's type); the catalog, the create screen and the default pod name use this. */
-const CATALOG_COPY: Record<string, { title?: string; description?: string; podName?: string }> = {
-  "nextjs-starter": { title: "Start from scratch", description: "A new web app for Claude to build", podName: "my web app" },
-  "public-project": { podName: "my project" },
-  "byo-project": { podName: "my project" },
+const CATALOG_COPY: Record<string, { title?: string; description?: string; podName?: string; short?: string }> = {
+  "nextjs-starter": { title: "Start from scratch", description: "A new web app for Claude to build", podName: "my web app", short: "A new web app for Claude to build" },
+  "public-project": { podName: "my project", short: "Paste a link, no account needed" },
+  "byo-project": { podName: "my project", short: "Bring a repo from your GitHub" },
 };
+
+/** One short line for a workspace's row on Create a pod. */
+export const catalogShort = (e: { name: string; description?: string }): string => CATALOG_COPY[e.name]?.short ?? e.description ?? "";
 
 /** An env's catalog title, description and default pod name. */
 export function catalogCopy(e: { name: string; title: string; description?: string }): { title: string; description: string; podName: string } {

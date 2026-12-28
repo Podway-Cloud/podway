@@ -6,50 +6,51 @@ test.describe("dashboard shell + cards", () => {
     await login(page, "approved");
     await page.goto("/dashboard/create?all=1"); // the full catalog (a 0-pod user sees the first-pod screen)
     await expect(page.locator('[data-testid=env-gallery]')).toBeVisible();
-    // Workspaces is the default tab, so a workspace launch is visible up front.
-    await expect(page.getByRole("tab", { name: "Workspaces" })).toHaveAttribute(
-      "aria-selected",
-      "true",
-    );
-    // The whole card is the launch target now (no button); its overlay link is aria-labelled "Launch <title>".
-    await expect(page.getByRole("link", { name: /^Launch / }).first()).toBeVisible();
-    // Playbooks are hidden for now — only Workspaces + Apps show.
-    await expect(page.getByRole("tab", { name: "Playbooks" })).toHaveCount(0);
-    // Switching to Apps reveals an app launch.
-    await page.getByRole("tab", { name: "Apps" }).click();
-    await expect(page.getByRole("link", { name: /^Launch / }).first()).toBeVisible();
+    // Design B (owner, 2026-12-28): no tabs; popular apps first, then the workspaces, on one page.
+    await expect(page.getByRole("tab")).toHaveCount(0);
+    await expect(page.getByRole("heading", { name: "Popular apps" })).toBeVisible();
+    await expect(page.getByTestId("catalog-apps").getByRole("link", { name: /^Launch / })).toHaveCount(6);
+    await expect(page.locator("#workspaces").getByRole("link", { name: "Launch Your own project" })).toHaveAttribute("href", "/dashboard/pods/new?env=byo-project");
+    const y = async (n: string) => (await page.getByRole("heading", { name: n }).boundingBox())!.y;
+    expect(await y("Popular apps")).toBeLessThan(await y("Or start a workspace"));
+    // On a phone the workspaces are below six cards: the intro link jumps to them.
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(page.locator("#workspaces")).not.toBeInViewport();
+    await page.getByRole("link", { name: "start a workspace" }).click();
+    await expect(page.locator("#workspaces")).toBeInViewport();
   });
 
-  // 23 rage-clicks on "Apps" in 14 days (2026-12-23): the tab waited for the server to render the page again.
-  test("the Apps tab opens at once, with no server round trip, and Back returns to it", async ({ page }) => {
+  // 23 rage-clicks on "Apps" in 14 days (2026-12-23): the list waited for the server to render the page again.
+  test("the other apps open at once, with no server round trip, and Back finds the list open", async ({ page }) => {
     await login(page, "approved");
     await page.goto("/dashboard/create?all=1");
-    const apps = page.getByRole("tab", { name: "Apps" });
-    await waitForHydrated(apps);
-    // A server that never answers: the tab must not need it.
+    const more = page.getByRole("button", { name: /^Show \d+ more apps$/ });
+    const cards = page.getByTestId("catalog-apps").getByRole("link", { name: /^Launch / });
+    await waitForHydrated(more);
+    // The search finds an app that is not among the popular ones, before the list is open.
+    await page.getByRole("searchbox", { name: "Search apps" }).fill("wallabag");
+    await expect(cards).toHaveCount(1);
+    await page.getByRole("searchbox", { name: "Search apps" }).fill("");
+    // A server that never answers: opening the list must not need it.
     const blocked: string[] = [];
     const isCreate = (u: URL) => u.pathname === "/dashboard/create";
     await page.route(isCreate, (r) => void blocked.push(r.request().url()));
-    await apps.click();
-    await expect(page.getByRole("searchbox", { name: "Search apps" })).toBeVisible({ timeout: 2_000 });
+    await more.click();
+    await expect(page.getByRole("heading", { name: "More apps" })).toBeVisible({ timeout: 2_000 });
+    expect(await cards.count()).toBeGreaterThan(30);
     await expect(page).toHaveURL(/\?all=1&tab=apps$/);
-    await page.getByRole("tab", { name: "Workspaces" }).click();
-    await expect(page.getByRole("link", { name: /^Launch / }).first()).toBeVisible({ timeout: 2_000 });
-    await expect(page).toHaveURL(/\?all=1$/);
-    await apps.click();
     expect(blocked).toEqual([]);
     await page.unroute(isCreate);
 
-    await page.getByRole("link", { name: /^Launch / }).first().click();
-    await expect(page).toHaveURL(/\/dashboard\/pods\/new\?env=/);
+    await page.getByRole("link", { name: "Launch wallabag" }).click();
+    await expect(page).toHaveURL(/\/dashboard\/pods\/new\?env=wallabag/);
     await page.goBack();
-    await expect(apps).toHaveAttribute("aria-selected", "true");
+    await expect(page.getByRole("link", { name: "Launch wallabag" })).toBeInViewport();
   });
 
   test("clicking an app's NAME launches it; only the arrow opens the app's site", async ({ page }) => {
     await login(page, "approved");
     await page.goto("/dashboard/create?all=1"); // the full catalog (a 0-pod user sees the first-pod screen)
-    await page.getByRole("tab", { name: "Apps" }).click();
     const card = page.locator("div.group", { has: page.getByRole("link", { name: /website$/ }) }).first();
     await expect(card.getByRole("link", { name: /website$/ })).toHaveAttribute("target", "_blank");
     // A real click on the name's first letters (the launch overlay is meant to sit on top of it).

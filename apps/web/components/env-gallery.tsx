@@ -1,5 +1,5 @@
 import { listEnvironments } from "@/lib/environments";
-import { HIDDEN_APPS, catalogCopy } from "@/lib/app-catalog";
+import { HIDDEN_APPS, POPULAR_APPS, catalogCopy, catalogShort } from "@/lib/app-catalog";
 import { fetchRepoMeta } from "@/lib/github-stars";
 import { isProvisioningEnabled } from "@/lib/pod-service";
 import { editionOss, getCurrentUser } from "@/lib/session";
@@ -8,13 +8,14 @@ import { stripeConfigured } from "@podway/control-plane";
 import { noCardRamGb } from "@podway/shared/tiers";
 import { getBillingSummary } from "@/lib/billing-actions";
 import { accountRamCapGb, freePodTaken } from "@/lib/account-limits";
-import EnvTabs from "@/components/env-tabs";
+import WorkspaceRow from "@/components/workspace-row";
 import AppsGrid from "@/components/apps-grid";
 import AppCard, { type CardEntry } from "@/components/app-card";
 
 /**
- * The environments marketplace, split into two TABS (Workspaces default, Apps).
- * - Workspaces (kind: workspace) — open-ended coding envs, ordered A–Z with a curated lead.
+ * The environments marketplace on ONE page (design B, owner 2026-12-28; it was two tabs, and most visitors
+ * had to find "Apps" first): search + popular apps, a button for all the others, then the workspaces.
+ * - Workspaces (kind: workspace) — open-ended coding envs in one row, ordered A–Z with a curated lead.
  * - Apps (kind: app) — self-hosted OSS apps; fetched with GitHub meta, SORTED BY STARS, tag-filterable.
  * Cards are the presentational client `AppCard`; the star/date meta is fetched here (cached 6h) so the
  * client can sort + filter without a round-trip. (docs/plans/app-catalog/…)
@@ -45,17 +46,17 @@ export async function freeViewerGb(publicRef?: string): Promise<number | null> {
   return Math.max(0, cap - used);
 }
 
-export default async function EnvGallery({ publicRef }: { publicRef?: string } = {}) {
+export default async function EnvGallery({ publicRef, workspacesFirst = false }: { publicRef?: string; workspacesFirst?: boolean } = {}) {
   const all = await listEnvironments();
   const freeGb = await freeViewerGb(publicRef);
   const enabled = isProvisioningEnabled();
   const showApps = !editionOss();
 
   // Workspaces: A–Z with the curated lead; no GitHub meta.
-  const workspaces: CardEntry[] = all
+  const workspaces = all
     .filter((e) => e.kind === "workspace")
     .sort((a, b) => featureRank(a.name) - featureRank(b.name) || a.name.localeCompare(b.name))
-    .map((e) => ({ ...e, ...catalogCopy(e), stars: null, updatedAt: null }));
+    .map((e) => ({ name: e.name, title: catalogCopy(e).title, short: catalogShort(e) }));
 
   // Apps: fetch GitHub meta in parallel (cached 6h; stars still shown on the card), then sort
   // ALPHABETICALLY by display title (case-insensitive) — owner preference over stars-desc.
@@ -70,22 +71,27 @@ export default async function EnvGallery({ publicRef }: { publicRef?: string } =
     )
   ).sort((a, b) => a.title.localeCompare(b.title, undefined, { sensitivity: "base" }));
 
+  const workspaceSection = (
+    <section key="workspaces" id="workspaces" className="flex scroll-mt-20 flex-col gap-3">
+      <h2 className="text-[17px] font-semibold">{showApps && !workspacesFirst ? "Or start a workspace" : "Start a workspace"}</h2>
+      {workspaces.length === 0 ? (
+        <p className="text-sm text-muted-foreground">No workspaces available yet.</p>
+      ) : (
+        <ul className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          {workspaces.map((w) => (
+            <li key={w.name}>
+              <WorkspaceRow entry={w} enabled={enabled} publicRef={publicRef} />
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+  const appSection = showApps && <AppsGrid key="apps" apps={apps} popular={POPULAR_APPS} enabled={enabled} publicRef={publicRef} freeGb={freeGb} />;
+
   return (
-    <EnvTabs
-      workspaces={
-        workspaces.length === 0 ? (
-          <p className="text-sm text-muted-foreground">No workspaces available yet.</p>
-        ) : (
-          <ul className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            {workspaces.map((w) => (
-              <li key={w.name}>
-                <AppCard entry={w} enabled={enabled} variant="workspace" publicRef={publicRef} />
-              </li>
-            ))}
-          </ul>
-        )
-      }
-      apps={showApps ? <AppsGrid apps={apps} enabled={enabled} publicRef={publicRef} freeGb={freeGb} /> : undefined}
-    />
+    <div className="flex flex-col gap-9" data-testid="env-gallery">
+      {workspacesFirst ? [workspaceSection, appSection] : [appSection, workspaceSection]}
+    </div>
   );
 }

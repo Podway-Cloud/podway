@@ -59,7 +59,7 @@ export default async function FirstPodPicker() {
               <ul className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 {apps.map((a) => (
                   <li key={a.name} data-choice="app" data-env={a.name}>
-                    <AppCard entry={a} enabled={enabled} variant="app" freeGb={freeGb} />
+                    <AppCard entry={a} enabled={enabled} freeGb={freeGb} />
                   </li>
                 ))}
               </ul>

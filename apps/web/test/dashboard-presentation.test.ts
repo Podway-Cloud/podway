@@ -14,7 +14,7 @@ describe("dashboard presentation contract", () => {
     // copy and has already been reworded once (playbooks -> self-hosted apps); matching the full
     // sentence made this suite go red for a deliberate copy change that broke no contract. What the
     // test actually guards is below: an intro exists, and it promises nothing about setup.
-    expect(page).toContain('intro="Start an open-ended workspace for ongoing development,');
+    expect(page).toContain("Pick a ready-made app, or");
     expect(page).not.toContain("agent already signed in");
     expect(page).not.toContain("preview URL live");
   });
