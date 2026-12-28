@@ -612,6 +612,20 @@ if [ -f "$SPEC" ] && [ -x /usr/local/bin/podway-egress ]; then
   fi
 fi
 
+# ---- App containers never reach the pod-agent (EVERY boot) ----
+# The pod-agent (:8080) trusts who can reach it: the gateway checks the owner first. A container on this pod
+# could reach it too, at the Docker bridge address, and it can open a terminal on the pod. Apps have no
+# reason to call it, and Hermes Agent runs commands a web page may have suggested (2026-12-28).
+# Containers calling each other on 8080 do not pass INPUT, so apps that use that port keep working.
+for ipt in iptables ip6tables; do
+  command -v "$ipt" >/dev/null 2>&1 || continue
+  for br in docker0 br-+; do
+    $ipt -C INPUT -i "$br" -p tcp --dport 8080 -j DROP 2>/dev/null ||
+      $ipt -I INPUT -i "$br" -p tcp --dport 8080 -j DROP 2>/dev/null ||
+      echo "podway: could not block $br from the pod-agent ($ipt)"
+  done
+done
+
 # Agent-led onboarding: the env's kickoff prompt travels as a FILE (never
 # shell-interpolated) — the boot command runs `claude "$(cat ~/.podway-kickoff)"`.
 if [ -f "$SPEC" ] && [ ! -f /home/dev/.podway-kickoff ]; then

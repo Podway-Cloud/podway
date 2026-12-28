@@ -72,4 +72,12 @@ export const APP_JOBS: Readonly<Record<string, AppJobs>> = {
     ],
     note: "This plan is only for your AI admin. Your assistant's own replies still use its model key.",
   },
+  "hermes-agent": {
+    jobs: [
+      { ask: "Hermes doesn't answer. Find out why and fix it.", give: NOTHING },
+      { ask: "Connect Hermes to my Telegram.", give: "A bot token from @BotFather and your numeric Telegram ID, added in the Secrets tab." },
+      { ask: "Check who can reach Hermes and tell me if anything is open.", give: NOTHING },
+    ],
+    note: "This plan is only for your AI admin. Hermes' own replies use its model key.",
+  },
 };

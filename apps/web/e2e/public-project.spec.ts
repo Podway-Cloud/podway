@@ -6,7 +6,7 @@ import { login } from "./helpers";
 test("the catalog offers 'Any public GitHub project', and its create step asks for a link", async ({ page }) => {
   await login(page, "approved");
   await page.goto("/dashboard/create?all=1"); // the full catalog (a 0-pod user sees the first-pod screen)
-  await expect(page.getByText("Your own project")).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByRole("link", { name: "Launch Your own project" })).toBeVisible({ timeout: 30_000 });
   await expect(page.getByText("Any public GitHub project")).toBeVisible();
   await expect(page.getByText("BYO Project")).toHaveCount(0);
   await expect(page.getByText("Repo orientation")).toHaveCount(0);

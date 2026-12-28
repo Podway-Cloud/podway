@@ -317,6 +317,42 @@ The env is offered in the catalog since its real-bot test on test:2 (2026-11-16)
 #### Scenario: A safe default is changed by hand
 - **WHEN** a setting such as the sandbox mode was loosened and `bin/configure.sh` runs again
 - **THEN** it is set back to the approved value
+### Requirement: Hermes Agent starts behind a password and inside its own container
+
+A new Hermes Agent pod (`environments/hermes-agent`, `nousresearch/hermes-agent`, MIT) SHALL run one
+container that serves Hermes' browser app on port 3000 behind a sign-in (user `admin`, the generated
+`ADMIN_PASSWORD` pod secret); compose refuses to start with an empty password, and the preview stays
+owner-only by default. Hermes runs commands, so the container SHALL get no Docker socket and no mount except
+`./data` (its settings, keys, chats and memory, snapshotted with the app stopped). No key is required to
+create the pod: with none, Hermes' own first screen asks for an AI provider. Telegram SHALL answer only the
+numeric `TELEGRAM_OWNER_ID`; without it the bot answers nobody and sends no pairing code
+(`unauthorized_dm_behavior: ignore`). An Anthropic key for Hermes has its own name
+(`HERMES_ANTHROPIC_API_KEY`), so the pod agent's key never reaches it.
+
+`bin/configure.sh` SHALL run before the first start and on "Restart app" after a key change. It writes only
+what Podway owns in `data/config.yaml` and keeps every other setting: the browser app's one accepted address
+(`webapp.public_url` = the preview, or `HERMES_PUBLIC_URL` in `.env` for a custom domain; with a wrong address
+the page never connects), the trusted preview path, the Telegram rule, and OpenRouter's automatic model only
+when that key is set and no model was chosen. Setup starts Hermes only after it succeeded.
+
+#### Scenario: A stranger opens the browser app
+- **WHEN** someone without the password opens the address or calls its API
+- **THEN** the page goes to the sign-in and the API answers 401
+
+#### Scenario: The owner chose a model in Hermes
+- **WHEN** a model is set in Hermes and `bin/configure.sh` runs again with `OPENROUTER_API_KEY`
+- **THEN** the owner's model and all other settings stay
+
+### Requirement: App containers cannot reach the pod-agent
+
+The pod-agent (port 8080) has no sign-in of its own; the gateway checks the owner before it forwards. So on
+every boot `init.sh` SHALL drop TCP 8080 that comes from a Docker bridge (`docker0`, `br-*`) to the pod
+itself. Containers that talk to each other on 8080 are not affected.
+
+#### Scenario: An app is tricked into calling the pod
+- **WHEN** a process in an app container calls port 8080 on the pod's bridge address
+- **THEN** the connection gets no answer, while the gateway still reaches the pod-agent
+
 ### Requirement: Open WebUI's admin exists before anyone can sign up
 
 Open WebUI makes the first person who signs up its admin, even with sign-up turned off. A new Open WebUI

@@ -1,0 +1,32 @@
+# Hermes Agent (https://github.com/NousResearch/hermes-agent, MIT) for an app-pod. One container runs the
+# agent, its chat-app gateway and the browser app ("Webapp"). State is ./data under ~/work, so it survives a
+# pod restart AND an image update. `restart: unless-stopped` brings it back on every boot.
+#
+# The agent runs its commands INSIDE this container. On purpose there is no Docker socket and no mount of
+# the pod's files: it can change its own container and ./data, not the pod.
+name: hermes-agent
+
+services:
+  hermes:
+    image: ${HERMES_IMAGE}
+    restart: unless-stopped
+    command: [ "gateway", "run" ]
+    # The pod preview forwards ONLY port 3000 → map the Webapp's 9120 onto it.
+    ports: [ "3000:9120" ]
+    environment:
+      HERMES_UID: "1000"
+      HERMES_GID: "1000"
+      # The browser app refuses to serve a public address without a sign-in; no password = the app must not start.
+      HERMES_DASHBOARD_BASIC_AUTH_USERNAME: admin
+      HERMES_DASHBOARD_BASIC_AUTH_PASSWORD: ${ADMIN_PASSWORD:?ADMIN_PASSWORD is not set}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      # Its own name on the pod, so the pod agent's ANTHROPIC_API_KEY never leaks in.
+      ANTHROPIC_API_KEY: ${HERMES_ANTHROPIC_API_KEY:-}
+      # Telegram answers only the owner's numeric ID. With no ID it answers nobody (bin/configure.sh).
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_ALLOWED_USERS: ${TELEGRAM_OWNER_ID:-}
+      TZ: ${HERMES_TZ:-UTC}
+    volumes: [ "./data:/opt/data" ]
+    cap_drop: [ NET_RAW, NET_ADMIN ]
+    security_opt: [ "no-new-privileges:true" ]

@@ -1,0 +1,12 @@
+# Hermes Agent per-app config for the shared app-admin engine (environments/_shared/app-admin).
+APP_PROJECT=hermes-agent
+APP_SERVICE=hermes
+APP_IMAGE_VAR=HERMES_IMAGE
+APP_HEALTH_URL=http://localhost:3000/api/status
+DB_TYPE=none
+# All state (settings, keys, chats, memory) is one bind mount, ./data. It holds live SQLite files, so the
+# engine stops the app for the few seconds it copies them.
+APP_DATA_DIRS="data"
+APP_SNAPSHOT_STOP=1
+# 42-63 s to healthy on an 8-core machine; a Small pod has 2 cores.
+APP_HEALTH_RETRIES=80
