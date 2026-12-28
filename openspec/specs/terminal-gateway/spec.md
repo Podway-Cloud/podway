@@ -167,6 +167,9 @@ pipe) closes, errors or resets before the exchange finishes, the gateway SHALL d
 at once. (Incident 2026-12-14: pod sockets left unread after the browser left held ~100 KB each in
 Recv-Q until TCP memory passed the kernel's pressure mark and every preview slowed to ~35 KB/s.)
 
+A browser that leaves before the pod is asked SHALL end the request there: the pod SHALL NOT be asked, and
+the gateway SHALL keep running.
+
 #### Scenario: Browser leaves mid-download
 
 - **WHEN** the client closes while the pod is still sending a response

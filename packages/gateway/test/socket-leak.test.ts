@@ -1,7 +1,7 @@
 import http from "node:http";
 import net from "node:net";
 import type { AddressInfo } from "node:net";
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import { PodService, InMemoryPodStore, type PodRecord } from "@podway/control-plane";
 import type { PodInfo, SandboxProvider } from "@podway/provider";
 import { GatewayServer } from "../src/server.js";
@@ -118,5 +118,36 @@ describe("preview proxy: one side gone ⇒ the other is destroyed", () => {
     await new Promise((r) => setTimeout(r, 100));
     c.resetAndDestroy(); // RST: the gateway sees an error, not a clean FIN
     expect(await within(upstreamClosed)).toBe("closed");
+  });
+
+  // Prod, 2026-12-28 04:36: pipeline() THROWS on a closed response, inside an http callback nobody catches,
+  // so one visitor who left as the pod answered stopped the gateway for everyone.
+  it("response already destroyed when the pod answers ⇒ no crash, upstream closed", async () => {
+    const errors: unknown[] = [];
+    const onError = (e: unknown) => errors.push(e);
+    const others = process.listeners("uncaughtException");
+    process.removeAllListeners("uncaughtException");
+    process.on("uncaughtException", onError);
+    try {
+      let res!: http.ServerResponse;
+      const listen = vi.spyOn(http, "createServer");
+      await startSlowApp("application/octet-stream");
+      await startGateway(false);
+      const gw = listen.mock.results.map((r) => r.value as http.Server).at(-1)!;
+      gw.prependListener("request", (_q, r) => (res = r));
+      // The moment between destroy() and its "close" event: destroyed, but the close handler has not run.
+      (app as http.Server).prependListener("request", () => Object.defineProperty(res, "destroyed", { value: true }));
+      const req = http.request({ host: "127.0.0.1", port: gwPort, path: "/", headers: { host: "shop-pod-0001.preview.test" } });
+      req.on("error", () => {});
+      req.end();
+      await upstreamGotRequest;
+      expect(await within(upstreamClosed)).toBe("closed");
+      expect(errors).toEqual([]);
+      req.destroy();
+    } finally {
+      process.off("uncaughtException", onError);
+      for (const l of others) process.on("uncaughtException", l);
+      vi.restoreAllMocks();
+    }
   });
 });

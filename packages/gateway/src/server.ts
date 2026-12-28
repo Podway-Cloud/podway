@@ -1291,10 +1291,15 @@ export class GatewayServer {
       Object.assign(upHeaders, forwardedHeaders(req), { host: target.host });
       if (badge) upHeaders["accept-encoding"] = "identity";
       const renew = await this.renewCookie(req.headers.cookie, slug);
+      // The browser left during the awaits above: its "close" is already past, so the listener below never
+      // fires, and the pod request would hang.
+      if (res.destroyed) return;
       const upstream = http.request(
         target,
         { method: req.method, headers: upHeaders },
         (pres) => {
+          // pipeline() THROWS on a destroyed response; uncaught here, it stopped the whole gateway (2026-12-28).
+          if (res.destroyed) return void pres.destroy();
           // Framing guards (X-Frame-Options / CSP frame-ancestors). The cockpit preview iframe on the app
           // origin is CROSS-ORIGIN to the pod, so an app that forbids framing (n8n sends SAMEORIGIN) shows
           // a black preview. On a PREVIEW host we therefore narrow the guard to "the app may frame this"
