@@ -38,7 +38,7 @@ test("Reveal shows it is loading and takes one press; a lost request says so", a
   await launchPod(page, "listmonk", { name: "NO-SESSION slow reveal" });
   const signIn = page.getByTestId("app-signin");
   await expect(signIn).toBeVisible({ timeout: 60_000 });
-  const reveal = signIn.getByRole("button", { name: "Reveal" });
+  const reveal = signIn.getByRole("button", { name: "Show password" });
   let mode: "drop" | "slow" = "drop";
   await page.route("**/dashboard/pods/**", async (r) => {
     if (r.request().method() !== "POST" || !(r.request().postData() ?? "").includes("ADMIN_PASSWORD")) return r.fallback();
@@ -51,6 +51,6 @@ test("Reveal shows it is loading and takes one press; a lost request says so", a
   mode = "slow";
   await reveal.click();
   await expect(reveal).toBeDisabled();
-  await expect(signIn.getByRole("button", { name: "Hide" })).toBeVisible({ timeout: 20_000 });
+  await expect(signIn.getByRole("button", { name: "Hide password" })).toBeVisible({ timeout: 20_000 });
   await expect(signIn.getByLabel("Sign-in password")).toHaveText(/^\S{8,}$/);
 });

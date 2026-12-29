@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { login, launchPod } from "./helpers";
+import { login, launchPod, scriptPodHealth } from "./helpers";
 
 async function dropPodSecret(slug: string, key: string): Promise<void> {
   const { Client } = await import("pg");
@@ -29,12 +29,18 @@ test.describe("app first, Claude optional", () => {
     await launchPod(page, "listmonk", { name: "NO-SESSION app first" });
 
     await expect(page.getByTestId("app-live")).toBeVisible({ timeout: 60_000 });
-    await expect(page.getByTestId("app-live").getByText(/Your listmonk is ready/)).toBeVisible();
+    await expect(page.getByTestId("app-live").getByText("listmonk is ready")).toBeVisible();
     await expect(page.getByRole("link", { name: /Open listmonk/ })).toHaveAttribute("target", "_blank");
     // No set-up wizard, no Connect step: the cockpit is open.
     await expect(page.getByTestId("setup-page")).toHaveCount(0);
+    // Two screens stand alone first; the tabs are one tap away.
+    await expect(page.getByRole("tab", { name: /settings/i })).toHaveCount(0);
+    await page.getByRole("button", { name: "Pod settings" }).click();
     await expect(page.getByRole("tab", { name: /settings/i })).toBeVisible();
 
+    const popup = page.waitForEvent("popup"); // the AI admin is offered after the first open
+    await page.getByRole("link", { name: /Open listmonk/ }).click();
+    await (await popup).close();
     const offer = page.getByTestId("ai-admin-card");
     await expect(offer.getByText("Your listmonk works the same without it.", { exact: false })).toBeVisible();
     await offer.getByRole("button", { name: /Connect Claude/ }).click();
@@ -55,21 +61,20 @@ test.describe("app first, Claude optional", () => {
   });
 
   // App funnel fixes (owner, 2026-11-17): the generated admin sign-in sits under "Open <App>".
-  test("an app pod with a generated admin shows who to sign in as, and Reveal shows the password", async ({ page }) => {
+  test("an app pod with a generated admin shows who to sign in as, and the eye shows the password", async ({ page }) => {
     test.setTimeout(150_000);
     await login(page, "approved");
     await launchPod(page, "listmonk", { name: "NO-SESSION signin line" });
     const signIn = page.getByTestId("app-signin");
     await expect(signIn).toBeVisible({ timeout: 60_000 });
     await expect(signIn).toContainText("Sign in as admin");
-    await expect(page.getByTestId("step-signin")).toContainText("Sign in as admin");
     const pw = signIn.getByLabel("Sign-in password");
     await expect(pw).toHaveText("••••••••••••");
-    await signIn.getByRole("button", { name: "Reveal" }).click();
+    await signIn.getByRole("button", { name: "Show password" }).click();
     // The generated value from the Secrets tab's own reveal action (owner-gated, audited).
     await expect(pw).not.toHaveText("••••••••••••");
     await expect(pw).toHaveText(/^\S{8,}$/);
-    await signIn.getByRole("button", { name: "Hide" }).click();
+    await signIn.getByRole("button", { name: "Hide password" }).click();
     await expect(pw).toHaveText("••••••••••••");
   });
 
@@ -83,7 +88,7 @@ test.describe("app first, Claude optional", () => {
     await dropPodSecret(slug, "ADMIN_PASSWORD"); // what a pod created before `generate: true` looks like
     await page.reload();
     await expect(page.getByTestId("app-live")).toBeVisible({ timeout: 60_000 });
-    await expect(page.getByTestId("step-signin")).toContainText("Create your admin account");
+    await expect(page.getByTestId("app-live")).toContainText("create your admin account");
     await expect(page.getByTestId("app-signin")).toHaveCount(0);
   });
 
@@ -121,52 +126,54 @@ test.describe("app first, Claude optional", () => {
   });
 });
 
-// First minute on an app pod (owner picked variant A, 2026-11-29): three checkable steps by default.
-test.describe("app pod first minute", () => {
-  test("a 3-step checklist; Open and Reveal tick their steps, a hand tick persists", async ({ page }) => {
-    test.setTimeout(150_000);
-    await login(page, "approved");
-    await launchPod(page, "listmonk", { name: "NO-SESSION first min" });
-    const steps = page.getByTestId("first-min-steps");
-    await expect(steps).toBeVisible({ timeout: 60_000 });
-    await expect(page.getByTestId("step-first")).toContainText("Add your mail settings");
-    await expect(page.getByTestId("already-running")).toContainText("Checked every 5 minutes");
-    // Variant A (2026-12-06): the AI admin's three jobs for listmonk, under the steps, before the quiet strip.
-    const ai = page.getByTestId("ai-admin-card");
-    await expect(ai).toContainText("Import my subscriber list and sort it into lists.");
-    await expect(ai).toContainText("You give it: your email service's SMTP login.");
-    await expect(ai).toContainText("Needs your own paid plan: Claude Pro or Max");
-    const [aiBox, stripBox] = [await ai.boundingBox(), await page.getByTestId("already-running").boundingBox()];
-    expect(aiBox!.y).toBeLessThan(stripBox!.y);
+// One screen, one job (owner, 2026-12-29): wait → open → use. Before, "Open" led to an error page during set-up.
+test.describe("app pod first minutes", () => {
+  test.use({ viewport: { width: 390, height: 844 } });
 
-    const box = (id: string) => page.getByTestId(`step-${id}`).getByRole("checkbox");
-    await expect(box("open")).not.toBeChecked();
+  test("wait: nothing to press; open: the sign-in and one button; use: the rest appears", async ({ page }) => {
+    test.setTimeout(180_000);
+    await login(page, "approved");
+    const slug = await launchPod(page, "listmonk", { name: "NO-SESSION first min" });
+    await expect(page.getByTestId("app-live")).toBeVisible({ timeout: 60_000 });
+    await scriptPodHealth(slug, { appListening: false });
+    await page.reload();
+    const waiting = page.getByTestId("app-waiting");
+    await expect(waiting).toContainText("Setting up listmonk", { timeout: 30_000 });
+    await expect(waiting).toContainText("You don't need to do anything.");
+    await expect(page.getByRole("link", { name: /Open listmonk/ })).toHaveCount(0);
+    await expect(page.getByTestId("app-signin")).toHaveCount(0);
+    await expect(page.getByTestId("ai-admin-card")).toHaveCount(0);
+    await expect(page.getByRole("tab")).toHaveCount(0);
+    await page.screenshot({ path: "test-results/shots/first-1-wait.png" });
+
+    await scriptPodHealth(slug, null); // the app answers: the page moves on by itself
+    const live = page.getByTestId("app-live");
+    await expect(live).toContainText("listmonk is ready", { timeout: 30_000 });
+    await expect(live).toContainText("Copy the password, then open the app and sign in.");
+    await expect(page.getByRole("checkbox")).toHaveCount(0);
+    await expect(page.getByTestId("ai-admin-card")).toHaveCount(0);
+    await expect(page.getByTestId("already-running")).toHaveCount(0);
+    await expect(page.getByRole("tab")).toHaveCount(0);
+    await page.screenshot({ path: "test-results/shots/first-2-open.png" });
+
+    await page.getByRole("button", { name: "Show password" }).click();
+    await expect(page.getByRole("button", { name: "Hide password" })).toBeVisible();
+    await page.screenshot({ path: "test-results/shots/first-2b-shown.png" });
     const popup = page.waitForEvent("popup");
     await page.getByRole("link", { name: /Open listmonk/ }).click();
     await (await popup).close();
-    await expect(box("open")).toBeChecked();
+    await expect(live).toContainText("listmonk is running");
+    await expect(page.getByRole("tab", { name: "Secrets" })).toBeVisible();
+    await expect(page.getByTestId("first-action")).toContainText("Add your mail settings");
+    const ai = page.getByTestId("ai-admin-card");
+    await expect(ai).toContainText("Import my subscriber list and sort it into lists.");
+    await expect(ai).toContainText("Needs your own paid plan: Claude Pro or Max");
+    await expect(page.getByTestId("already-running")).toContainText("Checked every 5 minutes");
+    await page.screenshot({ path: "test-results/shots/first-3-use.png", fullPage: true });
 
-    await page.getByTestId("app-signin").getByRole("button", { name: "Reveal" }).click();
-    await expect(box("signin")).toBeChecked();
-    await box("first").click();
-    await expect(page.getByRole("status").filter({ hasText: "All set" })).toBeVisible();
-
+    // Another device (no local mark) also gets the everyday view: the open is stored on the pod.
+    await page.evaluate(() => localStorage.clear());
     await page.reload();
-    for (const id of ["open", "signin", "first"]) await expect(box(id)).toBeChecked({ timeout: 60_000 });
-    await box("first").click(); // untick persists too
-    await page.reload();
-    await expect(box("first")).not.toBeChecked({ timeout: 60_000 });
-    await expect(box("open")).toBeChecked();
-  });
-
-  test("Uptime Kuma's third step is its own first action, and its AI admin jobs are app-specific", async ({ page }) => {
-    test.setTimeout(150_000);
-    await login(page, "approved");
-    await launchPod(page, "uptime-kuma", { name: "NO-SESSION first min kuma" });
-    await expect(page.getByTestId("step-first")).toContainText("Add your first monitor", { timeout: 60_000 });
-    await expect(page.getByTestId("step-signin")).toContainText("Sign in as admin");
-    await expect(page.getByTestId("already-running")).toContainText("Backed up every night");
-    await expect(page.getByTestId("ai-admin-card")).toContainText("Warn me 14 days before any site's certificate runs out.");
-    await expect(page.getByTestId("ai-admin-card")).not.toContainText("Backed up every night");
+    await expect(live).toContainText("listmonk is running", { timeout: 60_000 });
   });
 });

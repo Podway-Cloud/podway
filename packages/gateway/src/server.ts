@@ -1351,9 +1351,9 @@ export class GatewayServer {
       upstream.on("error", () => {
         this.sendPreviewError(req, res, {
           code: 503,
-          title: "Nothing serving the preview yet",
+          title: "Not ready yet",
           message:
-            "The pod is running, but no app is listening on :3000 — start your dev server and this page refreshes on its own.",
+            "The app in this pod doesn't answer yet. A new app can need a few minutes. This page opens it when it's ready. Building your own app? Start it on port 3000.",
           retryAfter: 5,
         });
       });

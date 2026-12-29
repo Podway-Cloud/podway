@@ -1,9 +1,8 @@
 "use client";
 
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useState } from "react";
 import { Activity, ArrowUpRight, Check, Copy, DatabaseBackup, Eye, EyeOff, Loader2, MessageSquareText, ShieldCheck, Sparkles } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
 import { AgentLogo } from "@/components/agent-logo";
 import { getPodAppListening, recordAppOpened, revealPodSecret } from "@/lib/actions";
 import { copyText } from "@/lib/clipboard";
@@ -43,7 +42,7 @@ function writeSeen(slug: string, s: Seen) {
 
 /**
  * The app's generated first sign-in, under "Open <App>": the user to sign in as and the password with
- * Reveal + Copy. The value comes from the Secrets tab's own owner-gated, audited action (each fetch logs
+ * an eye button + Copy. The value comes from the Secrets tab's own owner-gated, audited action (each fetch logs
  * `secret_revealed`) and lives only in memory.
  */
 function AppSignIn({ slug, signIn, onUsed }: { slug: string; signIn: { key: string; user: string | null }; onUsed?: () => void }) {
@@ -81,25 +80,27 @@ function AppSignIn({ slug, signIn, onUsed }: { slug: string; signIn: { key: stri
       </p>
       <div className="flex flex-wrap items-center gap-2">
         {/* ph-no-capture: once revealed this is the plain password — session replay never records it. */}
-        <code
-          aria-label={`Sign-in ${what}`}
-          className={`ph-no-capture min-w-0 flex-1 truncate rounded-md border border-border px-2.5 py-1.5 font-mono text-[13px] ${shown ? "select-all text-foreground" : "select-none bg-muted/40 text-muted-foreground"}`}
-        >
-          {shown && value !== null ? value : "••••••••••••"}
-        </code>
-        <Button
-          variant="outline"
-          size="sm"
-          disabled={loading}
-          aria-busy={loading}
-          onClick={async () => {
-            if (shown) return setShown(false);
-            if ((await fetchValue()) !== null) setShown(true);
-          }}
-        >
-          {loading ? <Loader2 className="size-3.5 animate-spin" /> : shown ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}
-          {shown ? "Hide" : "Reveal"}
-        </Button>
+        <div className={`flex min-h-9 min-w-0 flex-1 items-center rounded-md border border-border pr-1 ${shown ? "" : "bg-muted/40"}`}>
+          <code
+            aria-label={`Sign-in ${what}`}
+            className={`ph-no-capture min-w-0 flex-1 px-2.5 py-1.5 font-mono text-[13px] ${shown ? "select-all break-all text-foreground" : "select-none text-muted-foreground"}`}
+          >
+            {shown && value !== null ? value : "••••••••••••"}
+          </code>
+          <button
+            type="button"
+            aria-label={shown ? `Hide ${what}` : `Show ${what}`}
+            aria-busy={loading}
+            disabled={loading}
+            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-white/[0.06] hover:text-foreground"
+            onClick={async () => {
+              if (shown) return setShown(false);
+              if ((await fetchValue()) !== null) setShown(true);
+            }}
+          >
+            {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : shown ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+          </button>
+        </div>
         <Button
           variant="outline"
           size="sm"
@@ -124,6 +125,9 @@ export type AppGuide = { firstStep: { title: string; how: string } | null; jobs:
 
 // ponytail: per-browser ticks (localStorage), like the reminder flag above. A per-pod DB column if a
 // second device ever matters.
+/** The env's own set-up line in plain words: "Pulling hermes… 40s" → "downloading the app… 40s". */
+export const deployLine = (raw: string) => raw.replace(/^Pulling \S+?(…|\.\.\.|\s|$)/, "downloading the app…");
+
 const ticksKey = (slug: string) => `pw-first-min:${slug}`;
 function readTicks(slug: string): string[] {
   try {
@@ -260,9 +264,11 @@ function AiAdminCard({
 }
 
 /**
- * App-first landing: a cloud app pod opens on its RUNNING app as three checkable first steps (owner picked
- * first-minute variant A, 2026-11-29), then the optional AI admin's jobs for this app (variant A, 2026-12-06),
- * then what Podway already does for it as a quiet strip. The agent's sign-in is the same 2-step connect every other sign-in uses (`onConnect`).
+ * App-first landing: one screen, one job (owner, 2026-12-29; it replaced the 3-checkbox list of 2026-11-29, whose
+ * Open button led to an error page while the app was still being set up).
+ *   1. wait:  the app does not answer yet. Only what happens now; nothing to press.
+ *   2. open:  it answers. The sign-in and one button.
+ *   3. use:   opened once. The same button, then the optional AI admin and what Podway does for it.
  */
 export default function AppFirstLanding({
   slug,
@@ -278,7 +284,13 @@ export default function AppFirstLanding({
   autoUpdates = true,
   onConnectChatGpt,
   agentSignedIn = false,
+  openedBefore = false,
+  onOpened,
 }: {
+  /** The owner opened this app before, on any device. */
+  openedBefore?: boolean;
+  /** The app was opened: the page can show the rest. */
+  onOpened?: () => void;
   guide?: AppGuide | null;
   /** Claude or Codex is signed in on this pod: the AI admin card turns into "connected, ask it". */
   agentSignedIn?: boolean;
@@ -287,7 +299,7 @@ export default function AppFirstLanding({
   autoUpdates?: boolean;
   /** Connect Codex (a ChatGPT plan), when this pod can run it. */
   onConnectChatGpt?: () => void;
-  /** The pod is in its first minutes: the app's first open can be slow, so say so under Open. */
+  /** The pod is in its first minutes: an app that does not answer yet is being set up, not restarting. */
   firstStart?: boolean;
   slug: string;
   appTitle: string;
@@ -318,115 +330,97 @@ export default function AppFirstLanding({
         .then((v) => !stop && setAppUp(v))
         .catch(() => undefined);
     poll();
-    const t = setInterval(poll, 10_000);
+    const t = setInterval(poll, appUp ? 10_000 : 4_000); // quicker while someone waits for the button
     return () => {
       stop = true;
       clearInterval(t);
     };
-  }, [slug]);
-  const starting = appUp === false;
+  }, [slug, appUp]);
+  // The port can be open before the app answers behind it, so a running first set-up always counts as waiting.
+  const waiting = !!deploying || appUp === false || (appUp === null && firstStart);
+  const failed = !!deploying && /did not finish/i.test(deploying);
 
-  // First-minute ticks: set by the action itself (Open, Reveal/Copy) or by hand; kept per pod.
+  // "Opened" and "sign-in used", per pod per browser: moves to screen 3 at once, and analytics counts each once.
   const [ticks, setTicks] = useState<string[]>([]);
   useEffect(() => setTicks(readTicks(slug)), [slug]);
-  const tick = (id: string, on = true) =>
+  const tick = (id: string) =>
     setTicks((t) => {
-      const next = on ? [...new Set([...t, id])] : t.filter((x) => x !== id);
-      if (on && !t.includes(id)) track("first_min_step", { env, step: id });
+      if (t.includes(id)) return t;
+      track("first_min_step", { env, step: id });
+      const next = [...t, id];
       try {
         localStorage.setItem(ticksKey(slug), JSON.stringify(next));
       } catch {
-        /* private mode: ticks last for this visit */
+        /* private mode: kept for this visit */
       }
       return next;
     });
 
-  const openButton = (
-    <Button asChild className="w-full sm:w-fit">
-      <a
-        href={url}
-        target="_blank"
-        rel="noopener noreferrer"
-        onClick={() => {
-          track("app_opened", { env });
-          void recordAppOpened(slug).catch(() => undefined);
-          tick("open");
-        }}
-      >
-        Open {appTitle} <ArrowUpRight className="size-4" />
-      </a>
-    </Button>
-  );
-  const slowHint = firstStart && <p className="text-[12.5px] text-muted-foreground">First start can take up to a minute.</p>;
-  const signInBlock = signIn ? (
-    <AppSignIn slug={slug} signIn={signIn} onUsed={() => tick("signin")} />
-  ) : (
-    <p className="text-sm text-muted-foreground">{appTitle} asks you to create it on your first visit.</p>
-  );
-  const firstStep = guide?.firstStep ?? (signIn
-    ? { title: "Change the admin password", how: `In ${appTitle}'s own settings, after you sign in.` }
-    : { title: "Bookmark your link", how: "Only you can open it until you share it." });
-  const steps: { id: string; title: string; body: ReactNode }[] = [
-    { id: "open", title: `Open your ${appTitle}`, body: <div className="flex flex-col gap-1.5">{openButton}{slowHint}</div> },
-    { id: "signin", title: signIn ? `Sign in as ${signIn.user ?? "admin"}` : "Create your admin account", body: signInBlock },
-    { id: "first", title: firstStep.title, body: <p className="text-sm text-muted-foreground">{firstStep.how}</p> },
-  ];
-  const done = steps.filter((x) => ticks.includes(x.id)).length;
+  const opened = openedBefore || agentSignedIn || ticks.includes("open");
+  useEffect(() => {
+    if (opened) onOpened?.();
+  }, [opened, onOpened]);
+
+  if (waiting)
+    return (
+      <div className="flex flex-col gap-2 rounded-xl border border-border bg-card p-4" data-testid="app-waiting" role="status">
+        <h2 className="flex items-center gap-2 text-lg font-semibold">
+          {!failed && <Loader2 className="size-4 shrink-0 animate-spin text-muted-foreground" aria-hidden />}
+          {failed ? `${appTitle} is not set up yet` : firstStart || deploying ? `Setting up ${appTitle}` : `${appTitle} is starting`}
+        </h2>
+        {failed ? (
+          <p className="text-sm text-muted-foreground">{deploying}</p>
+        ) : (
+          <>
+            <p className="text-sm text-muted-foreground">
+              {firstStart || deploying ? "The first time can take a few minutes. " : ""}You don&apos;t need to do anything. The button to open it
+              appears here when it&apos;s ready.
+            </p>
+            {deploying && <p className="text-[12.5px] text-muted-foreground">Now: {deployLine(deploying)}</p>}
+          </>
+        )}
+      </div>
+    );
+
   return (
     <div className="flex flex-col gap-2.5">
-      <div className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4" data-testid="app-live">
-        {deploying ? (
-          <div>
-            <h2 className="text-lg font-semibold">Setting up your {appTitle}…</h2>
-            <p className="text-sm text-muted-foreground">{deploying}</p>
-          </div>
-        ) : (
-          <div>
-            {starting ? (
-              <p role="status" className="flex items-center gap-1.5 text-[12.5px] font-semibold text-muted-foreground">
-                <Loader2 className="size-3.5 shrink-0 animate-spin" aria-hidden /> Your app is starting…
-              </p>
-            ) : (
-              <p className="flex items-center gap-1.5 text-[12.5px] font-semibold text-success">
-                <span className="size-2 rounded-full bg-success" aria-hidden /> Running
-              </p>
-            )}
-            <h2 className="mt-1 text-lg font-semibold">Your {appTitle} is {starting ? "almost ready" : "ready"}</h2>
-            <p className="text-sm text-muted-foreground">Three steps to make it yours. It&apos;s private to you until you share it.</p>
-          </div>
+      <div className="flex flex-col gap-4 rounded-xl border border-border bg-card p-4" data-testid="app-live">
+        <div>
+          <h2 className="flex items-center gap-2 text-lg font-semibold">
+            <span className="size-2 shrink-0 rounded-full bg-success" aria-hidden />
+            {appTitle} is {opened ? "running" : "ready"}
+          </h2>
+          {!opened && (
+            <p className="mt-1 text-sm text-muted-foreground">
+              {signIn ? "Copy the password, then open the app and sign in." : "Open it and create your admin account."}
+            </p>
+          )}
+        </div>
+        {signIn && <AppSignIn slug={slug} signIn={signIn} onUsed={() => tick("signin")} />}
+        {/* The post-create walkthrough's first coach mark ("Open it in a new tab") points here. */}
+        <div data-tour="preview">
+          <Button asChild className="w-full sm:w-fit">
+            <a
+              href={url}
+              target="_blank"
+              rel="noopener noreferrer"
+              onClick={() => {
+                track("app_opened", { env });
+                void recordAppOpened(slug).catch(() => undefined);
+                tick("open");
+              }}
+            >
+              Open {appTitle} <ArrowUpRight className="size-4" />
+            </a>
+          </Button>
+        </div>
+        {opened && guide?.firstStep && (
+          <p data-testid="first-action" className="text-sm text-muted-foreground">
+            <span className="font-semibold text-foreground">{guide.firstStep.title}.</span> {guide.firstStep.how}
+          </p>
         )}
-        <ol data-testid="first-min-steps" className="flex flex-col">
-          {steps.map((x, i) => {
-            const on = ticks.includes(x.id);
-            return (
-              <li
-                key={x.id}
-                className="flex gap-3 border-t border-border/60 py-3.5 first:border-t-0"
-                data-testid={`step-${x.id}`}
-                // The post-create walkthrough's first coach mark ("Open it in a new tab") points here.
-                data-tour={x.id === "open" ? "preview" : undefined}
-              >
-                <Checkbox
-                  checked={on}
-                  onCheckedChange={(v) => tick(x.id, v === true)}
-                  aria-label={`${x.title}: done`}
-                  className="mt-0.5"
-                />
-                <div className="flex min-w-0 flex-1 flex-col gap-2">
-                  <p className={`text-sm font-semibold ${on ? "text-muted-foreground line-through" : ""}`}>
-                    {i + 1}. {x.title}
-                  </p>
-                  {x.body}
-                </div>
-              </li>
-            );
-          })}
-        </ol>
-        <p role="status" className="text-[12.5px] text-muted-foreground">
-          {done === steps.length ? `All set. Your ${appTitle} is yours.` : `${done} of ${steps.length} done`}
-        </p>
       </div>
-      {guide?.jobs && (
+      {opened && guide?.jobs && (
         <AiAdminCard
           env={env}
           appTitle={appTitle}
@@ -436,7 +430,7 @@ export default function AppFirstLanding({
           onConnectChatGpt={onConnectChatGpt}
         />
       )}
-      <AlreadyRunning watched={watched} autoUpdates={autoUpdates} className="rounded-xl border border-border/60 p-4" />
+      {opened && <AlreadyRunning watched={watched} autoUpdates={autoUpdates} className="rounded-xl border border-border/60 p-4" />}
     </div>
   );
 }

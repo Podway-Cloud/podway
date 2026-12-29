@@ -127,7 +127,9 @@ this cookie is first-party attribution set without the analytics cookie-consent 
 
 After a deep-link create, the user SHALL see a walkthrough of exactly two cards: Card A "your <app> is
 live" linking to the app's preview/open URL, and Card B "steer it from Claude" with an Open-in-Claude
-action plus a one-line prompt hint for the AI admin. No more than two cards in v1.
+action plus a one-line prompt hint for the AI admin. No more than two cards in v1. An app
+pod without a connected agent SHALL NOT get this walkthrough: its own first screens (dashboard spec) already say
+what to do (owner, 2026-12-29).
 
 #### Scenario: The two cards appear after create
 

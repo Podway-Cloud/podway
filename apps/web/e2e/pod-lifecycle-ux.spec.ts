@@ -81,16 +81,16 @@ test.describe("pod lifecycle UX (podway ops, 2026-11-23)", () => {
     await expect(page.getByTestId("app-live")).toBeVisible({ timeout: 30_000 });
   });
 
-  test("app pod: 'Your app is starting…', Restart app (confirmed, recorded), honest doctor line", async ({ page }) => {
+  test("app pod: the waiting screen, Restart app (confirmed, recorded), honest doctor line", async ({ page }) => {
     test.setTimeout(150_000);
     await login(page, "approved");
     const slug = await launchPod(page, "listmonk", { name: "NO-SESSION restart app" });
     await expect(page.getByTestId("app-live")).toBeVisible({ timeout: 60_000 });
     await scriptPodHealth(slug, { appListening: false });
     await page.reload();
-    await expect(page.getByRole("status").filter({ hasText: "Your app is starting…" })).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByTestId("app-waiting")).toContainText("Setting up listmonk", { timeout: 30_000 });
     await expect(page.getByText(/Nothing is serving the preview yet/)).toHaveCount(0);
-    await expect(page.getByText("First start can take up to a minute.")).toBeVisible();
+    await expect(page.getByRole("link", { name: /Open listmonk/ })).toHaveCount(0);
     await scriptPodHealth(slug, null);
 
     await page.goto(`/dashboard/pods/${slug}?tab=admin`);

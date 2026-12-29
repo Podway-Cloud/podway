@@ -182,7 +182,7 @@ function PreviewCard({
           feel laggy (owner report, 2026-09-01). On a PHONE an empty state is a short strip (h-28): a
           220px empty box pushed the tabs off a 664px screen (podway ops, iPhone 13, 2026-11-23). */}
       {firstStart && showPreview && (
-        <p className="px-3.5 pt-2 text-[12px] text-muted-foreground">First start can take up to a minute.</p>
+        <p className="px-3.5 pt-2 text-[12px] text-muted-foreground">The first start can take a few minutes.</p>
       )}
       {!running ? (
         <p className="flex h-28 items-center justify-center px-3.5 text-center text-[13px] text-muted-foreground sm:h-[280px]">

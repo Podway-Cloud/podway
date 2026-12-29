@@ -2847,7 +2847,7 @@ say a personal Claude Pro or Max account works right away, and link Anthropic's 
 On cloud, a pod from a `kind: app` environment SHALL have no Connect step (owner, 2026-11-10: users who
 came for an app left at the agent sign-in). Its step bar SHALL read Name it → Build → Ready; it SHALL stay
 on Build until the pod runs and then open the cockpit, not the set-up screens. While Claude was never
-signed in, the cockpit SHALL lead with the first-minute checklist (owner picked variant A, 2026-11-29; see
+signed in, the cockpit SHALL lead with its first screens (owner, 2026-12-29; see
 the scenario below), whose optional AI admin card's "Connect Claude…" opens the same 2-step Claude connect every
 sign-in uses. The Claude agent card SHALL read "Not connected · Optional"
 with a neutral dot, never a warning, and the header SHALL show no agent-activity chip next to the pod name. A login that existed and was lost keeps the normal reconnect state.
@@ -2876,14 +2876,19 @@ A "start from scratch" pod and self-host keep the Connect step.
 - **THEN** the landing SHALL NOT show the sign-in line (its Reveal could only fail) and step 2 reads "Create
   your admin account". The page reads only whether the secret is set, never its value
 
-#### Scenario: The first minute on a new app pod
+#### Scenario: The first screens of a new app pod: one screen, one job (owner, 2026-12-29)
 - **WHEN** the owner opens an app pod's cockpit and Claude was never signed in
-- **THEN** it SHALL show "Running", "Your <app> is ready" with three steps, each with a checkbox: 1 "Open your
-  <app>" (the Open button, which ticks it), 2 "Sign in as <user>" (the generated sign-in; Reveal or Copy
-  ticks it) or "Create your admin account", 3 the app's first in-app action (`lib/host-pages.ts`
-  `firstStep`, e.g. listmonk "Add your mail settings", Uptime Kuma "Add your first monitor"; otherwise
-  "Change the admin password" or "Bookmark your link"); ticks persist per pod per browser
-  (`localStorage pw-first-min:<slug>`). Under the steps, for an app with AI admin jobs (`lib/app-jobs.ts`:
+- **THEN** it SHALL show one of three screens:
+  1. **Wait** (the env's set-up still runs, or nothing listens on the app port): "Setting up <app>" ("<app> is
+     starting" after the pod's first 10 minutes), a spinner, "You don't need to do anything." and the set-up's own
+     progress line in plain words. No Open button, no sign-in, nothing to tick.
+  2. **Open** (the app answers, never opened): "<app> is ready", the generated sign-in (an eye button inside the password field, Copy) or "Open it and
+     create your admin account.", and one button "Open <app>".
+  3. **Use** (opened once on any device, the `app_opened` pod event): "<app> is running", the same sign-in and
+     button, the app's first in-app action (`lib/host-pages.ts` `firstStep`) if it has one, then the rest below.
+- **AND** in the pod's first 10 minutes, on screens 1 and 2 the tabs SHALL be hidden behind a quiet "Pod settings"
+  button (a `?tab=` link shows them at once), and no welcome tour covers these screens.
+- **AND** on screen 3, for an app with AI admin jobs (`lib/app-jobs.ts`:
   listmonk, Uptime Kuma, Ghost, Paperless-ngx, Actual Budget, Glance, changedetection.io, OpenClaw), a card
   "Your AI admin, for the jobs that take an evening" (owner picked variant A, 2026-12-06) SHALL list three
   quoted jobs, each with "You give it: …" (never a file upload: "paste it, or a share link"), then
@@ -2897,13 +2902,11 @@ A "start from scratch" pod and self-host keep the Connect step.
   nightly encrypted off-site backups (7 daily + 4 weekly), safe weekly updates with a restore point and
   rollback (only while Automatic app updates is on).
 
-#### Scenario: The first-minute view while the app is not answering yet
-- **WHEN** the app pod's cockpit shows the first-minute checklist and the pod reports nothing listening on
-  the app port (the same `getPodAppListening` probe the preview card uses, polled every 10 s)
-- **THEN** instead of "Running" it SHALL show a spinner status line (`role="status"`) "Your app is starting…"
-  and the heading "Your <app> is almost ready", keeping the three steps; once the app answers it SHALL
-  flip back to "Running" / "Your <app> is ready" without a reload. It SHALL NOT show the dev-server
-  advice "Nothing is serving the preview yet". Restart app stays on the Admin tab.
+#### Scenario: The app starts to answer while the owner waits
+- **WHEN** the waiting screen is open and the app answers (`getPodAppListening`, polled every 4 s while waiting, 10 s
+  after) and its set-up is done
+- **THEN** the page SHALL move to the next screen without a reload. A set-up that did not finish SHALL say so, with no
+  spinner. The screen SHALL NOT show dev-server advice.
 
 ### Requirement: The dashboard card of an app pod opens its app
 
@@ -3289,7 +3292,7 @@ From the podway ops pod's live lifecycle test (2026-11-23):
 - **Starting states.** While nothing answers on an app pod's port, the preview card SHALL say "Your app is
   starting…" with a spinner, not the dev-server advice. While a pod is `waking` (resuming), the cockpit
   SHALL be replaced by a full-page "Resuming…" state (the PodUpdating pattern), never the set-up wizard.
-  In an app pod's first 10 minutes, its Open link and preview SHALL say "First start can take up to a minute".
+  In an app pod's first 10 minutes, its Open link and preview SHALL say "The first start can take a few minutes".
 - **Phones.** On a phone an empty preview state is a short strip (not the 220 px frame height), and a
   `?tab=` link SHALL scroll the tab strip into view when it starts below the fold.
 - **Doctor.** The healthy doctor line SHALL say what is true about agents: "Pod healthy · no agent

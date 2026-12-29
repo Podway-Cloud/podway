@@ -2,7 +2,7 @@
 
 import { orgPlanRcOff, ORG_RC_ADMIN_URL } from "@/lib/agent-card-state";
 import { PodReportsList } from "@/components/pod-reports-list";
-import { useEffect, useMemo, useRef, useState, useTransition } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useTransition } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { PodLiveSignals } from "@podway/control-plane";
 import { apiGet } from "@/lib/api-fetch";
@@ -259,6 +259,8 @@ export interface PodCockpitProps {
   appSignIn?: { key: string; user: string | null } | null;
   /** The app's first in-app action + one AI-admin example (lib/host-pages), for the first-minute screen. */
   appGuide?: AppGuide | null;
+  /** The owner opened this app before (`app_opened` pod event). */
+  appOpened?: boolean;
   /** Self-host edition: the relay is a cloud-only concept (routes egress through the Podway gateway) —
    * hide it, and any other cloud-only cockpit surfaces. */
   oss?: boolean;
@@ -369,10 +371,11 @@ export default function PodCockpit(props: PodCockpitProps) {
     ] ?? "metrics";
   /** The tab strip, so switching can keep it in view (see selectTab). */
   const tabsRef = useRef<HTMLDivElement>(null);
-  const tabsSentinelRef = useRef<HTMLDivElement>(null);
+  // State, not a ref: the strip mounts later than the page (set-up, an app's first screens).
+  const [tabsSentinel, setTabsSentinel] = useState<HTMLDivElement | null>(null);
   const [tabsStuck, setTabsStuck] = useState(false);
   useEffect(() => {
-    const el = tabsSentinelRef.current;
+    const el = tabsSentinel;
     if (!el || typeof IntersectionObserver === "undefined") return;
     // CSS gives a sticky element no "am I stuck" signal, so a 1px sentinel just above it is the
     // reliable way to know. rootMargin pulls the top edge down past the mobile header, so "out of
@@ -383,8 +386,11 @@ export default function PodCockpit(props: PodCockpitProps) {
     });
     io.observe(el);
     return () => io.disconnect();
-  }, []);
+  }, [tabsSentinel]);
+  // A new app pod's first screens (wait, open) stand alone until the owner opens the app or asks for the settings.
+  const [showTabs, setShowTabs] = useState(!!props.appOpened || !!searchParams.get("tab"));
   function selectTab(next: string) {
+    setShowTabs(true);
     setActiveTab(next);
     const sp = new URLSearchParams(searchParams.toString());
     sp.set("tab", next);
@@ -752,7 +758,10 @@ export default function PodCockpit(props: PodCockpitProps) {
     appFirst && !isCodex && !props.authedAt && !sessionUrl && !claudeLive?.authed && !claudeLost && !!previewUrl;
   // Falls back to the normal coach-mark tour (rather than showing nothing) if this pod somehow
   // has no preview URL yet — Card A needs one to be honest.
-  const showDeeplinkWalkthrough = fromDeeplink && !onboarding && !deeplinkDone && !!previewUrl;
+  // Not on an app pod without an agent: its own first screens already say what to do, one step at a time.
+  const showDeeplinkWalkthrough = fromDeeplink && !onboarding && !deeplinkDone && !!previewUrl && !claudeOffer;
+  const showAllTabs = useCallback(() => setShowTabs(true), []);
+  const firstScreens = claudeOffer && appFirstStart && status === "running" && !showTabs;
   // The once-per-USER connect tour: shown at ready, before it's been seen/dismissed —
   // or on explicit replay. Once seen on any pod it never re-pops on a new one. Suppressed while
   // the deep-link walkthrough is showing (see above).
@@ -1764,6 +1773,8 @@ export default function PodCockpit(props: PodCockpitProps) {
               firstStart={appFirstStart}
               onConnect={() => setWiz("signin:claude-code")}
               guide={props.appGuide ?? null}
+              openedBefore={props.appOpened ?? false}
+              onOpened={showAllTabs}
               agentSignedIn={!!live?.agents?.some((a) => a.authed)}
               watched={appWatch}
               autoUpdates={appAutoUpdate}
@@ -1802,9 +1813,14 @@ export default function PodCockpit(props: PodCockpitProps) {
           creating or the user is signing the agent in, the guided setup above is the
           whole story — the tabs would just be noise (and half of them can't act on a
           pod that isn't up yet). */}
-      {!onboarding && (
+      {!onboarding && firstScreens && (
+        <Button variant="ghost" size="sm" className="self-center text-muted-foreground" onClick={showAllTabs}>
+          Pod settings
+        </Button>
+      )}
+      {!onboarding && !firstScreens && (
       <div ref={tabsRef} className="scroll-mt-[64px] md:scroll-mt-4">
-      <div ref={tabsSentinelRef} aria-hidden className="h-px" />
+      <div ref={setTabsSentinel} aria-hidden className="h-px" />
       <Tabs value={activeTab} onValueChange={selectTab}>
         {/* FULL-WIDTH sticky bar. Everything that must span the row — the solid background, the
             divider, the vertical spacing — lives HERE, not on TabsList (which is inline-flex/w-fit,
@@ -2571,7 +2587,6 @@ export default function PodCockpit(props: PodCockpitProps) {
       {showDeeplinkWalkthrough && previewUrl && (
         <DeeplinkWalkthrough
           appTitle={envTitle ?? environmentName}
-          claudeOptional={claudeOffer}
           onDone={dismissDeeplinkWalkthrough}
         />
       )}

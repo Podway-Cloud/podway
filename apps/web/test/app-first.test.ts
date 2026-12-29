@@ -53,6 +53,7 @@ describe("the AI admin card", () => {
         onConnectChatGpt: chatGpt ? () => undefined : undefined,
         guide: { firstStep: null, jobs: APP_JOBS[env] ?? null },
         agentSignedIn,
+        openedBefore: true,
       }),
     );
 
@@ -102,5 +103,13 @@ describe("the AI admin card", () => {
     expect(html).not.toContain("ai-admin-card");
     expect(html).not.toContain("Connect Claude");
     expect(html).toContain("Already running for you");
+  });
+});
+
+describe("deployLine", () => {
+  it("turns the image pull into plain words and leaves other lines alone", async () => {
+    const { deployLine } = await import("@/components/app-first-landing");
+    expect(deployLine("Pulling hermes… 40s")).toBe("downloading the app… 40s");
+    expect(deployLine("hermes is live")).toBe("hermes is live");
   });
 });

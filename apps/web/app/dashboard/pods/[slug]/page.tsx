@@ -317,6 +317,8 @@ export default async function PodCockpitPage({ params }: { params: Promise<{ slu
     appFirst && envDetail?.signIn
       ? appSignInFor(envDetail.signIn, await svc.listSecrets(user.id, pod.id).catch(() => []))
       : null;
+  // Opened once, on any device: the pod page moves on from "here is how to sign in" to its everyday view.
+  const appOpened = appFirst && (await new DrizzlePodStore(createAppDb()).listEvents(pod.id).catch(() => [])).some((e) => e.type === "app_opened");
   const hostApp = appFirst ? HOST_APPS.find((a) => a.slug === pod.environmentName) : undefined;
   const podAgents: string[] = pod.agents?.length ? pod.agents : [agent];
   const addableAgents: string[] = (envDetail?.agentIds ?? []).filter((a) => !podAgents.includes(a));
@@ -434,6 +436,7 @@ export default async function PodCockpitPage({ params }: { params: Promise<{ slu
         }
         appFirst={appFirst}
         appSignIn={appSignIn}
+        appOpened={appOpened}
         appGuide={appFirst ? { firstStep: hostApp?.firstStep ?? null, jobs: APP_JOBS[pod.environmentName] ?? null } : null}
         initialStep={deriveSetupStep({ ...pod, agent, appFirst })}
       />
