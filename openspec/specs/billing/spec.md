@@ -391,6 +391,14 @@ atomically so a double click creates one pod, a failed launch reopens the hold, 
 is not scored again. The action is `requireAdmin`-gated. Calibrated on prod 13–20 Dec 2026: all 37 farm
 accounts held, 20 of 426 other no-card sign-ups (4.7%) would have been.
 
+An account an admin denied SHALL also not start a suspended pod again: Resume answers that we stopped the
+account's pods and that the files are kept (2026-12-29: a suspended crypto miner pressed Resume and mined for a
+day). Self-host has no such mark.
+
+#### Scenario: A denied account presses Resume
+- **WHEN** an owner whose account has a `denied` hold resumes a suspended pod
+- **THEN** the pod stays suspended and the owner sees the support address
+
 #### Scenario: A farm-like account
 - **WHEN** a no-card account named `emmawhite998` on proton.me, with a 6-week-old GitHub login and 0 followers, creates an Open WebUI pod
 - **THEN** no pod is created, it sees the held message, and ops gets one alert with an admin link

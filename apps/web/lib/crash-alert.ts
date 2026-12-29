@@ -46,7 +46,7 @@ const NOT_A_CRASH = [/Failed to find Server Action/i, /router state header was s
  * them, and a multipart POST makes Next parse the body as a no-JS form action — a broken scanner body then
  * throws "Failed to parse body as FormData" (/HM/M_Main/AjaxUpload.aspx, 2026-11-07). The app has no route
  * with a file extension like these, so any error there is the scanner's, never a crash of ours. */
-const SCANNER_PATH = /(\.(aspx?|ashx|php\d?|jsp|cgi|pl|env|ini|bak|sql)(\?|$))|(^|\/)(wp-[^/]*|cgi-bin|\.git|\.env)(\/|$)|^\/RSC\//i;
+const SCANNER_PATH = /(\.(aspx?|ashx|php\d?|jsp|cgi|pl|env|ini|bak|sql)([/?]|$))|(^|\/)(php-?info|_profiler|wp-[^/]*|cgi-bin|\.git|\.env)(\/|$)|^\/RSC\//i;
 
 export async function reportCrash(input: CrashInput): Promise<void> {
   try {

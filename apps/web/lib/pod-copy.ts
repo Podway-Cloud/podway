@@ -32,6 +32,9 @@ export const FREE_POD_TAKEN = "Your free pod is in use. Add a card to create mor
 export const FREE_POD_NETWORK_TAKEN =
   "One free pod per person during early access. This device or network already has one. Contact support if this is a mistake.";
 /** A relay/disposable email or a GitHub login < 7 days old gets no free pod (lib/free-pod-network.ts). */
+/** An account an admin denied presses Resume (accountDenied in lib/free-pod-risk.ts). */
+export const ACCOUNT_RESUME_BLOCKED = "We stopped this account's pods. Your files are kept. Write to support@podway.io.";
+
 /** A free pod whose risk score reached the threshold waits for an admin (lib/free-pod-risk.ts). No card wording. */
 export const FREE_POD_HELD =
   "We're checking new accounts by hand right now. Your pod will start once we've had a look — usually within a few hours.";

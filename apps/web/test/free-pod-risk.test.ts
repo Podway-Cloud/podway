@@ -157,5 +157,7 @@ describe("freePodHold + admin decision", () => {
     expect(await admin.decideFreePodHold(hold!.id, false)).toEqual({ ok: true });
     expect(launchPod).not.toHaveBeenCalled();
     expect(await risk.freePodHold({ id: "farm", email: FARM.email }, "open-webui", {}, "203.0.113.7")).toBe("denied");
+    expect(await risk.accountDenied("farm")).toBe(true);
+    expect(await risk.accountDenied("admin")).toBe(false);
   }, 60_000);
 });

@@ -16,9 +16,9 @@ import { parseGithubRepo } from "./github-link";
 import { syncOwnerBilling } from "./billing-sync";
 import { DEFAULT_POD_SIZE, maxSize, type PodSize } from "@podway/shared/tiers";
 import { accountRamCapGb, freePodTaken } from "@/lib/account-limits";
-import { FREE_POD_ACCOUNT_BLOCKED, FREE_POD_HELD, FREE_POD_NETWORK_TAKEN, FREE_POD_TAKEN } from "@/lib/pod-copy";
+import { ACCOUNT_RESUME_BLOCKED, FREE_POD_ACCOUNT_BLOCKED, FREE_POD_HELD, FREE_POD_NETWORK_TAKEN, FREE_POD_TAKEN } from "@/lib/pod-copy";
 import { DEVICE_COOKIE, DEVICE_COOKIE_MAX_AGE, freePodNetwork, recordFreePodNetwork } from "@/lib/free-pod-network";
-import { freePodHold } from "@/lib/free-pod-risk";
+import { accountDenied, freePodHold } from "@/lib/free-pod-risk";
 import { clientIp } from "@/lib/rate-limit";
 import { getConnectionToken } from "./github-connect";
 import { kickoffBrief } from "./landing-agreement";
@@ -805,6 +805,7 @@ export async function renamePod(slug: string, name: string): Promise<ActionResul
 
 export async function wakePod(slug: string): Promise<ActionResult> {
   const user = await requireUser();
+  if (!editionOss() && (await accountDenied(user.id))) return { error: ACCOUNT_RESUME_BLOCKED };
   try {
     await getPodService().wake(user.id, slug, {
       ramCap: await accountRamCapGb(user.id, user.email),

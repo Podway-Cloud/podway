@@ -102,6 +102,14 @@ export function riskScore(i: RiskInput): { score: number; signals: Partial<Recor
   return { score, signals, held: score >= RISK_THRESHOLD };
 }
 
+/** An admin denied this account. It gets no free pod, and it can't start a suspended pod again (2026-12-29: a
+ * suspended crypto miner pressed Resume and mined for a day). */
+export async function accountDenied(userId: string): Promise<boolean> {
+  const [row] = await createAppDb().select({ id: freePodHolds.id }).from(freePodHolds)
+    .where(and(eq(freePodHolds.userId, userId), eq(freePodHolds.status, "denied"))).limit(1);
+  return !!row;
+}
+
 /** The launch request a held pod keeps, to create it on approval. Never secrets, an API key or a repo token. */
 export type HeldConfig = { name?: string; size?: string; agents?: string[]; lifecycle?: string; ref?: string };
 

@@ -28,6 +28,9 @@ describe("crash alerts skip what is not a crash", () => {
     await reportCrash({ message: "Error: boom", path: "/.env", digest: "x2" });
     // 2026-11-11: bots POST multipart to random /RSC/<id>.txt paths (not a podway route).
     await reportCrash({ message: "Failed to parse body as FormData.", path: "/RSC/s0l9ect437htmqp.txt", digest: "5db72481f74374b1" });
+    // 2026-12-29: a scan POSTed large bodies to phpinfo paths and each one paged as a crash.
+    for (const path of ["/index.php/phpinfo", "/frontend_dev.php/$", "/php-info", "/phpinfo", "/_profiler/phpinfo"])
+      await reportCrash({ message: "Body exceeded 1 MB limit.", path, digest: path });
     expect(notifyOps).not.toHaveBeenCalled();
   });
 
