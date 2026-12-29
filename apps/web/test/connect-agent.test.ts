@@ -18,19 +18,19 @@ const claude = (over: Record<string, unknown> = {}) =>
   );
 
 // Two steps in place (owner-approved redesign, 2026-11-10): "Sign in with Claude ↗", then once that was
-// tapped, "Paste your code" with a Paste button and a typed fallback.
+// tapped, "Paste the code from Claude" with a Paste button and a typed fallback.
 describe("ConnectAgent (Claude)", () => {
   it("step 1: one Sign in button to the link, three short lines, the plan, and the Team help", () => {
     const html = claude();
-    for (const t of ["Step 1 of 2", "Connect Claude", "Uses your Claude", "Pro or Max", "Sign in with Claude",
-      "Sign in and tap Authorize", "Copy the code Claude shows", "Come back to this tab", "Other ways to connect", "Claude Team / Enterprise"])
+    for (const t of ["Step 1 of 2", "Connect Claude", "Ask in plain words, and Claude does the work on your pod. You need a Claude", "Pro or Max", "Sign in with Claude",
+      "Sign in and tap Authorize", "Copy the code Claude shows", "Come back to this tab and paste it", "Other ways to connect", "Claude Team / Enterprise"])
       expect(html).toContain(t);
     expect(html).toContain('href="https://claude.ai/oauth?x=1"');
-    expect(html).not.toContain("Paste your code");
+    expect(html).not.toContain("Paste the code from Claude");
   });
   it("step 2 replaces step 1 once the link was opened: title, typed fallback, and Open Claude again", () => {
     const html = claude({ linkOpened: true });
-    for (const t of ["Step 2 of 2", "Paste your code", "Copied the code on claude.ai? Tap Paste.", "Paste the code here", "No code yet? Open Claude again"])
+    for (const t of ["Step 2 of 2", "Paste the code from Claude", "Claude shows the code after you tap Authorize. Copy it, then paste it here.", "Paste the code here", "No code yet? Open Claude again"])
       expect(html).toContain(t);
     expect(html).not.toContain("Sign in with Claude");
     // The small Connect button appears only once something is typed.
@@ -42,6 +42,8 @@ describe("ConnectAgent (Claude)", () => {
     expect(html).toContain("Sign in to Claude again");
     expect(html).not.toContain("Step 1 of 2");
     expect(html).toContain("All running tasks are interrupted");
+    expect(html).toContain("Uses your Claude");
+    expect(html).not.toContain("Ask in plain words");
     expect(claude({ context: "reconnect", linkOpened: true })).not.toContain("Step 2 of 2");
   });
   it("a code that never reached the pod says why and what to do — never silent (Android, 2026-10-15)", () => {

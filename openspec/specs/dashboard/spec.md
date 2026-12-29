@@ -2791,12 +2791,13 @@ cleared. The dashboard card and the admin page SHALL show such a pod as "not con
 Every Claude sign-in SHALL render one component (`ConnectAgent`): the set-up page, the sign-in / reconnect
 wizard (agent-card Reconnect, Sign in again, expired or needs-login). It renders its
 own title. Step 1: eyebrow "Step 1 of 2" on set-up (none on a reconnect), title "Connect Claude" (reconnect:
-"Sign in to Claude again"), "Uses your Claude Pro or Max plan." with
+"Sign in to Claude again"), "Ask in plain words, and Claude does the work on your pod. You need a Claude Pro or Max
+plan." (owner, 2026-12-29; reconnect: "Uses your Claude Pro or Max plan.") with
 "Pro or Max" linking to Claude's plans, ONE primary "Sign in with Claude ↗" that opens the sign-in link in a new
-tab, three short lines ("Sign in and tap Authorize", "Copy the code Claude shows", "Come back to this tab"), and
+tab, three short lines ("Sign in and tap Authorize", "Copy the code Claude shows", "Come back to this tab and paste it"), and
 "Other ways to connect: Claude Team / Enterprise". Once the link was opened (remembered per pod/link for the
 browser session, so a reload resumes), the same place SHALL switch to step 2, moving focus to its title: "Paste
-your code", "Copied the code on claude.ai? Tap Paste.", ONE primary "Paste code" that reads the clipboard inside
+the code from Claude", "Claude shows the code after you tap Authorize. Copy it, then paste it here.", ONE primary "Paste code" that reads the clipboard inside
 the click, trims it, fills the box and submits at once, then "or type it" and the code field (Enter, or a small
 "Connect" once text is present), and "No code yet? Open Claude again ↗". When the clipboard can't be read
 (denied, empty, in-app browser) it SHALL say "Couldn't read the clipboard. Type or long-press to paste the code

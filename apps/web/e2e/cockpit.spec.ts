@@ -221,7 +221,7 @@ test.describe("cockpit", () => {
     const popup = page.waitForEvent("popup");
     await page.getByRole("link", { name: /Sign in with Claude/i }).click();
     await (await popup).close();
-    await expect(page.getByRole("heading", { name: "Paste your code" })).toBeFocused();
+    await expect(page.getByRole("heading", { name: "Paste the code from Claude" })).toBeFocused();
     await page.getByPlaceholder(/Paste the code/i).fill("e2e-reauth-code");
     await page.getByRole("button", { name: /^Connect$/ }).click();
     await expect(page.getByText(/Signing in/i)).toBeVisible({ timeout: 20_000 });

@@ -88,7 +88,7 @@ test.describe("paste feedback: a result within 30 s", () => {
     await trackPastes(page);
     const slug = await pasteOnSetup(page, "NO-SESSION paste ok");
     expect((await page.request.post("/api/e2e/record-authed", { data: { slug } })).ok()).toBeTruthy();
-    await expect(page.getByRole("heading", { name: "Paste your code" })).toHaveCount(0, { timeout: 30_000 });
+    await expect(page.getByRole("heading", { name: "Paste the code from Claude" })).toHaveCount(0, { timeout: 30_000 });
     await expect.poll(() => pastes(page), { timeout: 30_000 }).toEqual(["paste_ok"]);
     await page.waitForTimeout(1500);
     await shoot(page, "paste-4-success");

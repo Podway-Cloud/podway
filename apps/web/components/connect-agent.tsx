@@ -76,13 +76,15 @@ export function ConnectAgent(
   // showed where). One event per step; `waited_s` shows a slow "Getting the sign-in link…".
   const agent = props.agent;
   const link = props.agent === "codex" ? props.deviceCode : props.authUrl;
+  // Only the set-up page of a new workspace pod passes no context; app pods and later sign-ins use the wizard.
+  const context = props.context ?? (props.agent === "codex" ? props.browser?.context : undefined);
   const shown = useRef(false);
   useEffect(() => {
     if (link && !shown.current) {
       shown.current = true;
-      track("agent_signin_link_shown", { agent, waited_s: props.waitingSeconds ?? null });
+      track("agent_signin_link_shown", { agent, waited_s: props.waitingSeconds ?? null, place: context ? "wizard" : "setup_page", reconnect: context === "reconnect" });
     }
-  }, [link, agent, props.waitingSeconds]);
+  }, [link, agent, props.waitingSeconds, context]);
   const rejected = props.agent === "claude" ? props.rejected : null;
   useEffect(() => {
     if (rejected) track("agent_code_rejected", { agent, reason: rejected });
@@ -189,9 +191,9 @@ const BRAND = {
     title: "Connect Claude",
     again: "Sign in to Claude again",
     button: "Sign in with Claude",
-    steps: ["Sign in and tap Authorize", "Copy the code Claude shows", "Come back to this tab"],
-    pasteTitle: "Paste your code",
-    pasteHint: "Copied the code on claude.ai? Tap Paste.",
+    steps: ["Sign in and tap Authorize", "Copy the code Claude shows", "Come back to this tab and paste it"],
+    pasteTitle: "Paste the code from Claude",
+    pasteHint: "Claude shows the code after you tap Authorize. Copy it, then paste it here.",
     paste: "Paste code",
     placeholder: undefined as string | undefined,
     reopen: "No code yet? Open Claude again",
@@ -310,7 +312,13 @@ function TwoStepConnect(props: ClaudeProps & { brand: "claude" | "codex"; onUseC
           {eyebrow(1)}
           <h2 className="text-lg font-semibold">{props.title ?? (reconnect ? b.again : b.title)}</h2>
           <p className="text-[13px] text-muted-foreground">
-            {isCodex ? "Codex uses your ChatGPT Plus, Pro or Business plan." : <>Uses your Claude {plan} plan.</>}
+            {isCodex ? (
+              "Codex uses your ChatGPT Plus, Pro or Business plan."
+            ) : reconnect ? (
+              <>Uses your Claude {plan} plan.</>
+            ) : (
+              <>Ask in plain words, and Claude does the work on your pod. You need a Claude {plan} plan.</>
+            )}
           </p>
           {reconnect && !props.title && <p className="text-[12.5px] text-muted-foreground">{SESSION_INTERRUPT_WARNING}</p>}
         </div>

@@ -239,7 +239,7 @@ test.describe("onboarding hero", () => {
     const popup = page.waitForEvent("popup");
     await link.click();
     await (await popup).close();
-    const step2 = page.getByRole("heading", { name: "Paste your code" });
+    const step2 = page.getByRole("heading", { name: "Paste the code from Claude" });
     await expect(step2).toBeFocused();
     await expect(page.getByText("Step 2 of 2")).toBeVisible();
     // A paste that is clearly not a code (Senkat pasted 3 characters, 2026-11-10) is caught here, never sent.
@@ -367,7 +367,7 @@ test.describe("onboarding hero", () => {
     const popup = page.waitForEvent("popup");
     await page.getByRole("link", { name: /Sign in with Claude/i }).click();
     await (await popup).close();
-    await expect(page.getByRole("heading", { name: "Paste your code" })).toBeFocused();
+    await expect(page.getByRole("heading", { name: "Paste the code from Claude" })).toBeFocused();
 
     // Blocked first: an error with role=alert, and the box gets focus.
     await page.evaluate(() => {

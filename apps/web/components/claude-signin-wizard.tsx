@@ -74,7 +74,7 @@ export default function ClaudeSigninWizard({
 
   const [code, setCode] = useState("");
   // Step 1 of the Connect layout: the link was opened (resets when a new link arrives). Kept per link
-  // across a reload, like the set-up page, so coming back after a reload lands on "Paste your code".
+  // across a reload, like the set-up page, so coming back after a reload lands on "Paste the code from Claude".
   const openedKey = `podway:signin-link-opened:${slug}:${authUrl ?? ""}`;
   const [opened, setOpenedState] = useState(false);
   useEffect(() => {
