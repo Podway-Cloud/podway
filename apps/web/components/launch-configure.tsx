@@ -1,6 +1,6 @@
 "use client";
 
-import { FREE_POD_REFUSALS, FREE_POD_TAKEN } from "@/lib/pod-copy";
+import { CARDS_PAUSED_SHORT, FREE_POD_REFUSALS, FREE_POD_TAKEN, FREE_POD_TAKEN_CARDS_PAUSED, type CardsPausedState } from "@/lib/pod-copy";
 import { useEffect, useRef, useState, useTransition } from "react";
 import { track } from "@/lib/track";
 import { claimAutoCreate } from "@/lib/autostart";
@@ -25,6 +25,7 @@ import { openSupportChat } from "@/lib/support-chat";
 import { PublicRepoField } from "@/components/public-repo-field";
 import { GithubRepoField } from "@/components/github-repo-field";
 import AddCardButton from "@/components/add-card-dialog";
+import TellMeWhenCardsWork from "@/components/cards-paused";
 import { CARDED_RAM_GB, DEFAULT_POD_SIZE, POD_SIZES, POD_TIERS, maxSize, sizeAtLeast, type PodSize } from "@podway/shared/tiers";
 import { CARD_FOR_FREE_POD, CARD_FOR_FREE_POD_NOTE, FREE_POD_LABEL } from "@/lib/pricing-catalog";
 import type { DeclaredSecret } from "@/lib/environments";
@@ -91,6 +92,7 @@ export default function LaunchConfigure({
   billingEnabled = false,
   creditCents = 0,
   hasCard = false,
+  cardsPaused = null,
   freePodTaken = false,
   signInHref,
   autoCreate = false,
@@ -153,6 +155,8 @@ export default function LaunchConfigure({
   billingEnabled?: boolean;
   creditCents?: number;
   hasCard?: boolean;
+  /** Nobody can save a card now (lib/pod-copy.ts CARDS_PAUSED): say so instead of offering "Add card". */
+  cardsPaused?: CardsPausedState | null;
   /** No card, no credit, and the one free pod already exists (account-limits freePodTaken). */
   freePodTaken?: boolean;
   /** Anonymous visitor (public /start): the wizard works, and Create goes HERE (sign-in) instead of
@@ -358,7 +362,7 @@ export default function LaunchConfigure({
   const needsCard = cardRequired && !hasCard;
   const freeLabel = freeOffer?.label ?? (hasCard ? "Free during early access" : FREE_POD_LABEL);
   const freeSizeLabel = freeDefault ? POD_TIERS[freeDefault].label : null;
-  const canRaiseWithCard = billingEnabled && !hasCard && ram.cap < CARDED_RAM_GB && ramCost <= CARDED_RAM_GB - ram.used;
+  const canRaiseWithCard = billingEnabled && !hasCard && !cardsPaused && ram.cap < CARDED_RAM_GB && ramCost <= CARDED_RAM_GB - ram.used;
   // api-key mode needs a key before launch (there's no /login to fall back on).
   const keyProvided = agentAuth !== "api-key" || agentApiKey.trim().length > 0;
   // The "needs more memory than you have left" line is about pods you already run: a visitor with no account,
@@ -783,7 +787,8 @@ export default function LaunchConfigure({
 
         <div className="flex flex-col gap-3 pt-1">
           {freePod && !needsCard && !refused && <p className="text-[13px] font-medium text-success">{freeLabel}</p>}
-          {freePod && needsCard && (
+          {freePod && needsCard && cardsPaused && <p className="text-[13px] text-muted-foreground">{CARDS_PAUSED_SHORT}</p>}
+          {freePod && needsCard && !cardsPaused && (
             <div className="flex flex-col gap-1" data-testid="card-for-free-pod">
               <p className="text-[13px] font-medium text-success">{CARD_FOR_FREE_POD}</p>
               <p className="text-[12.5px] text-muted-foreground">{CARD_FOR_FREE_POD_NOTE}</p>
@@ -798,8 +803,10 @@ export default function LaunchConfigure({
             <>
               <p className="text-[13px] text-muted-foreground">
                 {POD_TIERS[size].label} costs ${POD_TIERS[size].monthlyUsd}/month and needs a card.
+                {cardsPaused ? ` ${CARDS_PAUSED_SHORT}` : ""}
                 {freeSizeLabel ? ` Pick ${freeSizeLabel} to keep it free.` : ""}
               </p>
+              {cardsPaused && !signInHref && <TellMeWhenCardsWork wanted={size} asked={cardsPaused.asked} />}
               {canRaiseWithCard && (
                 <div className="w-fit">
                   <AddCardButton hasCard={false} onSaved={createAfterCard} />
@@ -809,10 +816,14 @@ export default function LaunchConfigure({
           )}
           {freePodTaken && (
             <>
-              <p className="text-[13px] text-muted-foreground">{FREE_POD_TAKEN}</p>
-              <div className="w-fit">
-                <AddCardButton hasCard={false} onSaved={createAfterCard} />
-              </div>
+              <p className="text-[13px] text-muted-foreground">{cardsPaused ? FREE_POD_TAKEN_CARDS_PAUSED : FREE_POD_TAKEN}</p>
+              {cardsPaused ? (
+                <TellMeWhenCardsWork wanted="second-pod" asked={cardsPaused.asked} />
+              ) : (
+                <div className="w-fit">
+                  <AddCardButton hasCard={false} onSaved={createAfterCard} />
+                </div>
+              )}
             </>
           )}
           {!ram.unlimited && !freeMode && !freePodTaken && !ramFit && (
@@ -890,7 +901,7 @@ export default function LaunchConfigure({
             {signInHref && (
               <p className="text-[12.5px] text-muted-foreground">
                 {needsCard
-                  ? "After sign-in, add a card and your pod starts."
+                  ? cardsPaused ? CARDS_PAUSED_SHORT : "After sign-in, add a card and your pod starts."
                   : <>After sign-in your pod starts right away. You don&rsquo;t tap Create again.</>}{" "}
                 <a
                   href={`/start?tab=apps${refSource ? `&ref=${encodeURIComponent(refSource)}` : ""}`}

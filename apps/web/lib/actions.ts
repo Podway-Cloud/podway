@@ -10,13 +10,13 @@ import { createLogger } from "@podway/shared/log";
 import { getPostHogClient } from "./posthog-server";
 import type { MetricsSnapshot, PodIssue } from "@podway/shared";
 import type { PodLiveSignals, ClaudeSettings, UpdateSkipReason } from "@podway/control-plane";
-import { IDLE_UPDATE_DWELL_MS } from "@podway/control-plane";
+import { IDLE_UPDATE_DWELL_MS, billingMockCharges } from "@podway/control-plane";
 import { requireUser, editionOss } from "./session";
 import { parseGithubRepo } from "./github-link";
 import { syncOwnerBilling } from "./billing-sync";
 import { DEFAULT_POD_SIZE, maxSize, type PodSize } from "@podway/shared/tiers";
 import { accountRamCapGb, freePodTaken } from "@/lib/account-limits";
-import { ACCOUNT_RESUME_BLOCKED, FREE_POD_ACCOUNT_BLOCKED, FREE_POD_HELD, FREE_POD_NETWORK_TAKEN, FREE_POD_TAKEN } from "@/lib/pod-copy";
+import { ACCOUNT_RESUME_BLOCKED, FREE_POD_ACCOUNT_BLOCKED, FREE_POD_HELD, FREE_POD_NETWORK_TAKEN, FREE_POD_TAKEN, FREE_POD_TAKEN_CARDS_PAUSED } from "@/lib/pod-copy";
 import { DEVICE_COOKIE, DEVICE_COOKIE_MAX_AGE, freePodNetwork, recordFreePodNetwork } from "@/lib/free-pod-network";
 import { accountDenied, freePodHold } from "@/lib/free-pod-risk";
 import { clientIp } from "@/lib/rate-limit";
@@ -390,7 +390,7 @@ export async function launchPod(
     // from a fresh visit this session, else the account's durable first-touch ref, so every pod an
     // attributed account creates is tied back to a source, not just the very first one. Cloud only.
     const ref = editionOss() ? null : (sanitizeRef(config?.ref) ?? (await getAccountRef(user.id)));
-    if (await freePodTaken(user.id, user.email)) return { error: FREE_POD_TAKEN };
+    if (await freePodTaken(user.id, user.email)) return { error: billingMockCharges() ? FREE_POD_TAKEN_CARDS_PAUSED : FREE_POD_TAKEN };
     const ip = clientIp(await headers());
     const jar = await cookies();
     const known = jar.get(DEVICE_COOKIE)?.value;

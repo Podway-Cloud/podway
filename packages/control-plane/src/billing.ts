@@ -9,7 +9,7 @@
  */
 import Stripe from "stripe";
 import { randomUUID } from "node:crypto";
-import { billingAccounts, creditGrants, user, podEvents, eq, and, desc, sql, type Database } from "@podway/db";
+import { billingAccounts, creditGrants, user, podEvents, eq, and, isNull, desc, sql, type Database } from "@podway/db";
 import { POD_TIERS, SUSPENDED_USD, SIGNUP_CREDIT_CENTS, freePodGb, ramGbForSize, type PodSize } from "@podway/shared";
 
 /**
@@ -76,6 +76,8 @@ export interface BillingAccount {
   stripeCustomerId: string | null;
   creditCents: number;
   hasCard: boolean;
+  /** When the owner pressed "Tell me when cards work", else null/absent. */
+  cardWaitAt?: Date | null;
 }
 
 const EMPTY = (ownerId: string): BillingAccount => ({
@@ -126,6 +128,7 @@ export class BillingService {
       stripeCustomerId: r.stripeCustomerId ?? null,
       creditCents: r.creditCents,
       hasCard: r.hasCard,
+      cardWaitAt: r.cardWaitAt,
     };
   }
 
@@ -229,6 +232,19 @@ export class BillingService {
       .insert(billingAccounts)
       .values({ ownerId, hasCard, createdAt: now, updatedAt: now })
       .onConflictDoUpdate({ target: billingAccounts.ownerId, set: { hasCard, updatedAt: now } });
+  }
+
+  /** "Tell me when cards work": the first ask keeps its time and what it wanted; a repeat changes nothing. */
+  async askCardsWork(ownerId: string, wanted: string): Promise<void> {
+    const now = new Date();
+    await this.db
+      .insert(billingAccounts)
+      .values({ ownerId, cardWaitAt: now, cardWaitFor: wanted, createdAt: now, updatedAt: now })
+      .onConflictDoUpdate({
+        target: billingAccounts.ownerId,
+        set: { cardWaitAt: now, cardWaitFor: wanted, updatedAt: now },
+        setWhere: isNull(billingAccounts.cardWaitAt),
+      });
   }
 
   // ---- 2c: credit ledger ------------------------------------------------------------------------

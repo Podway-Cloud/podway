@@ -56,8 +56,13 @@ every invoice, renewal and proration) makes NO Stripe call and logs `billing_moc
 id and the would-be monthly cents; `DunningService.evaluateOwner` (behind the sweep, `advance`, and the
 `invoice.payment_failed` webhook) reports every account as not delinquent, so no grace clock opens, no
 reminder email is sent, nothing is suspended, and an open delinquency resolves (resuming the pods it
-suspended). Saving a card (SetupIntent) and credit grants are unchanged; credit is not consumed because
-no invoice is created. A subscription that already exists in Stripe is left untouched (not cancelled).
+suspended). Credit grants are unchanged; credit is not consumed because no invoice is created. Nobody can
+save a card while Stripe limits the account (its card form does not load), so the same switch SHALL replace every
+"Add card" / "Update card" action (create flow, `/start`, Billing) with "Card payments are paused for now." (plus
+"Your free pod keeps working." where the account has one), and `startAddCard` SHALL refuse with that text.
+Beside the text a signed-in account SHALL get a "Tell me when cards work" button: the press stores when and what
+for (`billing_accounts.card_wait_at` / `card_wait_for`, first ask kept), then the page says "Done. We'll email you
+when cards work." `/admin/billing` SHALL show how many wait, what for, and who. The email is sent by hand. A subscription that already exists in Stripe is left untouched (not cancelled).
 Self-host is unaffected: OSS has no billing (no Stripe key, no dunning sweep).
 
 #### Scenario: Mock on
@@ -65,6 +70,11 @@ Self-host is unaffected: OSS has no billing (no Stripe key, no dunning sweep).
 - **WHEN** a carded owner launches a pod, or an account with no working payment is swept past the grace period
 - **THEN** no Stripe subscription call is made, the would-be charge is logged, no reminder email is
   sent, and no pod is suspended
+
+#### Scenario: A visitor or owner needs a card while mock is on
+
+- **WHEN** an account without a card picks a paid size, already uses its free pod, or opens Payment method
+- **THEN** it sees "Card payments are paused for now." and no Add card button, and a free pod still launches
 
 #### Scenario: Mock off
 

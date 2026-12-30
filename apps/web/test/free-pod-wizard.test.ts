@@ -8,7 +8,8 @@ import { renderToStaticMarkup } from "react-dom/server";
  * keeps its grandfathered free pod (billing.ts freePodGb), so the page passes that as freeRamGb. */
 vi.mock("next/navigation", () => ({ useRouter: () => ({ push: vi.fn(), replace: vi.fn(), refresh: vi.fn() }) }));
 vi.mock("@/lib/actions", () => ({ launchPod: vi.fn() }));
-vi.mock("@/components/add-card-dialog", () => ({ default: () => null }));
+vi.mock("@/lib/billing-actions", () => ({ askCardsWork: vi.fn() }));
+vi.mock("@/components/add-card-dialog", () => ({ default: () => "ADD-CARD-BUTTON" }));
 vi.mock("@/components/github-repo-field", () => ({ GithubRepoField: () => null }));
 vi.mock("@/components/public-repo-field", () => ({ PublicRepoField: () => "PUBLIC-LINK-FIELD" }));
 
@@ -87,6 +88,31 @@ describe("free pod needs a card (PODWAY_FREE_POD_NEEDS_CARD_FROM)", () => {
     const html = past({ hasCard: true, ram: { used: 0, cap: 64, unlimited: false } });
     expect(html).toContain("Free during early access");
     expect(html).not.toContain("Add a card to start");
+  });
+});
+
+// Stripe limits our account, so its card form cannot load (owner, 2026-12-30): say so, offer no card button.
+describe("cards are paused", () => {
+  const full = { used: 2, cap: 2, unlimited: false };
+  it.each([
+    ["a size that costs money", { env: "twenty", minSize: "s", initialSize: "m", ram: { used: 0, cap: 2, unlimited: false }, freeRamGb: 2 }],
+    ["the free pod is in use", { freePodTaken: true, ram: full, freeRamGb: 2 }],
+    ["an account past the card cutoff", { env: "nextjs-starter", minSize: undefined, ram: { used: 0, cap: 0, unlimited: false }, freeRamGb: 2, cardRequired: true }],
+  ])("%s: no Add card button, says paused", (_name, over) => {
+    expect(render(over)).toContain("ADD-CARD-BUTTON"); // the same screen offers it when cards work
+    const html = render({ ...over, cardsPaused: { asked: false } });
+    expect(html).not.toContain("ADD-CARD-BUTTON");
+    expect(html).not.toMatch(/add a card/i);
+    expect(html).toContain("Card payments are paused for now.");
+  });
+  it("signed in: offers to tell them; already asked: says so; signed out: text only", () => {
+    const medium = { env: "twenty", minSize: "s", initialSize: "m", ram: { used: 0, cap: 2, unlimited: false }, freeRamGb: 2 };
+    expect(render({ ...medium, cardsPaused: { asked: false } })).toContain("Tell me when cards work");
+    expect(render({ ...medium, cardsPaused: { asked: true } })).toContain("email you when cards work.");
+    expect(render({ ...medium, cardsPaused: { asked: false }, signInHref: "/signin?next=x" })).not.toContain("Tell me when cards work");
+  });
+  it("a free pod shows nothing about cards", () => {
+    expect(render({ cardsPaused: { asked: false } })).not.toContain("Card payments");
   });
 });
 

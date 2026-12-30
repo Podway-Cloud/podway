@@ -117,6 +117,7 @@ export default async function NewPodPage({
         billingEnabled={billing !== null}
         creditCents={billing?.creditCents ?? 0}
         hasCard={billing?.hasCard ?? false}
+        cardsPaused={billing?.cardsPaused ?? null}
         freePodTaken={await freePodTaken(user.id, user.email)}
         // A no-card account's cap IS its free-in-alpha budget (one Mini; one Small for an email-* lead).
         // A carded (or credited) account keeps its grandfathered free pod (billing.ts syncSubscription →

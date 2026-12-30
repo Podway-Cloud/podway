@@ -45,6 +45,7 @@ export default async function BillingPage() {
       <BillingView
         enabled={enabled}
         hasCard={billing?.hasCard ?? false}
+        cardsPaused={billing?.cardsPaused ?? null}
         creditCents={billing?.creditCents ?? 0}
         signupCreditUsd={SIGNUP_CREDIT_USD}
         lines={lines}

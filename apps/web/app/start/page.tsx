@@ -9,7 +9,7 @@ import { FREE_OFFER } from "@/lib/free-offer";
 import { agreementIdFrom, getLandingAgreement } from "@/lib/landing-agreement-store";
 
 import { POD_SIZES, CARDED_RAM_GB, freePodGb, freePodNeedsCard, noCardRamGb, type PodSize } from "@podway/shared/tiers";
-import { stripeConfigured } from "@podway/control-plane";
+import { billingMockCharges, stripeConfigured } from "@podway/control-plane";
 import LaunchConfigure from "@/components/launch-configure";
 import DashboardPage from "@/components/dashboard-page";
 import EnvGallery from "@/components/env-gallery";
@@ -194,6 +194,7 @@ export default async function StartPage({
             refSource={ref ?? undefined}
             agreementId={agreementId ?? undefined}
             billingEnabled={stripeConfigured()}
+            cardsPaused={billingMockCharges() ? { asked: false } : null}
             freeRamGb={freeGb}
             cardRequired={cardRequired}
             freeOffer={offer}

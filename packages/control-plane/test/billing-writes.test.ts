@@ -460,3 +460,20 @@ describe("per-app revenue support (app-maker revenue share, 2026-10-09)", () => 
   });
 });
 
+
+describe("askCardsWork — the list of people who want to pay (owner, 2026-12-30)", () => {
+  it("keeps the first ask, creates the row when missing, and leaves card and credit alone", async () => {
+    const db = await freshDb();
+    await seedUser(db, "new");
+    await seedUser(db, "old");
+    await seedAccount(db, "old", "cus_1", true);
+    const billing = new BillingService(db, fakeStripe({}));
+    await billing.askCardsWork("new", "m");
+    await billing.askCardsWork("new", "xl");
+    await billing.askCardsWork("old", "second-pod");
+    const rows = await db.select().from(billingAccounts);
+    expect(rows.find((r) => r.ownerId === "new")).toMatchObject({ cardWaitFor: "m", hasCard: false, creditCents: 0 });
+    expect(rows.find((r) => r.ownerId === "old")).toMatchObject({ cardWaitFor: "second-pod", hasCard: true, stripeCustomerId: "cus_1" });
+    expect((await billing.getAccount("new")).cardWaitAt).toBeInstanceOf(Date);
+  });
+});

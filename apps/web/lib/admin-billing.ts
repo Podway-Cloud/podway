@@ -3,6 +3,7 @@ import "server-only";
 import { eq, createAppDb, user as userTable, pods as podsTable, billingAccounts, billingDelinquencies } from "@podway/db";
 import { ramGbForSize, isPodSize, ACCOUNT_RAM_GB, CARDED_RAM_GB, type PodSize } from "@podway/shared";
 import { getBillingService, getPodService } from "./pod-service";
+import { CARD_WAIT_FOR, isCardWaitFor } from "./pod-copy";
 import { stripeConfigured, stripeLiveMode, DUNNING_GRACE_DAYS } from "@podway/control-plane";
 
 /** A pod status contributes to the RAM tally only while it's actually holding memory. */
@@ -30,6 +31,8 @@ export interface BillingRow {
   capGb: number;
   /** True when active RAM meets or exceeds the budget — the account is at its ceiling. */
   overBudget: boolean;
+  /** Pressed "Tell me when cards work": when, and what for. Null = never. */
+  cardWait: { at: string; wanted: string } | null;
   /** Non-payment grace clock (billing_delinquencies): which grace day, or suspended. Null = paid up. */
   unpaid: { day: number; suspended: boolean; since: string } | null;
 }
@@ -78,6 +81,7 @@ export async function listBillingOverview(): Promise<BillingRow[]> {
         usedGb,
         capGb,
         overBudget: usedGb >= capGb,
+        cardWait: acct?.cardWaitAt ? { at: acct.cardWaitAt.toISOString(), wanted: isCardWaitFor(acct.cardWaitFor) ? CARD_WAIT_FOR[acct.cardWaitFor] : "a card" } : null,
         unpaid: (() => {
           const d = unpaidByOwner.get(u.id);
           if (!d) return null;
@@ -86,7 +90,7 @@ export async function listBillingOverview(): Promise<BillingRow[]> {
         })(),
       };
     })
-    .sort((a, b) => Number(!!b.unpaid) - Number(!!a.unpaid) || b.creditCents - a.creditCents || b.totalPods - a.totalPods || a.email.localeCompare(b.email));
+    .sort((a, b) => Number(!!b.unpaid) - Number(!!a.unpaid) || Number(!!b.cardWait) - Number(!!a.cardWait) || b.creditCents - a.creditCents || b.totalPods - a.totalPods || a.email.localeCompare(b.email));
 }
 
 export interface PodLine {

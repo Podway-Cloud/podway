@@ -25,6 +25,8 @@ export default async function AdminBillingPage() {
   const rows = await listBillingOverview();
   const carded = rows.filter((r) => r.hasCard).length;
   const withCredit = rows.filter((r) => r.creditCents > 0).length;
+  const waiting = rows.filter((r) => r.cardWait);
+  const wantedCounts = [...waiting.reduce((m, r) => m.set(r.cardWait!.wanted, (m.get(r.cardWait!.wanted) ?? 0) + 1), new Map<string, number>())].sort((a, b) => b[1] - a[1]);
   const unpaid = rows.filter((r) => r.unpaid).length;
   const stripeOff = !stripeConfigured();
 
@@ -41,6 +43,12 @@ export default async function AdminBillingPage() {
         <p className="rounded-lg border border-warning/40 bg-warning/10 px-3 py-2 text-[12.5px] text-warning">
           Stripe is not configured in this environment. Credit + card values show the local mirror;
           granting credit is disabled.
+        </p>
+      )}
+      {waiting.length > 0 && (
+        <p data-testid="card-wait-stats" className="text-[13px] text-muted-foreground">
+          <span className="font-medium text-foreground">{waiting.length} waiting for cards</span>
+          {" — "}{wantedCounts.map(([what, n]) => `${n} × ${what}`).join(" · ")}
         </p>
       )}
       <div className="overflow-x-auto rounded-xl border border-border/60">
@@ -75,7 +83,9 @@ export default async function AdminBillingPage() {
                         on file
                       </span>
                     ) : (
-                      <span className="text-[12px] text-muted-foreground">none</span>
+                      <span className="text-[12px] text-muted-foreground">
+                        {r.cardWait ? `wants ${r.cardWait.wanted} · ${r.cardWait.at.slice(0, 10)}` : "none"}
+                      </span>
                     )}
                   </td>
                   <td className={td} data-testid="payment-state">

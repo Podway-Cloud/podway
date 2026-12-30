@@ -31,6 +31,7 @@ vi.mock("@/lib/pod-service", () => ({
 vi.mock("@podway/control-plane", () => ({
   stripeConfigured: () => stripeConfigured(),
   stripePublishableKey: () => "pk_test_x",
+  billingMockCharges: () => false,
 }));
 vi.mock("@/lib/billing-sync", () => ({ syncOwnerBilling: (id: string) => syncOwnerBilling(id) }));
 vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));

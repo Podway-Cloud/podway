@@ -8,6 +8,8 @@ import { Button } from "@/components/ui/button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useConfirm } from "@/components/ui/use-confirm";
 import AddCardButton from "@/components/add-card-dialog";
+import TellMeWhenCardsWork from "@/components/cards-paused";
+import { CARDS_PAUSED, CARDS_PAUSED_SHORT, type CardsPausedState } from "@/lib/pod-copy";
 import ReferralLink from "@/components/referral-link";
 import { removeCard } from "@/lib/billing-actions";
 
@@ -53,6 +55,8 @@ export interface BillingViewProps {
    * pre-billing "coming soon" placeholder — nothing here throws or calls Stripe. */
   enabled: boolean;
   hasCard: boolean;
+  /** Nobody can save a card now (lib/pod-copy.ts CARDS_PAUSED). */
+  cardsPaused: CardsPausedState | null;
   /** OUR credit-ledger balance in cents (the mirror pushed to Stripe's customer balance). */
   creditCents: number;
   /** Advertised signup-credit dollars (single source of truth), shown when billing is off. */
@@ -91,7 +95,7 @@ function grantLabel(reason: string): string {
  * markup) so it looks identical. Cloud-only — the page `notFound()`s in OSS before reaching this.
  */
 export default function BillingView(props: BillingViewProps) {
-  const { enabled, hasCard, creditCents, signupCreditUsd, lines, monthlyTotal, invoices, card, grants, referral, nextChargeAt, referralCode } = props;
+  const { enabled, hasCard, cardsPaused, creditCents, signupCreditUsd, lines, monthlyTotal, invoices, card, grants, referral, nextChargeAt, referralCode } = props;
   const router = useRouter();
   const { confirm, dialog } = useConfirm();
   const [removing, setRemoving] = useState(false);
@@ -179,7 +183,7 @@ export default function BillingView(props: BillingViewProps) {
             {!enabled ? (
               <p className="py-1 text-[13.5px] text-muted-foreground">Your credit history appears here once billing is live.</p>
             ) : grants.length === 0 ? (
-              <p className="py-1 text-[13.5px] text-muted-foreground">No credit yet — add a card to get ${signupCreditUsd} free.</p>
+              <p className="py-1 text-[13.5px] text-muted-foreground">{cardsPaused ? "No credit yet." : `No credit yet — add a card to get $${signupCreditUsd} free.`}</p>
             ) : (
               <ul className="flex flex-col">
                 {grants.map((g) => (
@@ -253,7 +257,7 @@ export default function BillingView(props: BillingViewProps) {
                   </span>
                 </span>
                 <span className="flex shrink-0 items-center gap-2">
-                  <AddCardButton hasCard />
+                  {!cardsPaused && <AddCardButton hasCard />}
                   <Button
                     pending={removing} pendingLabel="Removing…"
                     variant="outline"
@@ -266,8 +270,14 @@ export default function BillingView(props: BillingViewProps) {
                   </Button>
                 </span>
               </div>
+              {cardsPaused && <p className="text-[12.5px] text-muted-foreground">{CARDS_PAUSED_SHORT} You can&rsquo;t change your card right now.</p>}
               {removeError && <p role="alert" className="text-[12.5px] text-destructive">{removeError}</p>}
               </>
+            ) : cardsPaused ? (
+              <div className="flex flex-col gap-3 py-1" data-testid="cards-paused">
+                <p className="text-[13.5px] text-muted-foreground">{CARDS_PAUSED}</p>
+                <TellMeWhenCardsWork wanted="billing" asked={cardsPaused.asked} />
+              </div>
             ) : (
               <div className="flex flex-col gap-3 rounded-lg border border-border/60 bg-white/[0.02] p-3.5 sm:flex-row sm:items-center sm:justify-between">
                 <div className="min-w-0">

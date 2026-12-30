@@ -28,6 +28,17 @@ export function updateHoldWarning(hold: { reason: string; since: string }, now =
 /** A no-card, no-credit account already has its one free pod (create-wizard-v1). Shown by the wizard and
  * returned by the launch action, so both say the same thing. */
 export const FREE_POD_TAKEN = "Your free pod is in use. Add a card to create more.";
+/** Nobody can save a card while Stripe limits our account (control-plane billing.ts billingMockCharges): every
+ * "Add card" place says this instead of opening a form that cannot load (owner, 2026-12-30). */
+export const CARDS_PAUSED_SHORT = "Card payments are paused for now.";
+export const CARDS_PAUSED = `${CARDS_PAUSED_SHORT} Your free pod keeps working.`;
+/** Set while cards are paused; `asked` = this account already pressed "Tell me when cards work". */
+export type CardsPausedState = { asked: boolean };
+/** What the person wanted a card for: a pod size, a second pod, or just a card on the billing page. */
+export const CARD_WAIT_FOR = { mini: "Mini", s: "Small", m: "Medium", l: "Large", xl: "XL", "second-pod": "a second pod", billing: "a card on file" } as const;
+export type CardWaitFor = keyof typeof CARD_WAIT_FOR;
+export const isCardWaitFor = (v: unknown): v is CardWaitFor => typeof v === "string" && Object.hasOwn(CARD_WAIT_FOR, v);
+export const FREE_POD_TAKEN_CARDS_PAUSED = `Your free pod is in use. ${CARDS_PAUSED}`;
 /** Another no-card account already made a free pod from this network or device (lib/free-pod-network.ts). */
 export const FREE_POD_NETWORK_TAKEN =
   "One free pod per person during early access. This device or network already has one. Contact support if this is a mistake.";

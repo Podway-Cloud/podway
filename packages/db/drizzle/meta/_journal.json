@@ -701,6 +701,13 @@
       "when": 1792000027000,
       "tag": "0099_pod_machine_dropped_at",
       "breakpoints": true
+    },
+    {
+      "idx": 100,
+      "version": "7",
+      "when": 1792000028000,
+      "tag": "0100_billing_card_wait",
+      "breakpoints": true
     }
   ]
 }

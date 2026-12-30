@@ -2,7 +2,8 @@
 
 import { requireUser, editionOss } from "./session";
 import { getBillingService, getPodService } from "./pod-service";
-import { stripeConfigured, stripePublishableKey } from "@podway/control-plane";
+import { billingMockCharges, stripeConfigured, stripePublishableKey } from "@podway/control-plane";
+import { CARDS_PAUSED, isCardWaitFor, type CardsPausedState } from "./pod-copy";
 import { syncOwnerBilling } from "./billing-sync";
 
 /** Billing is a cloud concept, and only usable once Stripe is configured. */
@@ -15,11 +16,11 @@ export async function billingEnabled(): Promise<boolean> {
 }
 
 /** Card-on-file + credit state for the billing page. Null when billing isn't enabled. */
-export async function getBillingSummary(): Promise<{ hasCard: boolean; creditCents: number } | null> {
+export async function getBillingSummary(): Promise<{ hasCard: boolean; creditCents: number; cardsPaused: CardsPausedState | null } | null> {
   if (billingOff()) return null;
   const user = await requireUser();
   const a = await getBillingService().getAccount(user.id);
-  return { hasCard: a.hasCard, creditCents: a.creditCents };
+  return { hasCard: a.hasCard, creditCents: a.creditCents, cardsPaused: billingMockCharges() ? { asked: !!a.cardWaitAt } : null };
 }
 
 /** The owner's recent Stripe invoices for the billing page. Empty when billing is off / no customer. */
@@ -81,6 +82,7 @@ export async function startAddCard(): Promise<
   { clientSecret: string; pubKey: string; email: string } | { error: string }
 > {
   if (billingOff()) return { error: "Billing isn't enabled." };
+  if (billingMockCharges()) return { error: CARDS_PAUSED }; // a tab opened before the switch
   const pubKey = stripePublishableKey();
   if (!pubKey) return { error: "Card payments aren't fully configured yet." };
   const user = await requireUser();
@@ -90,6 +92,18 @@ export async function startAddCard(): Promise<
     return { clientSecret, pubKey, email: user.email };
   } catch (e) {
     return { error: e instanceof Error ? e.message : "Couldn't start card setup." };
+  }
+}
+
+/** "Tell me when cards work" (owner, 2026-12-30): puts the signed-in account on the list in /admin/billing. */
+export async function askCardsWork(wanted: string): Promise<{ ok: boolean }> {
+  if (billingOff() || !isCardWaitFor(wanted)) return { ok: false };
+  const user = await requireUser();
+  try {
+    await getBillingService().askCardsWork(user.id, wanted);
+    return { ok: true };
+  } catch {
+    return { ok: false };
   }
 }
 

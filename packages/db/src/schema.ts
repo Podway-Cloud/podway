@@ -1085,6 +1085,10 @@ export const billingAccounts = pgTable("billing_accounts", {
   stripeCustomerId: text("stripe_customer_id"),
   creditCents: integer("credit_cents").notNull().default(0),
   hasCard: boolean("has_card").notNull().default(false),
+  /** "Tell me when cards work" (owner, 2026-12-30): when this account asked, and what it wanted (a size, or
+   * 'second-pod' | 'billing'). Null = never asked. Kept after cards work again: it is who we email. */
+  cardWaitAt: timestamp("card_wait_at"),
+  cardWaitFor: text("card_wait_for"),
   createdAt: timestamp("created_at").notNull().defaultNow(),
   updatedAt: timestamp("updated_at").notNull().defaultNow(),
 });
