@@ -17,8 +17,6 @@ export const HIDDEN_APPS = new Set([
   // Nobody can sign in on a new pod: Outline has no password accounts, it needs Google, Slack or OIDC keys first.
   // One person lost 1.5 h on it (26 Dec 2026). Hidden until the pod page guides that setup.
   "outline",
-  // New (28 Dec 2026). Hidden until an image bakes it and the owner has tried a real chat on a pod.
-  "hermes-agent",
 ]);
 
 /** "Popular apps" on Create a pod: the apps most people started in the 30 days to 2026-12-28.
