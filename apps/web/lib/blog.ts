@@ -659,7 +659,7 @@ Once it works, you hit the next wall: Remote Control only lives as long as the c
     // Brief. Reader: someone who wants a personal AI assistant they can text from their phone and keeps seeing both names. Question: "OpenClaw or Hermes Agent, which should I use?"
     // Modelled on: Composio (Sep 2026), Hongkiat, Falcão (3-week homelab test), Parallel, innFactory (research/openclaw-vs-hermes-best-articles-2026-11-18.md). Next step: start OpenClaw on Podway, or self-host Hermes.
     // Evidence: both MIT, both reach Telegram/WhatsApp/Signal/Slack/Discord (GitHub + docs, 18 Nov 2026). Both use pairing codes for unknown DM senders (docs.openclaw.ai "OpenClaw and Hermes Agent"; Parallel; dev check 18 Nov). Hermes: refuses clearly dangerous commands, approvals deny on timeout, YOLO off; turns finished work into skills; venture-backed Nous Research with optional paid services; imports OpenClaw setup (hermes claw migrate), memory doesn't carry cleanly. Upstream OpenClaw: no sandbox for programs unless turned on; many security fixes in 2026; non-profit foundation, no paid tier; memory in readable files.
-    // Podway facts (dev tests 16-17 Nov): only the owner's Telegram account gets answers, strangers ignored, groups blocked; programs it runs have no internet; reminders on (one-shot reminder delivered on time); /usage full shows cost per reply. Hermes is on Podway since 2026-12-30 (environments/hermes-agent).
+    // Podway facts (dev tests 16-17 Nov): only the owner's Telegram account gets answers, strangers ignored, groups blocked; programs it runs have no internet; reminders on (one-shot reminder delivered on time); /usage full shows cost per reply. Hermes is on Podway since 2026-12-30 (environments/hermes-agent). GitHub stars 2026-12-30: OpenClaw about 397k, Hermes 278k.
     // v2 18 Nov: rewritten after founder said posts are dry and look like twins — built around what you'd ask each one, no shared section names.
     // IMAGES (own, redacted): 1) ~/inbox/openclaw-shots/openclaw-start-usage-model.jpg after the first OpenClaw example, caption "OpenClaw in Telegram: a greeting, cost per reply, and the model picker."; 2) ~/inbox/oc-gtm/oc-sandbox-defaults.png in the safety section, caption "On Podway, OpenClaw's programs run in a sandbox with no internet." No Hermes screenshots (not on Podway; never others' images).
     // URL: /blog/openclaw-vs-hermes
@@ -681,7 +681,7 @@ Both are free, open-source AI assistants you text from Telegram, WhatsApp, Slack
 
 You text: "Remind me at 9 to call the bank." Both will do it. You text: "Every morning, send me the weather and my first meeting." Both can do that too.
 
-With OpenClaw, you are in charge of the routine. You add skills (small add-ons) from its big store or ask it to write one, and its memory sits in plain files you can open and edit. It is the more popular of the two, so there are more guides and more people who have hit your problem before.
+With OpenClaw, you are in charge of the routine. You add skills (small add-ons) from its big store or ask it to write one, and its memory sits in plain files you can open and edit. It has more stars on GitHub (a kind of like), but both are widely used, so you will find guides for either one.
 
 ![A Telegram chat with an OpenClaw bot: its greeting after /start, the usage footer turned on, and the /model menu on OpenRouter](/host/openclaw/1-chat.webp "OpenClaw in Telegram: a greeting, cost per reply, and the model picker.")
 
@@ -701,7 +701,7 @@ OpenClaw is run by a non-profit foundation and has no paid tier. Hermes comes fr
 
 ## If you can't decide
 
-Start with OpenClaw. If you later want the learning side, Hermes can import an OpenClaw setup, though some of what your assistant learned about you may not come along.
+If you live in Telegram, start with OpenClaw. If you want to try one in the browser first, start with Hermes Agent: it needs only a key for an AI model. You can also change later, because Hermes can import an OpenClaw setup, though some of what your assistant learned about you may not come along.
 
 ## Running either one on Podway
 

@@ -935,9 +935,10 @@ export const HOST_APPS: readonly HostApp[] = [
         source: { label: "Build to Launch", href: "https://buildtolaunch.substack.com/p/hermes-agent-guide" },
       },
       {
-        // webapp-auth docs: "Hermes is a personal agent with one owner… Everyone who signs in acts as you". podway.yaml: preview private.
+        // webapp-auth docs: "Hermes is a personal agent with one owner… Everyone who signs in acts as you". podway.yaml: preview private;
+        // dashboard spec "A custom domain keeps the preview public".
         title: "It is for one person",
-        body: "Everyone who signs in shares the same chats, memory and tools. Its makers also say not to put a password-only sign-in on the public internet, so on Podway your Hermes opens only for you.",
+        body: "Everyone who signs in shares the same chats, memory and tools. Its makers also say not to put a password-only sign-in on the public internet, so on Podway your Hermes opens only for you. If you press “Make public” or add your own domain, anyone can reach its sign-in page, and only the password protects it. We advise against both.",
         source: { label: "Hermes docs", href: "https://hermesagent.com/docs/user-guide/features/webapp-auth" },
       },
       {

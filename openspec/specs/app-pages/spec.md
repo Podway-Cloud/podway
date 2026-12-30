@@ -60,7 +60,7 @@ works without it); the Kroki page SHALL say it has no login so it stays private 
 mode); the Password Pusher page SHALL say only the signed-in owner creates pushes (sign-ups off), that opening a push link needs
 no account but the pod's address must be public for recipients to reach it, and that chat link previews can use up a view
 (the 1-click retrieval step avoids it); the Hermes Agent page SHALL say it is for one person and
-opens only for its owner, that the sign-in is `admin` with the password in the Secrets tab, that a model key is needed and billed by its
+opens only for its owner, that "Make public" or an own domain leaves only the password in front of it (advised against), that the sign-in is `admin` with the password in the Secrets tab, that a model key is needed and billed by its
 provider, that Telegram answers only the owner's account, that a Claude Pro plan does not work as its model, and that app links such as
 Gmail run through Nous Research. For an app that flags every GitHub release pre-release (LibreChat,
 `plainTagIsStable`), the facts line counts a plain `vX.Y.Z` tag as its latest stable release. A page MAY end "Before you start" with links to how-to posts
