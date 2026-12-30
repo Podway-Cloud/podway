@@ -27,8 +27,8 @@ function specificWords(app: HostApp) {
 }
 
 describe("per-app hosting pages", () => {
-  it("are exactly listmonk, vaultwarden, paperless-ngx, open-webui, librechat, anythingllm, openclaw, uptime-kuma, checkmate, kroki, password-pusher and headscale", () => {
-    expect(HOST_APPS.map((a) => a.slug)).toEqual(["listmonk", "vaultwarden", "paperless-ngx", "open-webui", "librechat", "anythingllm", "openclaw", "uptime-kuma", "checkmate", "kroki", "password-pusher", "headscale"]);
+  it("are exactly listmonk, vaultwarden, paperless-ngx, open-webui, librechat, anythingllm, openclaw, hermes-agent, uptime-kuma, checkmate, kroki, password-pusher and headscale", () => {
+    expect(HOST_APPS.map((a) => a.slug)).toEqual(["listmonk", "vaultwarden", "paperless-ngx", "open-webui", "librechat", "anythingllm", "openclaw", "hermes-agent", "uptime-kuma", "checkmate", "kroki", "password-pusher", "headscale"]);
   });
 
   // Source scan (policy check): the landings are server components with CSS modules, so the test reads their

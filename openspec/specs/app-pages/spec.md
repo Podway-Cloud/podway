@@ -11,7 +11,7 @@ rules: `docs/runbooks/app-pages.md`; copy rules (research, length, structure, vo
 ### Requirement: Per-app hosting pages
 
 `/host/<slug>` SHALL exist, statically rendered, for exactly the apps in `HOST_APPS` (`apps/web/lib/host-pages.ts`):
-`listmonk`, `vaultwarden`, `paperless-ngx`, `open-webui`, `librechat`, `anythingllm`, `openclaw`, `uptime-kuma`,
+`listmonk`, `vaultwarden`, `paperless-ngx`, `open-webui`, `librechat`, `anythingllm`, `openclaw`, `hermes-agent`, `uptime-kuma`,
 `checkmate`, `kroki`, `password-pusher`, `headscale`. Any other slug SHALL 404, and in the self-host edition every
 `/host/*` SHALL 404 (no public marketing surface). Each page (v2) SHALL show, in order: the header (logo, Apps,
 Pricing, theme toggle, Sign in); a centered hero with the app icon, the H1 "Host <App> on Podway" (a domain is optional, so it is not the headline promise), a
@@ -59,7 +59,10 @@ works without it); the Kroki page SHALL say it has no login so it stays private 
 (and diagrams.net) is not installed (Mermaid needs a Medium pod), and that diagrams cannot read files or fetch links (secure
 mode); the Password Pusher page SHALL say only the signed-in owner creates pushes (sign-ups off), that opening a push link needs
 no account but the pod's address must be public for recipients to reach it, and that chat link previews can use up a view
-(the 1-click retrieval step avoids it). For an app that flags every GitHub release pre-release (LibreChat,
+(the 1-click retrieval step avoids it); the Hermes Agent page SHALL say it is for one person and
+opens only for its owner, that the sign-in is `admin` with the password in the Secrets tab, that a model key is needed and billed by its
+provider, that Telegram answers only the owner's account, that a Claude Pro plan does not work as its model, and that app links such as
+Gmail run through Nous Research. For an app that flags every GitHub release pre-release (LibreChat,
 `plainTagIsStable`), the facts line counts a plain `vX.Y.Z` tag as its latest stable release. A page MAY end "Before you start" with links to how-to posts
 (`guides`). Copy SHALL read easily on a phone: plain words, short one-idea
 sentences, and a 2–4 word explanation of a technical term (CSV, SQL, SMTP, OCR, API key, HTTPS, snapshot) on
@@ -177,9 +180,9 @@ page must be classified (test/cta-routing.test.ts).
 
 #### Scenario: The 2026-11-18 decision posts
 - **WHEN** a visitor opens /blog/openclaw-vs-hermes or /blog/librechat-vs-anythingllm
-- **THEN** they see the owner-approved text word for word, a bolded verdict first, our own screenshots with a
+- **THEN** they see the owner-approved text, a bolded verdict first, our own screenshots with a
   caption (no Hermes images), no FAQ and no "Tested on" box; the call to action links /start?app=openclaw and
-  /host/openclaw, or /start?app=librechat and /start?app=anythingllm; /host/openclaw lists the first post under
+  /start?app=hermes-agent (the first post also links /host/hermes-agent, since Hermes is on Podway from 2026-12-30), or /start?app=librechat and /start?app=anythingllm; /host/openclaw lists the first post under
   "Guides", and /host/librechat and /host/anythingllm list the second in their `guides`
 
 #### Scenario: A removed or merged post

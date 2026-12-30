@@ -33,7 +33,7 @@ const nextConfig = {
       // /apps + /radar removed (owner, 2026-10-08). The apps that have a /host/<slug> page now (2026-11-15)
       // move there for good (301); every other /apps link still lands on the landing's app list (307).
       // Keep this slug list in step with HOST_APPS (lib/host-pages.ts) — e2e/host-pages.spec.ts checks it.
-      { source: "/apps/:slug(listmonk|vaultwarden|paperless-ngx|open-webui|librechat|anythingllm|openclaw|uptime-kuma|checkmate|kroki|password-pusher|headscale)", destination: "/host/:slug", statusCode: 301 },
+      { source: "/apps/:slug(listmonk|vaultwarden|paperless-ngx|open-webui|librechat|anythingllm|openclaw|hermes-agent|uptime-kuma|checkmate|kroki|password-pusher|headscale)", destination: "/host/:slug", statusCode: 301 },
       { source: "/apps", destination: "/#apps", permanent: false },
       { source: "/apps/:slug", destination: "/#apps", permanent: false },
       { source: "/radar", destination: "/", permanent: false },

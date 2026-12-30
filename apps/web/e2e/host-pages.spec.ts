@@ -12,6 +12,7 @@ const APPS = [
   { slug: "anythingllm", name: "AnythingLLM", cta: "Start my AnythingLLM" },
   // Owner-approved copy in its own sections (no v2 lists, no hosting box).
   { slug: "openclaw", name: "OpenClaw", cta: "Start my OpenClaw", headings: ["What you need", "Is it safe?", "What does it cost?", "Why run it on Podway", "FAQ"] },
+  { slug: "hermes-agent", name: "Hermes Agent", cta: "Start my Hermes Agent" },
   { slug: "uptime-kuma", name: "Uptime Kuma", cta: "Start my Uptime Kuma" },
   { slug: "checkmate", name: "Checkmate", cta: "Start my Checkmate" },
   { slug: "kroki", name: "Kroki", cta: "Start my Kroki" },

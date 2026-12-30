@@ -659,7 +659,7 @@ Once it works, you hit the next wall: Remote Control only lives as long as the c
     // Brief. Reader: someone who wants a personal AI assistant they can text from their phone and keeps seeing both names. Question: "OpenClaw or Hermes Agent, which should I use?"
     // Modelled on: Composio (Sep 2026), Hongkiat, Falcão (3-week homelab test), Parallel, innFactory (research/openclaw-vs-hermes-best-articles-2026-11-18.md). Next step: start OpenClaw on Podway, or self-host Hermes.
     // Evidence: both MIT, both reach Telegram/WhatsApp/Signal/Slack/Discord (GitHub + docs, 18 Nov 2026). Both use pairing codes for unknown DM senders (docs.openclaw.ai "OpenClaw and Hermes Agent"; Parallel; dev check 18 Nov). Hermes: refuses clearly dangerous commands, approvals deny on timeout, YOLO off; turns finished work into skills; venture-backed Nous Research with optional paid services; imports OpenClaw setup (hermes claw migrate), memory doesn't carry cleanly. Upstream OpenClaw: no sandbox for programs unless turned on; many security fixes in 2026; non-profit foundation, no paid tier; memory in readable files.
-    // Podway facts (dev tests 16-17 Nov): only the owner's Telegram account gets answers, strangers ignored, groups blocked; programs it runs have no internet; reminders on (one-shot reminder delivered on time); /usage full shows cost per reply. Hermes is NOT offered on Podway.
+    // Podway facts (dev tests 16-17 Nov): only the owner's Telegram account gets answers, strangers ignored, groups blocked; programs it runs have no internet; reminders on (one-shot reminder delivered on time); /usage full shows cost per reply. Hermes is on Podway since 2026-12-30 (environments/hermes-agent).
     // v2 18 Nov: rewritten after founder said posts are dry and look like twins — built around what you'd ask each one, no shared section names.
     // IMAGES (own, redacted): 1) ~/inbox/openclaw-shots/openclaw-start-usage-model.jpg after the first OpenClaw example, caption "OpenClaw in Telegram: a greeting, cost per reply, and the model picker."; 2) ~/inbox/oc-gtm/oc-sandbox-defaults.png in the safety section, caption "On Podway, OpenClaw's programs run in a sandbox with no internet." No Hermes screenshots (not on Podway; never others' images).
     // URL: /blog/openclaw-vs-hermes
@@ -670,9 +670,9 @@ Once it works, you hit the next wall: Remote Control only lives as long as the c
     description:
       "Start with OpenClaw if you want an assistant that gets things done from your chat app today, and look at Hermes Agent if you want one that quietly gets better at your routine.",
     date: "2026-11-18",
-    updated: "2026-11-18",
+    updated: "2026-12-30",
     tags: ["openclaw", "hermes-agent", "ai-assistant", "telegram", "self-host", "comparison"],
-    cta: { lead: "", label: "Start your OpenClaw", href: "/start?app=openclaw", alt: { label: "More about OpenClaw on Podway", href: "/host/openclaw" } },
+    cta: { lead: "", label: "Start your OpenClaw", href: "/start?app=openclaw", alt: { label: "Start your Hermes Agent", href: "/start?app=hermes-agent" } },
     body: `**If you want an assistant that gets things done from your chat app today, start with OpenClaw. If you want one that quietly gets better at your routine, look at Hermes Agent.**
 
 Both are free, open-source AI assistants you text from Telegram, WhatsApp, Slack or similar. Both remember you and run small jobs on a schedule. The difference shows up in what happens after the first week.
@@ -703,11 +703,11 @@ OpenClaw is run by a non-profit foundation and has no paid tier. Hermes comes fr
 
 Start with OpenClaw. If you later want the learning side, Hermes can import an OpenClaw setup, though some of what your assistant learned about you may not come along.
 
-## OpenClaw on Podway
+## Running either one on Podway
 
 We run OpenClaw with the locking-down already done: it answers only your Telegram account, ignores everyone else, and the programs it starts have no internet. You paste a Telegram bot token, your Telegram user ID and an OpenRouter key (a password-like code for the AI models). Connect your Claude or Codex plan too and an AI admin on the pod checks that the bot and the model are connected, tells you plainly which one is missing, and takes a snapshot before every upgrade. In Telegram, \`/usage full\` shows what each reply cost.
 
-We don't offer Hermes. If it fits you better, run it on your own server.`,
+We run Hermes Agent too, with the same rule: on Telegram it answers only you. The AI admin tells you if its model key is missing and reads the code of a skill before it installs one for you. [See Hermes Agent on Podway](/host/hermes-agent).`,
   },
   {
     // Brief. Reader: someone choosing a private AI chat for themselves or a small team, deciding between these two. Question: "LibreChat or AnythingLLM, which should I use?"

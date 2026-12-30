@@ -878,6 +878,129 @@ export const HOST_APPS: readonly HostApp[] = [
     ],
     related: [],
   },
+  // Brief. Reader: someone who wants a personal AI agent that runs all day and remembers them, but no server to look after.
+  // Question: "Can I run Hermes Agent without setting up a server, and what does it need from me?" Modelled on: the Build to
+  // Launch guide (2026-07-15), prshant01's week-long test (dev.to, 2026-06-01), George Larson's critical review (dev.to,
+  // 2026-03-20) and Hermes' own docs, read 2026-12-30. Next step: start your Hermes Agent.
+  // Tests: a copy of the env's container (v1.1.2) on a dev pod, 2026-12-30, free OpenRouter model, demo bakery.
+  {
+    slug: "hermes-agent",
+    name: "Hermes Agent",
+    ctaName: "Hermes Agent",
+    logo: "/selfhost-apps/hermes-agent.svg",
+    frameHost: "hermes.yourdomain.com",
+    minSize: "s",
+    title: "Hermes Agent Hosting with Backups and Updates | Podway",
+    description:
+      "Your own Hermes Agent, on all day in the browser or on Telegram. It remembers you, runs jobs on a schedule and saves new skills. One Small pod free during early access.",
+    sub: "A personal AI agent that remembers you, works on a schedule and stays on when your laptop is closed.",
+    category: "UtilitiesApplication",
+    // environments/hermes-agent/podway.yaml + LICENSE: MIT.
+    license: "MIT",
+    sourceUrl: "https://github.com/NousResearch/hermes-agent",
+    version: "v1.1.2",
+    // Test copy 2026-12-30 (v1.1.2): a made-up bakery in Porto. No key, address, email or account name on screen.
+    gallery: [
+      shot("hermes-agent", "1-chat", "Tell it once how you like your answers. It uses that from then on.", "A Hermes Agent chat where a demo bakery asks for short answers in euros and gets three butter price sources with links"),
+      shot("hermes-agent", "2-approve", "Ask for a daily job in plain words. Hermes shows the plan and waits for your OK.", "Hermes Agent asking to approve a weekday 8:00 weather check, with Deny and Allow buttons"),
+      shot("hermes-agent", "3-inbox", "Results wait in the inbox, one short line if that is what you asked for.", "The Hermes Agent inbox with one line saying it is not a good day for the outdoor tables"),
+      shot("hermes-agent", "4-routine", "Each routine shows when it last ran, if it worked, and when it runs next.", "A Hermes Agent routine set for Monday to Friday at 8:00 AM with one successful run"),
+      shot("hermes-agent", "5-skill", "It can save how it did a job, so next week you just ask again.", "A Hermes Agent chat that wrote a butter price note and saved the steps as a skill"),
+      shot("hermes-agent", "6-chat-apps", "Telegram is the one Podway sets up. The others need their own setup.", "Hermes Agent's Messaging page listing Telegram, Discord, Slack and other chat apps"),
+    ],
+    why: [
+      {
+        // Test copy: the preference landed in memories/USER.md and was applied in the next answers; it survived a new container.
+        title: "You explain yourself once",
+        body: "We told it we run a bakery, want short answers and think in euros. It wrote that down, and the next answers were short and in euros.",
+      },
+      {
+        // Test copy: "Every weekday at 8:00…" → approval card → routine; one run by hand: 53 s, succeeded, result in the inbox.
+        title: "It works while you do something else",
+        body: "Write “every weekday at 8:00, check the weather and tell me if it is a day for the outdoor tables”. Hermes makes the routine, asks for your OK, and leaves the answer in your inbox.",
+      },
+      {
+        // Test copy: skill weekly-butter-price-note, saved on request, with steps, fallbacks and pitfalls.
+        // Docs (features/skills, read 2026-12-30): it also records a non-trivial workflow on its own, and when corrected.
+        title: "It keeps what it learned",
+        body: "After it wrote a weekly butter price note, we asked it to save the steps as a skill (a recipe it can follow again). It also does this on its own after longer jobs.",
+        source: { label: "Hermes docs", href: "https://hermesagent.com/docs/user-guide/features/skills" },
+      },
+    ],
+    limits: [
+      {
+        // Build to Launch (Jenny Ouyang), 2026-07-15, free part, read 2026-12-30.
+        title: "Check its work",
+        body: "It can be wrong and sound sure. One person who uses it for real work wrote: “It can mark the wrong result done.”",
+        source: { label: "Build to Launch", href: "https://buildtolaunch.substack.com/p/hermes-agent-guide" },
+      },
+      {
+        // webapp-auth docs: "Hermes is a personal agent with one owner… Everyone who signs in acts as you". podway.yaml: preview private.
+        title: "It is for one person",
+        body: "Everyone who signs in shares the same chats, memory and tools. Its makers also say not to put a password-only sign-in on the public internet, so on Podway your Hermes opens only for you.",
+        source: { label: "Hermes docs", href: "https://hermesagent.com/docs/user-guide/features/webapp-auth" },
+      },
+      {
+        // docs (features/memory): MEMORY.md 2,200 + USER.md 1,375 characters.
+        title: "Its memory is short",
+        body: "The notes it always has in mind hold about 600 words in total. When they are full, it has to merge or drop some.",
+        source: { label: "Hermes docs", href: "https://hermesagent.com/docs/user-guide/features/memory" },
+      },
+      {
+        // `hermes connectors --help` (v1.1.2): "the app accounts Hermes uses through Nous Portal"; seen 2026-12-30.
+        title: "Gmail and other app links go through its makers",
+        body: "If you connect Gmail, Google Calendar or Notion on the Connections page, that link runs through Nous Research, the company behind Hermes. Chat, memory and routines work without it.",
+      },
+    ],
+    alternatives: [
+      { when: "You want to build up your assistant yourself, from a big store of add-ons", pick: "OpenClaw" },
+      { when: "You want an AI chat for a team, with a login for each person", pick: "LibreChat or Open WebUI" },
+      { when: "You mostly want answers from your own documents", pick: "AnythingLLM" },
+    ],
+    before: [
+      // podway.yaml: ADMIN_PASSWORD generated, user admin.
+      "Sign in as “admin”. The password is in your pod's Secrets tab.",
+      // podway.yaml: OPENROUTER_API_KEY optional; without it the first screen asks for a provider.
+      "Have a key for an AI model (a password-like code), for example from OpenRouter. Without one, Hermes opens and asks you to pick a provider.",
+      "Set a spending limit on that key. The software is free, but the model provider bills you for what Hermes uses.",
+      // podway.yaml: TELEGRAM_BOT_TOKEN + TELEGRAM_OWNER_ID; unauthorized_dm_behavior: ignore.
+      "For Telegram, create a bot with @BotFather and have your numeric Telegram ID ready. The bot answers only that account.",
+    ],
+    guides: [{ label: "OpenClaw or Hermes Agent? Which one to use", href: "/blog/openclaw-vs-hermes" }],
+    aiLine: "Then an AI admin tells you if the model or Telegram is missing, reads the code of a Hermes skill before it installs one you asked for, and takes a snapshot before every upgrade.",
+    firstStep: { title: "Give Hermes its first job", how: "If Hermes asks for an AI provider, pick one first. Then type a job in plain words, for example: Every weekday at 8:00, tell me today's weather." },
+    faqs: [
+      {
+        // docs (integrations/providers) read 2026-12-30: ChatGPT sign-in offered; Claude only on Max plus bought extra credits.
+        q: "Can I use my ChatGPT or Claude plan as the model?",
+        a: "Hermes offers a sign-in with a ChatGPT plan. A Claude Pro plan does not work, and Claude Max works only with extra usage credits that you buy. The simplest way is a key from OpenRouter or another provider. [See the providers list](https://hermesagent.com/docs/integrations/providers).",
+      },
+      {
+        // compose.yaml: no Docker socket, only ./data mounted, NET_RAW/NET_ADMIN dropped. docs (security): approvals.
+        q: "What can it touch on my pod?",
+        a: "Its own files, not the rest of the pod. It runs in a closed-off space of its own there. It can still open web pages and run programs inside that space, and it asks you before risky commands.",
+      },
+      {
+        // Test copy: web_search and the built-in browser ran with only a model key set.
+        q: "Do I need a second key for web search?",
+        a: "No. With only a model key, it searched the web and opened pages in its built-in browser.",
+      },
+      {
+        // docs (guides/migrate-from-openclaw): preview first; cron jobs are not moved.
+        q: "Can I move from OpenClaw?",
+        a: "Hermes has an import tool that shows what it will copy before it starts. Scheduled jobs do not come along, so you make those again. [Read the steps](https://hermesagent.com/docs/guides/migrate-from-openclaw).",
+      },
+      {
+        // Test copy: container removed and made again; chats, memory, skill and routine were all there. State is ./data.
+        q: "Does an update wipe its memory?",
+        a: "No. Chats, memory, skills and routines are stored apart from the program, so they stay when it is updated.",
+      },
+    ],
+    related: [
+      { name: "OpenClaw", href: "/host/openclaw", note: "the other popular personal assistant, on Telegram" },
+      { name: "Open WebUI", href: "/host/open-webui", note: "a plain AI chat, if you don't need an agent" },
+    ],
+  },
   // Brief. Reader: someone who runs a website, a shop or a few services and wants to hear the moment one goes down.
   // Question: "Can I run Uptime Kuma without a server to look after?" Modelled on: the HN threads cited below and
   // the owner-approved /blog/checkmate-vs-uptime-kuma. Next step: start your Uptime Kuma.
