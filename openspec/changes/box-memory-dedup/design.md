@@ -57,6 +57,8 @@ Alternative: keep memfd and add virtio-pmem for the image — much larger change
 **D3. KSM settings stay (`run=1`, `pages_to_scan=2000`, `sleep_millisecs=200`) until measured.**
 That scans about 40 MB/s. With ~100 GiB mergeable, a full pass takes about 45 minutes, which is
 acceptable for long-lived pods. Tune only if ksmd CPU or merge lag is a measured problem.
+**Measured 2026-12-30:** merge lag held up night updates on Phoenix, so `pages_to_scan=20000` there and in
+`bootstrap-box.sh`. Server 1 is unchanged.
 
 **D4. Pressure reclaim: a host watcher using the guest's `memory.reclaim`.**
 `scripts/incus/box/mem-pressure.sh`, run by `podway-mem-pressure.service` on the host every 60 s:
