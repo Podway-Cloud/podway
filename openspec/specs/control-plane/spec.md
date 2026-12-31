@@ -814,6 +814,12 @@ SHALL leave state unchanged rather than starting a duplicate.
 - **THEN** the pod record SHALL list it, it SHALL start on the pod, and the existing agent's session
   SHALL be unaffected
 
+#### Scenario: Connect on an agent the pod does not run yet
+
+- **WHEN** the owner's Connect request names an agent that is not on the pod ("Add Codex")
+- **THEN** the control plane SHALL add it first, under the same rules, and answer with the link or code of the
+  login that the add started, and SHALL NOT restart that login
+
 #### Scenario: Not the owner
 
 - **WHEN** a non-owner attempts to add an agent

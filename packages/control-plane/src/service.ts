@@ -4605,9 +4605,19 @@ export class PodService {
    * browser) or device code. A pod that starts agents on Connect (`connected: false`) runs none until asked;
    * reconnectAgent's /agent/relogin is the trigger. Every other pod started its login at boot, and restarting
    * that one would cost the owner the link he may already have open: null, the caller keeps polling.
+   * An agent the pod does not run yet is added first (addAgent's rules apply).
    */
   async connectAgent(ownerId: string, id: string, agent: string, codexLogin: "browser" | "device" = "browser"): Promise<string | null> {
-    const a = (await this.podHealth(ownerId, id)).agents.find((x) => x.id === agent);
+    const rec = await this.owned(ownerId, id);
+    const { agents } = await this.podHealth(ownerId, id);
+    // "Add Codex": the agent is not on the pod yet. Adding it starts its login, so never restart that one below.
+    const known = rec.agents?.length ? rec.agents : agents.map((x) => x.id);
+    if (known.length && !known.includes(agent as AgentCli)) {
+      await this.addAgent(ownerId, id, agent);
+      const added = await this.authStateOf(ownerId, id, agent);
+      return added?.state === "login-pending" ? added.value : null;
+    }
+    const a = agents.find((x) => x.id === agent);
     const st = a?.authState;
     if (st?.state === "login-pending") return st.value;
     if (a?.connected !== false) return null;

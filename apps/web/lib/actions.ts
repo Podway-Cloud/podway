@@ -1,7 +1,6 @@
 "use server";
 
 import { recentDuplicate } from "@/lib/launch-guard";
-import type { AgentAuthState } from "@podway/shared";
 
 import { revalidatePath } from "next/cache";
 import { randomUUID } from "node:crypto";
@@ -103,56 +102,6 @@ export async function getCodexPairingCode(
 /** Whether the pod's Codex remote-control daemon is up — i.e. this pod is registered
  * and available in the user's Codex app. NOT a claim that a device is paired (that
  * lives server-side and isn't observable from the pod). Non-throwing. */
-/** Per-agent truth from the pod's /healthz (multi-agent agent cards). Empty when
- * the pod is unreachable, asleep, or its image predates per-agent reporting —
- * the cards degrade to legacy pod-level signals rather than guessing. */
-export async function getAgentStates(
-  slug: string,
-): Promise<
-  {
-    id: string;
-    window: number | null;
-    authed: boolean;
-    loginExpired?: boolean;
-    needsReauth?: boolean;
-    /** The login's HARD expiry (ms) — drives the cockpit's "expiring soon · Reconnect" affordance. */
-    expiresAt?: number | null;
-    rcActive: boolean;
-    authUrl?: string | null;
-    sessionUrl?: string | null;
-    authState?: AgentAuthState;
-    connected?: boolean;
-  }[]
-> {
-  const user = await requireUser();
-  return getPodService()
-    .agentStates(user.id, slug)
-    .then((agents) =>
-      // Clean a trailing sentence-period an older pod-agent scraped onto the RC session URL
-      // (…/session_x. → the "Open in Claude" link 404s). The reconcile already cleans the DB copy,
-      // but the cockpit's live href reads THIS (healthz) value, so clean it here too until every pod
-      // runs the pod-agent extractLinks fix. Applies to sessionUrl + authUrl.
-      agents.map((a) => ({
-        ...a,
-        sessionUrl: a.sessionUrl?.replace(/[.,;:!?]+$/, "") ?? a.sessionUrl,
-        authUrl: a.authUrl?.replace(/[.,;:!?]+$/, "") ?? a.authUrl,
-      })),
-    )
-    .catch(() => []);
-}
-
-/** Is the pod's app actually serving on its preview port? The pod reports whether
- * anything LISTENS there, which is the honest way to tell a real page from a dead
- * preview — an iframe is cross-origin, so its contents can never be inspected.
- * null = unknown (pod unreachable, or an image too old to report it). */
-export async function getPodAppListening(slug: string): Promise<boolean | null> {
-  const user = await requireUser();
-  const m = await getPodService()
-    .podMetrics(user.id, slug)
-    .catch(() => null);
-  return m?.app ? m.app.listening : null;
-}
-
 /** Run the pod's doctor. `fix` applies the safe repairs. */
 export async function runPodDoctor(
   slug: string,

@@ -59,6 +59,24 @@ describe("connectAgent: the Connect step asks the pod to start the login", () =>
     expect(relogins()).toBe(0);
   });
 
+  it("an agent the pod does not run yet is added, and the login the add started is kept", async () => {
+    const id = await runningPod();
+    const added: string[] = [];
+    provider.addAgent = async (_id: string, a: string) => {
+      added.push(a);
+      provider.agentStatesResult = [{ id: "codex", window: 1, authed: false, rcActive: false, connected: false, authState: { state: "login-pending", value: "https://auth.openai.com/x", issuedAt: 1, expiresAt: Date.now() + 60_000 } }] as never;
+      return { window: 1 };
+    };
+    await svc["store"].update(id, { agents: ["claude-code"] }); // a cloud launch lists only the primary
+    await expect(svc.connectAgent("stranger", id, "codex")).rejects.toThrow();
+    expect(added).toEqual([]);
+    expect(await svc.connectAgent("u", id, "codex")).toBe("https://auth.openai.com/x");
+    expect(await svc.connectAgent("u", id, "codex")).toBe("https://auth.openai.com/x"); // a retry adds nothing
+    expect(added).toEqual(["codex"]);
+    expect((await svc.getPod("u", id)).agents).toEqual(["claude-code", "codex"]);
+    expect(relogins()).toBe(0);
+  });
+
   it("refuses someone else's pod", async () => {
     const id = await runningPod();
     provider.agentStatesResult = agent({ connected: false });

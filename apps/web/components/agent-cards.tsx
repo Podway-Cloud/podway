@@ -25,12 +25,12 @@ import {
   addPodAgent,
   restoreRemoteControl,
   revertToSubscription,
-  getAgentStates,
   getCodexRcActive,
   getCodexDevices,
   setCodexRc,
   forgetCodexDevice,
 } from "@/lib/actions";
+import { getAgentStates } from "@/lib/api-fetch";
 
 const LABELS: Record<string, string> = { "claude-code": "Claude", codex: "Codex" };
 const label = (a: string) => LABELS[a] ?? a;
@@ -115,7 +115,6 @@ export default function AgentCards({
   agentsOnPod,
   addableAgents = [],
   onEnable,
-  enabling = null,
   sessionUrl,
   authedAt,
   updateAvailable = false,
@@ -136,8 +135,6 @@ export default function AgentCards({
    * pod always shows Claude AND Codex, on or off (velsa, 2026-08-23). */
   addableAgents?: string[];
   onEnable?: (id: string) => void;
-  /** The agent id currently being enabled (spinner on its button); null when idle. */
-  enabling?: string | null;
   sessionUrl: string | null;
   authedAt: string | null;
   /** The pod has a newer image available — a pre-multi-agent image can't run Codex remote control
@@ -636,11 +633,10 @@ export default function AgentCards({
       <Button
         variant="outline"
         size="sm"
-        disabled={enabling !== null}
         className="shrink-0"
         onClick={() => onEnable?.(id)}
       >
-        {enabling === id ? (<><Loader2 className="size-3.5 animate-spin" /> Enabling…</>) : (<>Enable {label(id)}…</>)}
+        Enable {label(id)}…
       </Button>
     </SettingRow>
   );

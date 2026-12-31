@@ -28,7 +28,6 @@ import {
   resizePodLive,
   getPodSessionUrl,
   getPodAuthUrl,
-  addPodAgent,
   markWalkthroughSeen,
   sendAgentSigninCode,
   getPodIssues,
@@ -725,7 +724,6 @@ export default function PodCockpit(props: PodCockpitProps) {
   const agentsKey = (podAgents.length ? podAgents : [agent]).join(",");
   // Stable across renders (keyed by content) — effects and the connect tour depend on it.
   const agentsOnPod = useMemo(() => agentsKey.split(","), [agentsKey]);
-  const [addingAgent, setAddingAgent] = useState<string | null>(null);
   const agentName = isCodex ? "Codex" : "Claude";
   const subscription = isCodex ? "OpenAI" : "Claude";
 
@@ -1196,17 +1194,11 @@ export default function PodCockpit(props: PodCockpitProps) {
       ),
       confirmLabel: `Add ${agentLabel(a)}`,
       run: () => {
-        setAddingAgent(a);
         setActionError(null);
         track("pod_agent_added", { pod_id: slug, environment: environmentName, agent: a });
-        void addPodAgent(slug, a)
-          .then((r) => {
-            if (r?.error) setActionError(`Couldn't add ${agentLabel(a)}: ${r.error}`);
-            // Straight on to sign-in (codex-first-class 3.1): the next step was a separate button the
-            // owner had to find on the refreshed card.
-            else setWiz(`signin:${a}`);
-          })
-          .finally(() => setAddingAgent(null));
+        // Straight to sign-in, which adds the agent itself (connectAgent). Waiting here for the add left only
+        // "Enabling…" on a button for up to 3 minutes, and most owners walked away (PostHog, 2026-12).
+        setWiz(`signin:${a}`);
       },
     });
 
@@ -1887,7 +1879,6 @@ export default function PodCockpit(props: PodCockpitProps) {
                 agentsOnPod={agentsOnPod}
                 addableAgents={status === "running" ? addableAgents : []}
                 onEnable={enableAgent}
-                enabling={addingAgent}
                 sessionUrl={sessionUrl}
                 authedAt={props.authedAt}
                 updateAvailable={updateAvailable}

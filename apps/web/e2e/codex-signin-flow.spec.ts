@@ -242,4 +242,29 @@ test.describe("on a computer", () => {
     await page.getByRole("button", { name: "Get a new link" }).click();
     await expect(card.getByRole("link", { name: /Sign in with ChatGPT/ })).toHaveAttribute("href", link2, { timeout: 30_000 });
   });
+
+  // PostHog, 2026-12: 13 owners pressed "Add Codex", 1 reached the sign-in link. The add was a server action, so it
+  // waited in the App Router's single lane behind the page's polls of a pod still starting its app (7 s to 164 s,
+  // "Enabling…" all along); an owner who left first never had Codex added at all.
+  test("Add Codex opens the sign-in at once, even while a slow server action holds the page's lane", async ({ page }) => {
+    test.setTimeout(150_000);
+    await login(page, "approved");
+    const slug = await launchPod(page, "nextjs-starter", { name: "Codex slow lane" });
+    const link = "https://auth.openai.com/oauth/authorize?response_type=code&code_challenge=s1&state=s1";
+    await scriptPodHealth(slug, { codexAuthed: false, codexRcActive: false, codexAuthUrl: link });
+    let hold = false; // every server action from here on takes 25 s, "Add" too if it is ever one again
+    await page.route(`**/dashboard/pods/${slug}**`, async (route) => {
+      if (hold && route.request().method() === "POST" && route.request().headers()["next-action"])
+        await new Promise((r) => setTimeout(r, 25_000));
+      await route.continue().catch(() => undefined);
+    });
+    await page.goto(`/dashboard/pods/${slug}`);
+    const enable = page.getByRole("button", { name: /enable codex/i });
+    await expect(enable).toBeVisible({ timeout: 30_000 });
+    hold = true;
+    await enable.click();
+    await page.locator("[role=alertdialog]").getByRole("button", { name: /^add codex$/i }).click();
+    await expect(page.getByText("Starting sign-in…").or(page.getByRole("link", { name: /Sign in with ChatGPT/ })).first()).toBeVisible({ timeout: 3_000 });
+    await expect(page.getByRole("link", { name: /Sign in with ChatGPT/ })).toHaveAttribute("href", link, { timeout: 12_000 });
+  });
 });

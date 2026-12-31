@@ -1,3 +1,5 @@
+import type { PodAgentState } from "@podway/shared";
+
 /**
  * Client-side JSON GET for the cockpit's polled reads.
  *
@@ -26,3 +28,9 @@ export async function apiGet<T>(path: string): Promise<T> {
   }
   return (await res.json()) as T;
 }
+
+/** The pod page's two polled reads. */
+export const getAgentStates = (slug: string) =>
+  apiGet<PodAgentState[]>(`/api/pods/${encodeURIComponent(slug)}/agents`);
+export const getPodAppListening = (slug: string) =>
+  apiGet<boolean | null>(`/api/pods/${encodeURIComponent(slug)}/app-listening`);

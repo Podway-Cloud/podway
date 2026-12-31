@@ -1311,6 +1311,14 @@ unavailable and point at the software update, rather than guessing.
   delivered to that agent's window server-side, never typed over the terminal socket (which follows
   the ACTIVE window and can land on the wrong CLI)
 
+#### Scenario: Adding an agent opens its sign-in at once
+
+- **WHEN** the owner confirms "Add Codex", also on a pod that is still starting its app
+- **THEN** the agent's sign-in page SHALL open at once and show "Starting sign-in…" while the agent is added, never a
+  busy button on the pod page. The add and the page's polled reads (agent states, app listening) SHALL be route
+  requests, not server actions: those run one at a time per page, so a slow poll delayed the add by minutes, and
+  leaving the page dropped it
+
 #### Scenario: Claude's hand-off stays direct
 
 - **WHEN** a Claude session URL is available for THAT agent

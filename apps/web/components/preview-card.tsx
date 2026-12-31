@@ -4,7 +4,8 @@ import { memo, useEffect, useRef, useState } from "react";
 import { ArrowUpRight, Eye, Globe, Loader2, Lock, RotateCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { CopyCodeButton } from "@/components/copy-code-button";
-import { getPodAppListening, recordAppOpened } from "@/lib/actions";
+import { recordAppOpened } from "@/lib/actions";
+import { getPodAppListening } from "@/lib/api-fetch";
 
 /**
  * The pod's live preview, as a browser-window card rather than a lone button in an

@@ -5,7 +5,8 @@ import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Loader2 } from "lucide-react";
 import { qk } from "@/lib/query-keys";
-import { getAgentStates, getPodAuthUrl, reconnectAgent, sendAgentSigninCode } from "@/lib/actions";
+import { getAgentStates } from "@/lib/api-fetch";
+import { getPodAuthUrl, reconnectAgent, sendAgentSigninCode } from "@/lib/actions";
 import { connectAgent } from "@/lib/connect-agent-client";
 import { signinDone, signinValue } from "@/lib/agent-signin-flow";
 import { trackSigninResult } from "@/lib/track";
@@ -326,9 +327,12 @@ export default function ClaudeSigninWizard({
               <ConnectHeader brand="codex" reconnect={mode === "reconnect"} />
               {/* The switch stays in place while the chosen login starts, so a switch never makes it vanish. */}
               <CodexMethodSwitch value={phoneSwitch || (phone && !didPhone.current) ? "device" : codexLogin.current} onChange={() => {}} disabled />
-              <p role="status" className="flex items-center gap-2 text-[13.5px] text-muted-foreground">
-                <Loader2 className="size-4 shrink-0 animate-spin" /> Starting sign-in…
-              </p>
+              {/* Never a spinner under "Couldn't start the sign-in". */}
+              {!error && (
+                <p role="status" className="flex items-center gap-2 text-[13.5px] text-muted-foreground">
+                  <Loader2 className="size-4 shrink-0 animate-spin" /> Starting sign-in…
+                </p>
+              )}
             </div>
           ) : isCodex && authUrl?.startsWith("https://") ? (
             <ConnectAgent
