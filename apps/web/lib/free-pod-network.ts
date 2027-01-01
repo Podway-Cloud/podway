@@ -1,6 +1,6 @@
 import "server-only";
 
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { isIPv6 } from "node:net";
 import { createAppDb, freePodNetworks, session, and, eq, gt, ne, inArray, sql } from "@podway/db";
 import { stripeConfigured } from "@podway/control-plane";
@@ -8,6 +8,7 @@ import { isAdmin } from "./access-rules";
 import { editionOss } from "./session";
 import { getBillingService } from "./pod-service";
 import { accountMeta } from "./attribution";
+import { getPostHogClient } from "./posthog-server";
 import { createLogger } from "@podway/shared/log";
 
 const log = createLogger("web");
@@ -79,6 +80,22 @@ async function onFreePath(userId: string, email: string, offer: string | null): 
   return !billing.hasCard && billing.creditCents <= 0;
 }
 
+const countedRefusals = new Set<string>();
+/** Count a refused free pod in PostHog: the reason only, never who. One event per account and reason, so a retry
+ * is not a second person. ponytail: remembered per process, so a deploy can count someone again. */
+export function countFreePodRefusal(userId: string, reason: "relay-email" | "new-github" | "quiet-github" | "network" | "denied"): void {
+  const key = `${userId}:${reason}`;
+  if (countedRefusals.has(key)) return;
+  countedRefusals.add(key);
+  try {
+    const ph = getPostHogClient();
+    ph?.capture({ distinctId: randomUUID(), event: "free_pod_refused", properties: { reason, $process_person_profile: false, $geoip_disable: true } });
+    void ph?.flush().catch(() => undefined);
+  } catch (err) {
+    log.warn("free_pod_refusal_count_failed", { err }); // a counter never breaks a launch
+  }
+}
+
 /** Before a launch: `blocked` (relay/disposable email, GitHub login < 7 days old or with no public activity) or `taken` (another account's
  * free pod on one of this account's networks: the launch IP's or a sign-in session's) refuses it; `hashes` are
  * recorded once the pod exists. */
@@ -91,6 +108,7 @@ export async function freePodNetwork(userId: string, email: string, ip: string, 
   const quietGithub = meta.githubPublicRepos === 0 && meta.githubFollowers === 0;
   if (isRelayEmail(email) || newGithub || quietGithub) {
     log.info("free_pod_account_blocked", { userId, relay: isRelayEmail(email), newGithub, quietGithub });
+    countFreePodRefusal(userId, isRelayEmail(email) ? "relay-email" : newGithub ? "new-github" : "quiet-github");
     return { free: true, blocked: true, taken: false, hashes: [] };
   }
   const db = createAppDb();
@@ -114,6 +132,7 @@ export async function freePodNetwork(userId: string, email: string, ip: string, 
     .from(freePodNetworks)
     .where(and(inArray(freePodNetworks.ipHash, hashes), ne(freePodNetworks.userId, userId), gt(freePodNetworks.createdAt, new Date(Date.now() - WINDOW_MS))))
     .limit(1);
+  if (other) countFreePodRefusal(userId, "network");
   return { free: true, blocked: false, taken: !!other, hashes };
 }
 

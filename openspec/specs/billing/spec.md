@@ -368,6 +368,13 @@ login's `created_at`, `public_repos` and `followers` SHALL be read from GitHub's
 is attached (sign-up or link) and stored on the user (`github_created_at`, `github_public_repos`,
 `github_followers`); unknown (older accounts, Google-only, an API failure, logged) is allowed. The exemptions are the same as one-free-pod-per-network, except an unknown IP does not exempt.
 
+A refusal on the free path (this rule, the network rule, a denied account) SHALL be counted in analytics as
+`free_pod_refused` with the reason only: no user id, email, IP or person profile, and a retry by the same account
+SHALL NOT count again within one server process.
+
+The launch form SHALL report `pod_launch_answered` for every launch answer: environment, whether a pod was made, the
+wait in milliseconds, and whether the owner had already left the page.
+
 #### Scenario: A relay email
 - **WHEN** a no-card account whose email is `…@duck.com` creates a pod
 - **THEN** it is refused with the account message, and nothing is launched

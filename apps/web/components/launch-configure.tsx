@@ -440,6 +440,8 @@ export default function LaunchConfigure({
         const v = (values[key] ?? "").trim();
         if (v) cleaned[key] = v;
       }
+      const asked = performance.now();
+      const page = window.location.pathname;
       const r = await launchPod(env, {
         name: name.trim() || undefined,
         secrets: Object.keys(cleaned).length ? cleaned : undefined,
@@ -461,6 +463,14 @@ export default function LaunchConfigure({
         agreementId,
         dedupe: deeplink,
         box: box === "auto" ? undefined : box,
+      });
+      // How long "Creating…" stood there before the answer, and whether the owner had already left (one waited 13 s
+      // for a refusal and never saw it, 2026-12-31).
+      track("pod_launch_answered", {
+        environment: env,
+        ok: !("error" in r),
+        ms: Math.round(performance.now() - asked),
+        left: window.location.pathname !== page,
       });
       if ("error" in r) {
         setError(r.error);

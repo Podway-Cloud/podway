@@ -22,6 +22,9 @@ vi.mock("@/lib/session", () => ({ editionOss: () => editionOss() }));
 vi.mock("@/lib/pod-service", () => ({ getBillingService: () => ({ getAccount }) }));
 vi.mock("@podway/control-plane", () => ({ stripeConfigured: () => stripeConfigured() }));
 
+const capture = vi.fn();
+vi.mock("@/lib/posthog-server", () => ({ getPostHogClient: () => ({ capture, flush: async () => undefined }) }));
+
 const IP = "203.0.113.7";
 
 async function setup() {
@@ -209,7 +212,9 @@ describe("no free pod for a relay/disposable email or a new GitHub login (bot fa
 
   it("blocks an aged GitHub login with 0 public repos AND 0 followers; any activity or unknown is fine", async () => {
     const aged = new Date(Date.now() - 60 * DAY);
+    capture.mockClear();
     expect(await launchAs("q@gmail.com", aged, null, IP, { githubPublicRepos: 0, githubFollowers: 0 })).toBe("blocked");
+    expect(capture.mock.calls.map(([e]) => e.properties.reason)).toEqual(["quiet-github"]);
     expect(await launchAs("q@gmail.com", aged, null, IP, { githubPublicRepos: 1, githubFollowers: 0 })).toBe("ok");
     expect(await launchAs("q@gmail.com", aged, null, IP, { githubPublicRepos: 0, githubFollowers: 3 })).toBe("ok");
     expect(await launchAs("q@gmail.com", aged, null, IP, { githubPublicRepos: null, githubFollowers: null })).toBe("ok");
@@ -262,6 +267,18 @@ describe("the launch action uses the gate", () => {
     const { FREE_POD_HELD } = await import("@/lib/pod-copy");
     expect(FREE_POD_HELD).toBe("We're checking new accounts by hand right now. Your pod will start once we've had a look — usually within a few hours.");
     expect(FREE_POD_HELD).not.toMatch(/card/i);
+  });
+
+  it("counts a refusal once per account, with the reason only", async () => {
+    capture.mockClear();
+    const { countFreePodRefusal } = await import("@/lib/free-pod-network");
+    countFreePodRefusal("someone-1", "quiet-github");
+    countFreePodRefusal("someone-1", "quiet-github"); // "Try again"
+    countFreePodRefusal("someone-2", "network");
+    expect(capture.mock.calls.map(([e]) => [e.event, e.properties.reason])).toEqual([["free_pod_refused", "quiet-github"], ["free_pod_refused", "network"]]);
+    expect(JSON.stringify(capture.mock.calls)).not.toContain("someone");
+    capture.mockImplementationOnce(() => { throw new Error("down"); });
+    expect(() => countFreePodRefusal("someone-3", "denied")).not.toThrow();
   });
 
   it("checks the visitor IP before launching and records the hash after", async () => {

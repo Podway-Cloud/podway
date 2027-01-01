@@ -16,7 +16,7 @@ import { syncOwnerBilling } from "./billing-sync";
 import { DEFAULT_POD_SIZE, maxSize, type PodSize } from "@podway/shared/tiers";
 import { accountRamCapGb, freePodTaken } from "@/lib/account-limits";
 import { ACCOUNT_RESUME_BLOCKED, FREE_POD_ACCOUNT_BLOCKED, FREE_POD_HELD, FREE_POD_NETWORK_TAKEN, FREE_POD_TAKEN, FREE_POD_TAKEN_CARDS_PAUSED } from "@/lib/pod-copy";
-import { DEVICE_COOKIE, DEVICE_COOKIE_MAX_AGE, freePodNetwork, recordFreePodNetwork } from "@/lib/free-pod-network";
+import { DEVICE_COOKIE, DEVICE_COOKIE_MAX_AGE, countFreePodRefusal, freePodNetwork, recordFreePodNetwork } from "@/lib/free-pod-network";
 import { accountDenied, freePodHold } from "@/lib/free-pod-risk";
 import { clientIp } from "@/lib/rate-limit";
 import { getConnectionToken } from "./github-connect";
@@ -351,7 +351,10 @@ export async function launchPod(
     const size = (detail?.minSize ? maxSize((config?.size as PodSize) ?? detail.minSize, detail.minSize) : config?.size) as string | undefined;
     if (network.free) {
       const held = await freePodHold(user, environmentName, { name: config?.name, size, agents: config?.agents, lifecycle: config?.lifecycle, ref: ref ?? undefined }, ip);
-      if (held === "denied") return { error: FREE_POD_ACCOUNT_BLOCKED };
+      if (held === "denied") {
+        countFreePodRefusal(user.id, "denied");
+        return { error: FREE_POD_ACCOUNT_BLOCKED };
+      }
       if (held === "held") return { error: FREE_POD_HELD };
     }
     const agreementId = editionOss() ? null : agreementIdFrom(config?.agreementId);
